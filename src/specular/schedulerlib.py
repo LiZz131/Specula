@@ -75,10 +75,29 @@ from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
 
+# scheduler.sh runs this file by path, which puts src/specular/ on sys.path but
+# not src/; add the package root as pipelinelib does.
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from specular.agent_config import AgentConfigError, load_agent_routing
+
 SCRIPT_DIR = Path(__file__).resolve().parent  # src/specular
 SPECULAR_ROOT = SCRIPT_DIR.parent.parent
 # usage.sh and the default tasks.queue stay under scripts/exp/
 EXP_DIR = SPECULAR_ROOT / "scripts" / "exp"
+
+# The usage gate reads Claude's usage only (usage.sh), so it runs before tasks
+# that may run Claude Code. Other agents start without a pre-run check and rely
+# on their adapters reporting a rate limit (exit 75) during the run. What each
+# one offers for a future check:
+NO_PRE_RUN_USAGE_CHECK = {
+    "codex": "codex app-server reports ChatGPT-plan limits (account/rateLimits/read), not wired up yet",
+    "agy": "agy -p /usage reports remaining quota, not wired up yet",
+    "copilot-cli": "Copilot has no documented query for remaining quota",
+    "cursor-cli": "Cursor shows plan usage only in its interactive /usage",
+    "opencode": "usage depends on the provider OpenCode is configured with",
+    "pi": "pi has no usage query",
+}
 
 # the bash --help printed the scheduler.sh header comment via sed (lines 2 to
 # the first blank line, `# ` stripped); the text is pinned by help_scheduler
@@ -148,6 +167,7 @@ class Scheduler:
         self.threshold = "80"  # raw strings: displayed verbatim + exported to QUOTA_5H/7D
         self.threshold_7day = "95"
         self.max_windows = 3
+        self.unchecked_agents_noted: set[str] = set()
         self.queue_file = str(EXP_DIR / "tasks.queue")
         self.max_turns = 0
         self.prompt_file = ""
@@ -284,6 +304,36 @@ class Scheduler:
             # on garbage input; align with the pipeline gate's WARN + proceed
             self.log("WARN: usage parse failed")
             return True
+
+    def task_agents(self, idx: int) -> set[str] | None:
+        """Agents task idx may run: its --agent (the pipeline default is
+        claude-code), or the default profile and every profile routed to a
+        phase in its --agent-config. None when that config is unreadable; the
+        pipeline then reports the error itself."""
+        agent = "claude-code"
+        for flag in self.task_flags[idx].split():
+            if flag.startswith("--agent="):
+                agent = flag.split("=", 1)[1]
+            elif flag.startswith("--agent-config="):
+                try:
+                    routing = load_agent_routing(Path(flag.split("=", 1)[1]).expanduser())
+                except AgentConfigError:
+                    return None
+                selections = [routing.default, *(routing.profiles[name] for name in routing.phases.values())]
+                return {selection.agent for selection in selections}
+        return {agent}
+
+    def needs_usage_check(self, idx: int) -> bool:
+        """Whether to check Claude's usage before task idx, noting once per
+        agent that the other agents it runs have no pre-run check."""
+        agents = self.task_agents(idx)
+        if agents is None:
+            return True
+        for agent in sorted(agents - {"claude-code"} - self.unchecked_agents_noted):
+            self.unchecked_agents_noted.add(agent)
+            reason = NO_PRE_RUN_USAGE_CHECK.get(agent, "no usage query is known for this agent")
+            self.log(f"NOTE: no pre-run usage check for {agent} ({reason}); relying on rate-limit detection")
+        return "claude-code" in agents
 
     def wait_for_quota(self) -> bool:
         """Block until under quota; False once MAX_WINDOWS resets are exhausted."""
@@ -468,7 +518,7 @@ class Scheduler:
 
             # fill worker slots
             while len(active) < self.workers and task_idx < len(self.task_targets):
-                if not self.wait_for_quota():
+                if self.needs_usage_check(task_idx) and not self.wait_for_quota():
                     self.log(f"Draining {len(active)} active tasks...")
                     for t in active:
                         t.join()
