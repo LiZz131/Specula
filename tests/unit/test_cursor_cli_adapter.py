@@ -602,6 +602,34 @@ def test_cli_diagnostics_are_classified(tmp_path: Path, stderr_lines: list[str],
     assert stderr_lines[-1][-20:] in log.read_text()
 
 
+@pytest.mark.parametrize(
+    "diagnostic",
+    [
+        # Verbatim Cursor CLI 2026.11.22 output when logged out and for an unknown model.
+        "Error: Authentication required. Please run 'agent login' first, or set CURSOR_API_KEY environment variable.",
+        "Cannot use this model: nope. Available models: auto, grok-4.7-low",
+    ],
+)
+def test_unclassified_cli_failure_shows_its_reason_on_stderr(tmp_path: Path, diagnostic: str) -> None:
+    bin_dir = tmp_path / "bin"
+    _failing_cli(bin_dir, [diagnostic])
+    result = _run(["--prompt=x", f"--log={tmp_path / 'p.log'}"], _env(tmp_path, bin_dir), tmp_path)
+    assert result.returncode == 1
+    assert f"cursor-cli adapter: CLI exited with status 1: {diagnostic}" in result.stderr
+
+
+def test_classified_and_successful_runs_add_no_failure_reason(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    _failing_cli(bin_dir, ["Error: 429 Too Many Requests: rate limit exceeded"])
+    result = _run(["--prompt=x", f"--log={tmp_path / 'p.log'}"], _env(tmp_path, bin_dir), tmp_path)
+    assert result.returncode == RATE_LIMIT_RC
+    assert "CLI exited with status" not in result.stderr
+    _recording_cli(bin_dir, tmp_path / "capture.json")
+    result = _run(["--prompt=x", f"--log={tmp_path / 'q.log'}"], _env(tmp_path, bin_dir), tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert "CLI exited with status" not in result.stderr
+
+
 def test_failed_result_text_is_classified(tmp_path: Path) -> None:
     bin_dir = tmp_path / "bin"
     failed = {

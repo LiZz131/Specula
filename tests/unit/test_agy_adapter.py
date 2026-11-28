@@ -267,6 +267,34 @@ sys.exit(1)
         assert res.returncode == expected_rc, f"{error_text}: got {res.returncode}, stderr={res.stderr}"
 
 
+def test_agy_failed_result_is_reported_on_stderr(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _make_fake_agy(
+        bin_dir,
+        """
+import json, sys
+sys.stdin.read()
+print("Loaded cached credentials.")
+print(json.dumps({"event": "result", "result": {"conversation_id": "c1", "status": "ERROR", "error": "model foo is not available"}}))
+sys.exit(1)
+""",
+    )
+    env = os.environ.copy()
+    env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+    res = subprocess.run(
+        [str(ADAPTER_SH), "--prompt=hi", f"--log={tmp_path / 'phase.log'}"],
+        env=env,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 1
+    assert "agy adapter: CLI exited with status 1: model foo is not available" in res.stderr
+    assert "Loaded cached credentials" not in res.stderr
+
+
 def test_agy_skill_refs_materialize_local_paths() -> None:
     rendered = materialize_skill_refs(f"Use {prompt_skill_ids('code-analysis')}", "agy")
     assert "read the local Specular skill file at" in rendered
