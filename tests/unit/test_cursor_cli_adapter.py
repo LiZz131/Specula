@@ -603,7 +603,7 @@ def test_failed_result_text_is_classified(tmp_path: Path) -> None:
 
 def test_agent_text_quoting_provider_errors_is_not_classified(tmp_path: Path) -> None:
     bin_dir = tmp_path / "bin"
-    quoted = {
+    quoted: dict[str, object] = {
         "type": "assistant",
         "session_id": "s",
         "message": {
@@ -637,7 +637,8 @@ def _tlc_tool_json(tmp_path: Path) -> str:
 
 
 def _launch_description(env: dict[str, str], variable: str) -> dict[str, object]:
-    return json.loads(base64.b64decode(env[variable]))
+    description: dict[str, object] = json.loads(base64.b64decode(env[variable]))
+    return description
 
 
 def test_tlc_tool_is_registered_for_the_run_and_removed_after(tmp_path: Path) -> None:

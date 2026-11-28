@@ -467,7 +467,7 @@ def main(argv: list[str]) -> int:
         print(
             f"cursor-cli adapter: Cursor CLI has no effort option, so effort={options.effort!r} is ignored. "
             "Cursor selects the effort with the model name: pass a name that includes it as the model "
-            "(--model, CURSOR_MODEL, or a profile's \"model\"), for example grok-4.7-low; "
+            "(--model, CURSOR_MODEL, or the model of a profile), for example grok-4.7-low; "
             "`cursor-agent models` lists the available names",
             file=sys.stderr,
         )
