@@ -1621,6 +1621,54 @@ class TestAgentRouting(TmpCwd):
     def _agent_arg(args: list[str]) -> str:
         return next(arg for arg in args if arg.startswith("--agent="))
 
+    @staticmethod
+    def _header_agent_lines(p: pl.Pipeline) -> list[str]:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            p.print_run_header()
+        lines = buf.getvalue().splitlines()
+        start = next(i for i, line in enumerate(lines) if line.startswith(("Agent:", "Agent config:")))
+        end = next(i for i in range(start + 1, len(lines)) if not lines[i].startswith("  "))
+        return lines[start:end]
+
+    def test_header_shows_the_claude_alias_only_for_claude_code(self) -> None:
+        cases = {
+            "--agent=claude-code": "Agent:        claude-code  (claude-alias=claude, effort=max)",
+            "--agent=codex": "Agent:        codex",
+            "--agent=copilot-cli": "Agent:        copilot-cli",
+        }
+        for flag, expected in cases.items():
+            with self.subTest(flag=flag), mock.patch.dict(os.environ, clear=False) as env:
+                for key in ("SPECULAR_MODEL", "SPECULAR_EFFORT", "CLAUDE_MODEL", "CODEX_MODEL", "CODEX_EFFORT"):
+                    env.pop(key, None)
+                p = pl.Pipeline()
+                self.assertIsNone(p.parse_args([flag, "t|g|l|r"]))
+                self.assertEqual(self._header_agent_lines(p), [expected])
+
+    def test_header_shows_the_model_and_effort_given_on_the_command_line(self) -> None:
+        p = pl.Pipeline()
+        self.assertIsNone(p.parse_args(["--agent=codex", "--model=gpt-5.5", "--effort=high", "t|g|l|r"]))
+        self.assertEqual(self._header_agent_lines(p), ["Agent:        codex  (model=gpt-5.5, effort=high)"])
+
+    def test_header_lists_the_agent_each_route_uses(self) -> None:
+        config = write_agent_config(self.tmp / "mixed.json", {"analyze": "codex", "validate": "copilot"})
+        p = pl.Pipeline()
+        self.assertIsNone(p.parse_args([f"--agent-config={config}", "t|g|l|r"]))
+        self.assertEqual(
+            self._header_agent_lines(p),
+            [
+                f"Agent config: {config}",
+                "  analyze: codex  (model=gpt-5.5, effort=high)",
+                "  specgen, harness, confirm, classify: claude-code  (claude-alias=claude, model=claude-sonnet, effort=max)",
+                "  validate, repair: copilot-cli  (model=gpt-5-mini, effort=low)",
+            ],
+        )
+
+        # Review routes are listed only when reviews run.
+        p = pl.Pipeline()
+        self.assertIsNone(p.parse_args([f"--agent-config={config}", "--enable-reviews", "t|g|l|r"]))
+        self.assertIn("  analyze, review:analysis: codex  (model=gpt-5.5, effort=high)", self._header_agent_lines(p))
+
     def test_relative_config_routes_default_explicit_and_repair_fallback(self) -> None:
         config = write_agent_config(
             self.tmp / "agents.json",

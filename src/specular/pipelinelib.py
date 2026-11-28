@@ -1048,6 +1048,15 @@ class Pipeline:
             "review:validation": ("review", "validate"),
         }
 
+    def _route_selections(self) -> dict[str, AgentSelection]:
+        """Each route's agent with the model and effort knowable at run creation."""
+        routes: dict[str, AgentSelection] = {}
+        for route_name, (phase, fallback) in self._route_specs().items():
+            selection = self._agent_selection(phase, fallback=fallback)
+            model, effort = self._resolved_run_tuning(selection)
+            routes[route_name] = AgentSelection(selection.agent, model, effort, selection.codex_profile)
+        return routes
+
     def _resumable_selection(self, selection: AgentSelection) -> AgentSelection:
         """Freeze values known at run creation while preserving explicit resets."""
         resolved_model, resolved_effort = self._resolved_run_tuning(selection)
@@ -1990,13 +1999,11 @@ class Pipeline:
         if self.agent_routing is not None:
             assert self.agent_config_path is not None
             routes: dict[str, dict[str, str | None]] = {}
-            for route_name, (phase, fallback) in self._route_specs().items():
-                selection = self._agent_selection(phase, fallback=fallback)
-                route_model, route_effort = self._resolved_run_tuning(selection)
+            for route_name, selection in self._route_selections().items():
                 routes[route_name] = {
                     "agent": selection.agent,
-                    "model": route_model,
-                    "effort": route_effort,
+                    "model": selection.model,
+                    "effort": selection.effort,
                 }
                 if selection.codex_profile is not None:
                     routes[route_name]["codex_profile"] = selection.codex_profile
@@ -4286,6 +4293,18 @@ class Pipeline:
         there) and a botched CONSUMEDX counted as CONSUMED."""
         return sum(1 for f in files if rr_status(f) == status)
 
+    def _selection_text(self, selection: AgentSelection) -> str:
+        """An agent with the settings that apply to it; unknown values are left out."""
+        details = [f"claude-alias={self.claude_alias}"] if selection.agent == "claude-code" else []
+        for key, value in (
+            ("model", selection.model),
+            ("effort", selection.effort),
+            ("codex-profile", selection.codex_profile),
+        ):
+            if value:
+                details.append(f"{key}={value}")
+        return f"{selection.agent}  ({', '.join(details)})" if details else selection.agent
+
     def print_run_header(self) -> None:
         print("╔══════════════════════════════════════════════════════════╗")
         print("║        Specular — Full Pipeline Runner                   ║")
@@ -4297,12 +4316,19 @@ class Pipeline:
         print(f"Policy retries: {self.policy_retries}")
         print(f"Transient resumes: {self.transient_resumes}")
         if self.agent_routing is None:
-            print(f"Agent:        {self.agent}  (claude-alias={self.claude_alias})")
+            default = self._agent_selection()
+            model, effort = self._resolved_run_tuning(default)
+            print(f"Agent:        {self._selection_text(AgentSelection(default.agent, model, effort))}")
         else:
-            print(
-                f"Agent config: {self.agent_config_path}"
-                f"  (default={self._agent_selection().agent}, claude-alias={self.claude_alias})"
-            )
+            print(f"Agent config: {self.agent_config_path}")
+            # Routes that share an agent, model and effort print on one line.
+            grouped: dict[str, list[str]] = {}
+            for route_name, selection in self._route_selections().items():
+                if self.skip_reviews and route_name.startswith("review:"):
+                    continue
+                grouped.setdefault(self._selection_text(selection), []).append(route_name)
+            for text, route_names in grouped.items():
+                print(f"  {', '.join(route_names)}: {text}")
         memory_limit = self.tlc_memory_limit or os.environ.get(MEMORY_LIMIT_ENV) or "auto (80% available)"
         worker_limit = self.tlc_worker_limit or os.environ.get(WORKER_LIMIT_ENV) or "unbounded (report only)"
         print(f"TLC memory:   {memory_limit}")
