@@ -23,7 +23,7 @@ The dependencies below are not installed by `specular setup`; install them separ
 | Standard POSIX utilities (`tee`, `tail`, `du`, and others) | Logging and process coordination |
 | `curl` or `wget` | Downloading TLA+ JARs during setup |
 | GitHub CLI (`gh`) | Issue and repository research |
-| Claude Code, Codex, GitHub Copilot CLI, OpenCode, or Pi | Agent execution |
+| Claude Code, Codex, GitHub Copilot CLI, Cursor CLI, OpenCode, Pi, or Antigravity CLI | Agent execution |
 | Target language toolchain and test dependencies | Harness generation and bug reproduction |
 
 The first setup needs network access to GitHub, PyPI, and Maven Central. Agent runs also need access to the selected model provider and any remote repositories the analysis uses. Claude subscription quota monitoring specifically uses `curl`; if it is unavailable, the quota check warns and fails open rather than stopping the pipeline.
@@ -88,6 +88,7 @@ More precisely, setup manages:
 | Claude Code | Installs skills and registers all three MCP servers |
 | Codex | `y` installs skills and MCP servers separately; `plugin` generates or updates `specular-codex@specular` for the active Codex profile |
 | GitHub Copilot CLI | Installs skills and, with Copilot CLI 1.0.21+, registers all three MCP servers |
+| Cursor CLI | Installs skills into `~/.cursor/skills` and adds all three MCP servers to `~/.cursor/mcp.json`; see [Cursor CLI](cursor-cli.md#skills-and-mcp-servers) |
 
 For Codex, the global/local choice applies only to skills installed separately with `y`; separate MCP registration and plugin installation use the active Codex profile. Copilot MCP registration is user-level and follows `COPILOT_HOME`; its global/local setup choice also controls only where skills are installed. Setup leaves an existing same-named MCP server unchanged and reports the conflict instead of overwriting it. Older Copilot CLI versions still install the skills, but MCP registration is skipped with an upgrade warning.
 
@@ -162,7 +163,7 @@ specular run \
   "name|owner/repository|language|reference"
 ```
 
-Supported adapters are `claude-code` (default), `codex`, `copilot-cli`, `opencode`, `pi`, and `agy` (Google Antigravity CLI). Model names and effort values are interpreted by the selected agent. OpenCode and Pi model names use `provider/model` syntax; Antigravity CLI model slugs can be listed with `agy models`.
+Supported adapters are `claude-code` (default), `codex`, `copilot-cli`, `cursor-cli` (Cursor CLI), `opencode`, `pi`, and `agy` (Google Antigravity CLI). Model names and effort values are interpreted by the selected agent. OpenCode and Pi model names use `provider/model` syntax; Antigravity CLI model slugs can be listed with `agy models`; Cursor CLI model names can be listed with `cursor-agent models` and already encode the reasoning effort (for example `grok-4.7-low`); Cursor ignores `--effort`, see [Cursor CLI](cursor-cli.md#models-and-reasoning-effort).
 
 ## Add Specular to CI
 
@@ -352,14 +353,17 @@ We have tested the following agent and model combinations. These observations su
 | OpenCode | `opencode` | Existing provider authentication configured in the native OpenCode CLI |
 | Pi | `pi` | Existing provider authentication configured in the native Pi CLI |
 | Antigravity CLI | `agy` | Existing authentication configured in an interactive `agy` session |
+| Cursor CLI | `cursor-cli` | `cursor-agent login`, or a `CURSOR_API_KEY` environment variable |
 
 Specular launches the installed agent CLI directly and uses its existing credentials. Authenticate the CLI before starting a pipeline. Claude Code runs default to maximum reasoning effort; Codex and Copilot use their configured defaults unless `--effort` is supplied.
+
+Cursor CLI's behavior and limits are described in [Cursor CLI](cursor-cli.md).
 
 Specular runs Copilot CLI with `--autopilot` and fails before launching a task when the installed CLI does not advertise that capability. Resume-aware pipeline launches require Copilot CLI 1.0.51 or newer plus JSON output; Specular captures the full session UUID and uses `--resume`, refusing ambiguous or missing-session recovery instead of using `--session-id`, which can create an empty session for a stale UUID. Passing `--effort` to Copilot requires Copilot CLI 1.0.4 or newer. OpenCode forwards it as a variant, while Pi forwards it as a thinking level.
 
 After a Copilot invocation, Specular uses that exact session UUID to read cumulative token telemetry from `$COPILOT_HOME/session-store.db`, or `~/.copilot/session-store.db` when `COPILOT_HOME` is unset. The collector opens the database read-only and queries only `assistant_usage_events`; it does not read or export prompts, responses, or other session content. Copilot records cache reads and cache writes inside `input_tokens`, so Specular subtracts both before emitting the normalized uncached-input bucket and avoids counting cache traffic twice. Resume attempts emit cumulative snapshots that the resource summary reduces to deltas. Request count, per-model token buckets, reasoning tokens, duration, nano-AIU, and AI Credits are retained in the usage sidecar. `total_cost_usd` uses GitHub's fixed conversion of 1 AI Credit per 1,000,000,000 nano-AIU and $0.01 per AI Credit; it represents usage value, while the amount added to a bill may be lower when included or pooled credits cover the usage. Missing sessions, databases, events, or supported schema are reported as incomplete telemetry rather than zero usage.
 
-`--max-turns` maps to Copilot's autopilot continuation limit. Claude Code, Codex, OpenCode, and Pi accept the option for adapter compatibility but do not enforce it. The reviews between steps pass a fixed value of 30 instead of the pipeline option; all four adapters still ignore it. Copilot CLI, OpenCode, and Pi do not support Specular's agent-side stop gate.
+`--max-turns` maps to Copilot's autopilot continuation limit. Claude Code, Codex, Cursor CLI, OpenCode, and Pi accept the option for adapter compatibility but do not enforce it. The reviews between steps pass a fixed value of 30 instead of the pipeline option; these adapters still ignore it. Copilot CLI, Cursor CLI, OpenCode, and Pi do not support Specular's agent-side stop gate.
 
 `--policy-retries=N` sets the provider-policy continuation budget for each logical phase agent or confirmation turn. The default is `20`, so one logical turn may advance through at most 20 revised continuation levels after its initial request; `0` disables policy recovery. Automatic rate-limit retries preserve the current level and exact session when available, without resetting or consuming another policy continuation. After a policy interruption, Specular waits up to one hour for TLC tasks started by the interrupted turn before it retries or ends the turn, so their results are on disk for the next attempt.
 
@@ -491,7 +495,7 @@ specular run [options] "name|owner/repository|language|reference"
 | Option | Purpose |
 |---|---|
 | `--dry-run` | Print the step commands without starting agents |
-| `--agent=NAME` | Select `claude-code`, `codex`, `copilot-cli`, `opencode`, `pi`, or `agy` |
+| `--agent=NAME` | Select `claude-code`, `codex`, `copilot-cli`, `cursor-cli`, `opencode`, `pi`, or `agy` |
 | `--agent-config=PATH` | Select agent/model profiles by pipeline phase from a JSON file |
 | `--model=NAME` | Override the configured model |
 | `--effort=LEVEL` | Override reasoning effort |
@@ -506,7 +510,7 @@ specular run [options] "name|owner/repository|language|reference"
 | `--tlc-memory-limit=SIZE` | Set the run-wide aggregate TLC heap + direct-memory budget; default is 80% of effective available memory at the first TLC start |
 | `--tlc-worker-limit=N` | Optionally bound aggregate TLC exploration workers; omitted means report-only |
 | `--max-parallel=N` | Set a hard concurrency limit. If omitted, ordinary steps run 1 target agent at a time and per-finding confirmation runs up to 4 Reproducer agents at a time |
-| `--max-turns=N` | Set Copilot's autopilot continuation limit; accepted but ignored by Claude Code, Codex, OpenCode, and Pi |
+| `--max-turns=N` | Set Copilot's autopilot continuation limit; accepted but ignored by Claude Code, Codex, Cursor CLI, OpenCode, and Pi |
 | `--policy-retries=N` | Set provider-policy continuation retries for each phase agent or confirmation turn after its initial adapter invocation (default `20`; `0` disables recovery) |
 | `--transient-resumes=N` | Set native-session continuation retries for retryable provider or transport failures (default `20`; `0` disables recovery) |
 | `--enable-reviews` | Enable reviews between steps |
