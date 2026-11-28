@@ -189,6 +189,19 @@ def _write_spawn_failure(adapter_name: str, command: list[str], options: Adapter
     print(diagnostic, file=sys.stderr)
 
 
+def _failure_reason(status: StreamStatus | None) -> str:
+    """Why a failed CLI stopped: its structured error, else its last non-blank
+    non-JSON output line, else Specular's note about its terminal record."""
+    if status is None:
+        return ""
+    if status.structured_error:
+        return status.structured_error
+    for line in reversed(status.plain_diagnostics):
+        if line.strip():
+            return line.strip()
+    return status.terminal_error or ""
+
+
 def _opencode_database_path(env: Mapping[str, str]) -> Path | None:
     data_home = env.get("XDG_DATA_HOME")
     if data_home:
@@ -373,6 +386,15 @@ def run_json_cli(
                 )
                 return TRANSIENT_FAILURE_RC
             if native_status != 0:
+                # Not logged in, an unknown model, and similar CLI failures
+                # otherwise reach only the phase log; show the reason where the
+                # phase failure is reported.
+                reason = _failure_reason(status)
+                if reason:
+                    print(
+                        f"{adapter_name} adapter: CLI exited with status {native_status}: {summary(reason)}",
+                        file=sys.stderr,
+                    )
                 # 74 is Specular's normalized transient contract, not a native
                 # CLI passthrough. An unrelated EX_IOERR must not trigger twenty
                 # session resumes without a classified provider diagnostic, nor

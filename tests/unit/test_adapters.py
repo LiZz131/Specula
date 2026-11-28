@@ -2001,6 +2001,38 @@ class OpenCodeAdapter(AdapterCase):
     def base_flags(self, base: Path) -> list[str]:
         return [self.with_prompt_file(base), f"--log={base}/out.log"]
 
+    def _failed_run(self, fixture_text: str, exit_code: str) -> AdapterRun:
+        base = self.sandbox()
+        return self.run_adapter(
+            self.CMD,
+            self.base_flags(base),
+            fake_name="opencode",
+            fixture_text=fixture_text,
+            env_extra={"ADAPTER_EXIT_CODE": exit_code},
+            run_dir=base,
+        )
+
+    def test_failed_cli_reports_its_last_diagnostic_on_stderr(self) -> None:
+        # Not logged in, unknown model, and similar failures end with a plain
+        # diagnostic; without it on stderr only the phase log shows the reason.
+        fixture = self.FIXTURE + "Warning: retrying\nError: Model not found: no-such/model\n\n"
+        result = self._failed_run(fixture, "3")
+        self.assertEqual(result["returncode"], 3)
+        self.assertIn(
+            "opencode adapter: CLI exited with status 3: Error: Model not found: no-such/model", result["stderr"]
+        )
+        self.assertNotIn("Warning: retrying", result["stderr"])
+
+    def test_failed_cli_without_a_diagnostic_adds_nothing_to_stderr(self) -> None:
+        result = self._failed_run(self.FIXTURE, "3")
+        self.assertEqual(result["returncode"], 3)
+        self.assertNotIn("CLI exited with status", result["stderr"])
+
+    def test_successful_cli_does_not_echo_plain_output(self) -> None:
+        result = self._failed_run("note: plain output\n" + self.FIXTURE, "0")
+        self.assertEqual(result["returncode"], 0, result["stderr"])
+        self.assertNotIn("note: plain output", result["stderr"])
+
     def test_resume_state_captures_then_resumes_exact_opencode_session(self) -> None:
         base = self.sandbox()
         state = base / "resume.json"
