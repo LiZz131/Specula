@@ -216,11 +216,12 @@ class AdapterCase(unittest.TestCase):
                 "fi",
             ]
         if name == "cursor-agent":
-            # `mcp enable NAME` approves one workspace server; not an agent run.
-            lines += ['if [[ "${1:-}" == "mcp" ]]; then exit 0; fi']
-            # The workspace MCP config Specular writes for this run (restored on exit).
+            # The adapter never runs `mcp` subcommands; fail loudly if it does.
+            lines += ['if [[ "${1:-}" == "mcp" ]]; then echo "unexpected cursor-agent mcp $*" >&2; exit 97; fi']
+            # The per-run MCP launch descriptions the adapter exported for this run.
             lines.append(
-                'if [[ -f .cursor/mcp.json ]]; then cp .cursor/mcp.json "${ADAPTER_CURSOR_MCP_FILE:-/dev/null}"; fi'
+                "env | grep '^SPECULAR_CURSOR_MCP_' | cut -d= -f1 | sort"
+                ' > "${ADAPTER_CURSOR_MCP_FILE:-/dev/null}"; [[ -d .cursor ]] && echo "workspace .cursor" >&2'
             )
         if name == "codex":
             lines += [
@@ -6450,3 +6451,15 @@ class SystemPromptFileAdapters(AdapterCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def register_cursor_run_servers(home: Path) -> Path:
+    """Write ~/.cursor/mcp.json under ``home`` as `specular setup` does for this checkout."""
+    from specular.adapters.utils import cursor_mcp_launch
+
+    config = home / ".cursor/mcp.json"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    root = Path(__file__).resolve().parents[2]
+    servers = {name: cursor_mcp_launch.entry(name, root) for name in cursor_mcp_launch.SERVERS}
+    config.write_text(json.dumps({"mcpServers": servers}))
+    return home

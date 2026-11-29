@@ -1053,6 +1053,7 @@ def test_adapters_expose_context_tools_to_single_session_phases(tmp_path: Path, 
         )
     elif agent == "cursor-cli":
         fixture = json.dumps({"type": "result", "subtype": "success", "result": "ok", "session_id": "s"})
+        env["HOME"] = str(adapters.register_cursor_run_servers(tmp_path / "home"))
     case = adapters.AdapterCase()
     try:
         observed = case.run_adapter(
@@ -1079,15 +1080,9 @@ def test_adapters_expose_context_tools_to_single_session_phases(tmp_path: Path, 
         config = json.loads(observed["opencode_config"] or "{}")
         assert ("specular_context" in config.get("mcp", {})) is wired
     elif agent == "cursor-cli":
-        servers = json.loads(observed["cursor_mcp"] or "{}").get("mcpServers", {})
-        assert ("specular_context" in servers) is wired
-        if wired:
-            assert servers["specular_context"] == {
-                "command": "${env:SPECULAR_CONTEXT_PYTHON}",
-                "args": ["-I", "${env:SPECULAR_CURSOR_MCP_LAUNCHER}"],
-                "env": {"SPECULAR_CURSOR_MCP": "${env:SPECULAR_CURSOR_MCP_CONTEXT}"},
-            }
-        assert not (tmp_path / ".cursor").exists()  # restored after the run
+        # The entry registered by setup; the run only exports its launch description.
+        assert ("SPECULAR_CURSOR_MCP_CONTEXT" in observed["cursor_mcp"].split()) is wired
+        assert "workspace .cursor" not in observed["stderr"]
     else:
         extension = str(Path(runner.ROOT) / "tools/context_control/pi-extension.js")
         assert (extension in argv) is wired

@@ -10,7 +10,12 @@ without disturbing anything else in the file:
     symbolic link is never rewritten (the user resolves it);
   * otherwise the entry is added and the file replaced atomically.
 
+The per-run servers (TLC task tools and context tools) get constant entries
+that take each run's values from the environment; see
+src/specular/adapters/utils/cursor_mcp_launch.py.
+
 Usage: setup_cursor_mcp.py CONFIG_FILE NAME PROJECT_ROOT PYTHON SERVER
+       setup_cursor_mcp.py CONFIG_FILE --run-server NAME PROJECT_ROOT
 Exit status: 0 configured or already configured, 3 left unchanged, 2 usage.
 """
 
@@ -23,6 +28,8 @@ import tempfile
 from pathlib import Path
 
 UNCHANGED = 3
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src/specular/adapters/utils"))
+import cursor_mcp_launch  # noqa: E402
 
 
 def entry(project_root: str, python: str, server: str) -> dict[str, object]:
@@ -61,18 +68,25 @@ def register(config: Path, name: str, wanted: dict[str, object]) -> tuple[int, s
     return 0, f"Cursor MCP configured: {name}"
 
 
-def main(argv: list[str]) -> int:
-    if len(argv) != 5:
-        print(__doc__, file=sys.stderr)
-        return 2
-    config, name, project_root, python, server = argv
-    wanted = entry(project_root, python, server)
+def _register_and_report(config: str, name: str, wanted: dict[str, object]) -> int:
     status, message = register(Path(config), name, wanted)
     print(message)
     if status == UNCHANGED:
         # Like the other agents' setup, show what to add by hand.
         print(f'  Add under "mcpServers" in {config}: {json.dumps({name: wanted})[1:-1]}')
     return status
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) == 4 and argv[1] == "--run-server" and argv[2] in cursor_mcp_launch.SERVERS:
+        config, _, name, project_root = argv
+        # The adapter compares against entries built from its own resolved location.
+        return _register_and_report(config, name, cursor_mcp_launch.entry(name, Path(project_root).resolve()))
+    if len(argv) != 5:
+        print(__doc__, file=sys.stderr)
+        return 2
+    config, name, project_root, python, server = argv
+    return _register_and_report(config, name, entry(project_root, python, server))
 
 
 if __name__ == "__main__":
