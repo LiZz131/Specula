@@ -7,7 +7,6 @@ tests put a fake `cursor-agent` first on PATH.
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import json
 import os
@@ -18,7 +17,6 @@ from pathlib import Path
 
 import pytest
 
-from specular.adapters.utils import cursor_mcp_launch
 from specular.adapters.utils.event_stream import stream_events
 from specular.adapters.utils.policy import POLICY_BLOCKED_RC
 from specular.adapters.utils.transient import TRANSIENT_FAILURE_RC
@@ -26,7 +24,6 @@ from specular.adapters.utils.usage import UsageTotals
 from specular.skill_refs import materialize_skill_refs, prompt_skill_ids
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-LAUNCHER = REPO_ROOT / "src/specular/adapters/utils/cursor_mcp_launch.py"
 ADAPTER_SH = REPO_ROOT / "scripts/launch/adapters/cursor-cli.sh"
 ADAPTER_PY = REPO_ROOT / "src/specular/adapters/cursor_cli.py"
 FIXTURES = Path(__file__).parent / "fixtures/cursor-cli"
@@ -244,12 +241,25 @@ def _recording_cli(bin_dir: Path, capture: Path, *, session: str = SESSION, text
     _fake_cli(
         bin_dir,
         f"""
+def plugin_contents():
+    if "--plugin-dir" not in sys.argv:
+        return None
+    plugin = sys.argv[sys.argv.index("--plugin-dir") + 1]
+    mcp = os.path.join(plugin, "mcp.json")
+    return {{
+        "dir": plugin,
+        "manifest": json.load(open(os.path.join(plugin, ".cursor-plugin", "plugin.json"))),
+        "mcp": json.load(open(mcp)),
+        "mcp_mode": os.stat(mcp).st_mode & 0o777,
+        "parent_mode": os.stat(os.path.dirname(plugin)).st_mode & 0o777,
+    }}
 stdin = sys.stdin.read()
 json.dump({{
     "argv": sys.argv[1:],
     "stdin": stdin,
     "stdin_sha256": __import__("hashlib").sha256(stdin.encode()).hexdigest(),
-    "env": {{k: v for k, v in os.environ.items() if k.startswith(("SPECULAR_CURSOR_MCP", "CURSOR_"))}},
+    "env": {{k: v for k, v in os.environ.items() if k.startswith("CURSOR_")}},
+    "plugin": plugin_contents(),
 }}, open({str(capture)!r}, "w"))
 chat = os.path.join(os.environ["CURSOR_CONFIG_DIR"], "chats", "0123abcd", {session!r})
 os.makedirs(chat, exist_ok=True)
@@ -268,12 +278,12 @@ def _env(tmp_path: Path, bin_dir: Path, **extra: str) -> dict[str, str]:
         key: value
         for key, value in os.environ.items()
         if not key.startswith(
-            ("CURSOR_", "SPECULAR_TLC_TOOL_", "SPECULAR_CURSOR_MCP", "SPECULAR_TARGET", "SPECULAR_WORK")
+            ("CURSOR_", "SPECULAR_TLC_TOOL_", "SPECULAR_CONTEXT_", "SPECULAR_PHASE", "SPECULAR_TARGET", "SPECULAR_WORK")
         )
     }
     env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
     env["CURSOR_CONFIG_DIR"] = str(tmp_path / "cursor-config")
-    env["HOME"] = str(tmp_path / "home")  # holds Cursor's user MCP configuration, ~/.cursor/mcp.json
+    env["HOME"] = str(tmp_path / "home")
     env.update(extra)
     return env
 
@@ -633,57 +643,51 @@ def _tlc_tool_json() -> str:
 
 
 def _context_mcp_json() -> str:
+    # Specular's context configuration also carries the TLC server; Cursor takes it from SPECULAR_TLC_TOOL_JSON.
     entry = {"command": "/ctx/python", "args": ["/specular/tools/context_control/mcp_server.py"], "env": {"B": "2"}}
-    return json.dumps({"mcpServers": {"specular_context": entry}})
+    return json.dumps({"mcpServers": {"specular_context": entry, "specular_tlc": {"command": "ignored"}}})
 
 
-def _register(tmp_path: Path, servers: dict[str, object] | None = None) -> Path:
-    """Write ~/.cursor/mcp.json as `specular setup` does for this checkout (or ``servers``)."""
-    config = tmp_path / "home/.cursor/mcp.json"
-    config.parent.mkdir(parents=True, exist_ok=True)
-    if servers is None:
-        servers = {name: cursor_mcp_launch.entry(name, REPO_ROOT) for name in cursor_mcp_launch.SERVERS}
-    config.write_text(json.dumps({"mcpServers": {"mine": {"command": "my-server"}, **servers}}))
-    return config
+_TLC_ENTRY = {
+    "command": "/opt/tlc/python",
+    "args": ["/opt/specular/tools/tlc_tools/mcp_server.py"],
+    # The run's own server environment, plus a wait below Cursor's fixed 60 s tool-call limit.
+    "env": {"A": "1", "SPECULAR_TLC_TOOL_WAIT_LIMIT": "45"},
+    "tools": ["*"],
+    "timeout": 1000,
+}
 
 
-def _launch_description(env: dict[str, str], variable: str) -> dict[str, object]:
-    description: dict[str, object] = json.loads(base64.b64decode(env[variable]))
-    return description
-
-
-def test_registered_tlc_server_gets_the_run_through_the_environment_only(tmp_path: Path) -> None:
+def test_tlc_server_is_passed_as_a_temporary_plugin(tmp_path: Path) -> None:
     bin_dir, capture = tmp_path / "bin", tmp_path / "capture.json"
     _recording_cli(bin_dir, capture)
-    config = _register(tmp_path)
-    before = config.read_bytes()
     workspace = tmp_path / "ws"
     workspace.mkdir()
     env = _env(tmp_path, bin_dir, SPECULAR_TLC_TOOL_JSON=_tlc_tool_json())
     result = _run(["--prompt=x", f"--log={tmp_path / 'p.log'}"], env, workspace)
     assert result.returncode == 0, result.stderr
-    assert "shell scripts" not in result.stderr
 
     recorded = json.loads(capture.read_text())
-    assert _launch_description(recorded["env"], "SPECULAR_CURSOR_MCP_TLC") == {
-        "server": "/opt/specular/tools/tlc_tools/mcp_server.py",
-        # The run's own server environment, plus a wait below Cursor's fixed 60 s tool-call limit.
-        "env": {"A": "1", "SPECULAR_TLC_TOOL_WAIT_LIMIT": "45"},
-    }
-    assert "SPECULAR_CURSOR_MCP_CONTEXT" not in recorded["env"]  # not a context-control phase
-    # Nothing is written or approved: no workspace file, no `mcp` subcommand,
-    # no --approve-mcps (which would also approve the repository's own servers).
+    plugin = recorded["plugin"]
+    # Cursor names the servers plugin-<directory name>-<server>: the name must not vary between launches.
+    assert Path(plugin["dir"]).name == "specular"
+    assert plugin["manifest"] == {"name": "specular"}
+    assert plugin["mcp"] == {"mcpServers": {"specular_tlc": _TLC_ENTRY}}  # not a context-control phase
+    assert plugin["mcp_mode"] == 0o600 and plugin["parent_mode"] == 0o700
+    assert workspace.resolve() not in Path(plugin["dir"]).resolve().parents
+    assert not Path(plugin["dir"]).exists()  # removed when the launch ends
+    # Nothing is written or approved: no workspace file, no user configuration, no
+    # `mcp` subcommand, no --approve-mcps (which would also approve the repository's own servers).
     assert list(workspace.iterdir()) == []
-    assert config.read_bytes() == before
+    assert not (tmp_path / "home/.cursor").exists()
     assert not (tmp_path / "cursor-config/mcp-subcommands.log").exists()
     assert "--approve-mcps" not in recorded["argv"]
 
 
 @pytest.mark.parametrize(("phase", "expected"), [("main", True), ("incremental", True), ("spec_validation", False)])
-def test_context_tools_are_exported_only_for_context_phases(tmp_path: Path, phase: str, expected: bool) -> None:
+def test_context_tools_are_passed_only_for_context_phases(tmp_path: Path, phase: str, expected: bool) -> None:
     bin_dir, capture = tmp_path / "bin", tmp_path / "capture.json"
     _recording_cli(bin_dir, capture)
-    _register(tmp_path)
     env = _env(
         tmp_path,
         bin_dir,
@@ -692,119 +696,97 @@ def test_context_tools_are_exported_only_for_context_phases(tmp_path: Path, phas
         SPECULAR_TLC_TOOL_JSON=_tlc_tool_json(),
     )
     assert _run(["--prompt=x", f"--log={tmp_path / 'p.log'}"], env, tmp_path).returncode == 0
-    recorded = json.loads(capture.read_text())
-    assert "SPECULAR_CURSOR_MCP_TLC" in recorded["env"]
-    assert ("SPECULAR_CURSOR_MCP_CONTEXT" in recorded["env"]) is expected
+    servers = json.loads(capture.read_text())["plugin"]["mcp"]["mcpServers"]
+    assert servers["specular_tlc"] == _TLC_ENTRY
     if expected:
-        assert _launch_description(recorded["env"], "SPECULAR_CURSOR_MCP_CONTEXT") == {
-            "server": "/specular/tools/context_control/mcp_server.py",
+        assert servers["specular_context"] == {
+            "command": "/ctx/python",
+            "args": ["/specular/tools/context_control/mcp_server.py"],
             "env": {"B": "2"},
         }
+    else:
+        assert "specular_context" not in servers
 
 
-@pytest.mark.parametrize(
-    "registration",
-    ["no file", "no entry", "another checkout", "edited entry", "invalid json"],
-)
-def test_without_a_matching_entry_the_agent_uses_the_shell_scripts(tmp_path: Path, registration: str) -> None:
+def test_resumed_chat_gets_the_plugin_again(tmp_path: Path) -> None:
     bin_dir, capture = tmp_path / "bin", tmp_path / "capture.json"
     _recording_cli(bin_dir, capture)
-    if registration == "no entry":
-        _register(tmp_path, {})
-    elif registration == "another checkout":
-        _register(tmp_path, {"specular_tlc": cursor_mcp_launch.entry("specular_tlc", tmp_path / "other")})
-    elif registration == "edited entry":
-        edited = cursor_mcp_launch.entry("specular_tlc", REPO_ROOT)
-        edited["env"] = {"SPECULAR_CURSOR_MCP": "fixed"}
-        _register(tmp_path, {"specular_tlc": edited})
-    elif registration == "invalid json":
-        _register(tmp_path).write_text("{not json")
-    env = _env(tmp_path, bin_dir, SPECULAR_TLC_TOOL_JSON=_tlc_tool_json(), SPECULAR_CURSOR_MCP_TLC="stale")
-    result = _run(["--prompt=x", f"--log={tmp_path / 'p.log'}"], env, tmp_path)
+    env = _env(tmp_path, bin_dir, SPECULAR_TLC_TOOL_JSON=_tlc_tool_json())
+    log, state = tmp_path / "phase.log", tmp_path / "resume.json"
+    assert _run(["--prompt=x", f"--log={log}", f"--resume-state={state}"], env, tmp_path).returncode == 0
+    first = json.loads(capture.read_text())
+    result = _run(["--prompt=Continue", f"--log={log}", f"--resume-state={state}"], env, tmp_path)
     assert result.returncode == 0, result.stderr
-    assert f"{tmp_path / 'home/.cursor/mcp.json'} has no specular_tlc entry for this Specular checkout" in result.stderr
-    assert "the agent uses the equivalent shell scripts (run `specular setup` to register it)" in result.stderr
-    # A value inherited from elsewhere is not passed on either.
-    assert "SPECULAR_CURSOR_MCP_TLC" not in json.loads(capture.read_text())["env"]
-    assert not (tmp_path / "cursor-config/mcp-subcommands.log").exists()
+    resumed = json.loads(capture.read_text())
+    assert resumed["argv"][resumed["argv"].index("--resume") + 1] == SESSION
+    assert resumed["plugin"]["mcp"] == first["plugin"]["mcp"]
+    assert Path(resumed["plugin"]["dir"]).name == Path(first["plugin"]["dir"]).name == "specular"
 
 
-def test_runs_without_specular_servers_do_not_read_or_mention_mcp(tmp_path: Path) -> None:
+def test_runs_without_specular_servers_get_no_plugin(tmp_path: Path) -> None:
     bin_dir, capture = tmp_path / "bin", tmp_path / "capture.json"
     _recording_cli(bin_dir, capture)
-    for value in (None, "{not json"):
-        extra = {} if value is None else {"SPECULAR_TLC_TOOL_JSON": value}
+    cases: list[dict[str, str]] = [
+        {},
+        {"SPECULAR_TLC_TOOL_JSON": "{not json"},
+        {"SPECULAR_TLC_TOOL_JSON": json.dumps({"mcpServers": {}})},
+        # Context JSON outside a context phase.
+        {"SPECULAR_PHASE": "spec_validation", "SPECULAR_CONTEXT_MCP_JSON": _context_mcp_json()},
+    ]
+    for extra in cases:
         result = _run(["--prompt=x", f"--log={tmp_path / 'p.log'}"], _env(tmp_path, bin_dir, **extra), tmp_path)
         assert result.returncode == 0, result.stderr
-        assert "mcp.json" not in result.stderr
-        assert not any(key.startswith("SPECULAR_CURSOR_MCP") for key in json.loads(capture.read_text())["env"])
+        recorded = json.loads(capture.read_text())
+        assert recorded["plugin"] is None and "--plugin-dir" not in recorded["argv"], extra
 
 
-def test_launcher_starts_the_server_with_the_run_environment(tmp_path: Path) -> None:
-    server = tmp_path / "server.py"
-    out = tmp_path / "env.json"
-    server.write_text(f"import json, os, sys\njson.dump(dict(os.environ), open({str(out)!r}, 'w'))\n")
-    description = {"server": str(server), "env": {"SPECULAR_WORK_DIR": "/w d", "QUOTE": 'a "b" $HOME'}}
-    env = {
-        "PATH": os.environ.get("PATH", ""),
-        "SPECULAR_CURSOR_MCP": base64.b64encode(json.dumps(description).encode()).decode(),
-    }
-    result = subprocess.run(
-        [sys.executable, "-I", str(LAUNCHER), "specular_tlc"], env=env, capture_output=True, text=True
+def test_plugin_is_created_beside_the_run_tlc_configuration(tmp_path: Path) -> None:
+    bin_dir, capture = tmp_path / "bin", tmp_path / "capture.json"
+    _recording_cli(bin_dir, capture)
+    tools = tmp_path / "work/.tlc-tasks"
+    tools.mkdir(parents=True)
+    config = tools / "connection-1.json"
+    config.write_text(_tlc_tool_json())
+    env = _env(tmp_path, bin_dir, SPECULAR_TLC_TOOL_JSON=_tlc_tool_json(), SPECULAR_TLC_TOOL_CONFIG=str(config))
+    assert _run(["--prompt=x", f"--log={tmp_path / 'p.log'}"], env, tmp_path).returncode == 0
+    plugin = Path(json.loads(capture.read_text())["plugin"]["dir"])
+    assert plugin.name == "specular" and plugin.parent.parent == tools
+    assert sorted(path.name for path in tools.iterdir()) == ["connection-1.json"]  # removed after the launch
+
+
+def test_plugin_left_by_a_killed_adapter_stays_in_the_run_directory(tmp_path: Path) -> None:
+    # Specular stops an interrupted agent's process group with SIGKILL after a short grace period.
+    bin_dir = tmp_path / "bin"
+    seen = tmp_path / "plugin-dir.txt"
+    _fake_cli(
+        bin_dir,
+        f"open({str(seen)!r}, 'w').write(sys.argv[sys.argv.index('--plugin-dir') + 1])\n"
+        "import signal; os.kill(os.getppid(), signal.SIGKILL); raise SystemExit(1)",
     )
-    assert result.returncode == 0, result.stderr
-    seen = json.loads(out.read_text())
-    assert seen["SPECULAR_WORK_DIR"] == "/w d" and seen["QUOTE"] == 'a "b" $HOME'
-    assert "SPECULAR_CURSOR_MCP" not in seen
+    tools = tmp_path / "work/.tlc-tasks"
+    tools.mkdir(parents=True)
+    config = tools / "connection-1.json"
+    config.write_text(_tlc_tool_json())
+    env = _env(tmp_path, bin_dir, SPECULAR_TLC_TOOL_JSON=_tlc_tool_json(), SPECULAR_TLC_TOOL_CONFIG=str(config))
+    result = _run(["--prompt=x", f"--log={tmp_path / 'p.log'}"], env, tmp_path)
+    assert result.returncode != 0
+    plugin = Path(seen.read_text())
+    assert plugin.is_dir() and plugin.parent.parent == tools
 
-    bad = subprocess.run(
-        [sys.executable, "-I", str(LAUNCHER), "specular_tlc"],
-        env={"SPECULAR_CURSOR_MCP": "bm90IGpzb24="},
-        capture_output=True,
-        text=True,
+
+def test_plugin_is_removed_when_cursor_fails(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    seen = tmp_path / "plugin-dir.txt"
+    _fake_cli(
+        bin_dir,
+        f"open({str(seen)!r}, 'w').write(sys.argv[sys.argv.index('--plugin-dir') + 1])\n"
+        "sys.stdin.read(); print('boom', file=sys.stderr); raise SystemExit(1)",
     )
-    assert bad.returncode == 2 and "launch description" in bad.stderr
-
-
-@pytest.mark.parametrize("value", [None, "", "${env:SPECULAR_CURSOR_MCP_TLC}"])
-def test_launcher_outside_a_run_serves_no_tools(value: str | None) -> None:
-    # Cursor passes an unset variable's ${env:...} text unchanged.
-    env = {"PATH": os.environ.get("PATH", "")}
-    if value is not None:
-        env["SPECULAR_CURSOR_MCP"] = value
-    requests: list[dict[str, object]] = [
-        {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": {"name": "test", "version": "0"},
-            },
-        },
-        {"jsonrpc": "2.0", "method": "notifications/initialized"},
-        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
-    ]
-    process = subprocess.Popen(
-        [sys.executable, "-I", str(LAUNCHER), "specular_tlc"],
-        env=env,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    assert process.stdin is not None and process.stdout is not None
-    responses = []
-    for request in requests:
-        process.stdin.write(json.dumps(request) + "\n")
-        process.stdin.flush()
-        if "id" in request:
-            responses.append(json.loads(process.stdout.readline()))
-    process.stdin.close()
-    process.wait(timeout=30)
-    assert responses[0]["result"]["serverInfo"]["name"] == "specular_tlc"
-    assert responses[1]["result"]["tools"] == []
+    env = _env(tmp_path, bin_dir, SPECULAR_TLC_TOOL_JSON=_tlc_tool_json())
+    result = _run(["--prompt=x", f"--log={tmp_path / 'p.log'}"], env, tmp_path)
+    assert result.returncode != 0
+    plugin = Path(seen.read_text())
+    assert plugin.name == "specular" and not plugin.parent.exists()
 
 
 def test_chat_with_messages_but_no_meta_is_resumable(tmp_path: Path) -> None:

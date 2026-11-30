@@ -22,10 +22,10 @@ Authenticate first with `cursor-agent login` or set CURSOR_API_KEY.
 
 from __future__ import annotations
 
-import base64
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -33,11 +33,9 @@ from dataclasses import replace
 from pathlib import Path
 
 if __package__:
-    from .utils import cursor_mcp_launch
     from .utils.json_cli import AdapterArgumentError, AdapterOptions, parse_options, run_json_cli
     from .utils.resume import ResumeStateError, read_session_id
 else:
-    from utils import cursor_mcp_launch  # type: ignore[import-not-found, no-redef]
     from utils.json_cli import (  # type: ignore[import-not-found, no-redef]
         AdapterArgumentError,
         AdapterOptions,
@@ -148,15 +146,18 @@ def _stage_prompt(options: AdapterOptions) -> AdapterOptions:
     return replace(options, prompt_path=staged, temporary_prompt=True)
 
 
-# Cursor has no option that adds an MCP server for one run; it reads servers
-# from ~/.cursor/mcp.json and the workspace's .cursor/mcp.json (not from
-# --add-dir or CURSOR_CONFIG_DIR). `specular setup` therefore registers the two
-# per-run servers once in ~/.cursor/mcp.json, with constant entries
-# (utils/cursor_mcp_launch.py); servers in that file need no approval. A run
-# only exports each server's launch description, which the entry passes to the
-# launcher through ${env:...}, so runs never write a configuration file and
-# concurrent runs do not interact. Without a matching entry the agent uses the
-# equivalent shell scripts.
+# The TLC task tools and context tools exist only for one run. Cursor loads a
+# plugin directory for a single invocation with --plugin-dir, and the MCP
+# servers in the plugin's mcp.json need no approval and are not written to any
+# Cursor configuration. Each invocation, including a resume, therefore gets a
+# temporary plugin holding the run's servers, and concurrent runs do not
+# interact. Cursor names the servers plugin-<directory name>-<server>, so the
+# directory name is fixed: a resumed chat then finds the tools under the names
+# it used before. The plugin is created next to the run's own TLC tool
+# configuration, which holds the same entry: Specular stops an interrupted
+# agent with SIGKILL after a short grace period, before the adapter can remove
+# the plugin, and a plugin left behind then stays inside the run directory.
+PLUGIN_NAME = "specular"
 TLC_WAIT_LIMIT_SECONDS = 45
 # server name -> Specular's per-run MCP JSON variable
 _MCP_SOURCES = {"specular_tlc": "SPECULAR_TLC_TOOL_JSON", "specular_context": "SPECULAR_CONTEXT_MCP_JSON"}
@@ -164,51 +165,45 @@ _MCP_SOURCES = {"specular_tlc": "SPECULAR_TLC_TOOL_JSON", "specular_context": "S
 _CONTEXT_PHASES = {"incremental", "main"}
 
 
-def _registered_entries(env: dict[str, str]) -> tuple[Path, dict[str, object]]:
-    """Cursor's user MCP configuration file and the servers it defines (empty if unreadable)."""
-    config = Path(env.get("HOME") or Path.home()) / ".cursor" / "mcp.json"
-    try:
-        servers = json.loads(config.read_text(encoding="utf-8")).get("mcpServers")
-    except (OSError, UnicodeError, ValueError, AttributeError):
-        return config, {}
-    return config, servers if isinstance(servers, dict) else {}
-
-
-def _export_mcp_servers(env: dict[str, str]) -> list[str]:
-    """Export the launch descriptions of the Specular MCP servers this run gets; return their names."""
-    for _, variable in cursor_mcp_launch.SERVERS.values():
-        env.pop(variable, None)
-    config, registered = _registered_entries(env)
-    servers: list[str] = []
+def _run_servers(env: dict[str, str]) -> dict[str, dict[str, object]]:
+    """The Specular MCP server entries this run gets, from Specular's per-run JSON."""
+    servers: dict[str, dict[str, object]] = {}
     for server, source in _MCP_SOURCES.items():
         if server == "specular_context" and env.get("SPECULAR_PHASE") not in _CONTEXT_PHASES:
             continue
         try:
-            entry = json.loads(env.get(source) or "null")["mcpServers"][server]
-            args, server_env = entry["args"], entry.get("env", {})
-        except (ValueError, KeyError, TypeError, AttributeError):
+            entry = dict(json.loads(env.get(source) or "null")["mcpServers"][server])
+        except (ValueError, KeyError, TypeError):
             continue
-        if not (isinstance(args, list) and len(args) == 1 and isinstance(args[0], str)):
-            continue
-        if not isinstance(server_env, dict) or not all(
-            isinstance(key, str) and isinstance(value, str) for key, value in server_env.items()
-        ):
-            continue
-        if registered.get(server) != cursor_mcp_launch.entry(server, SPECULAR_ROOT):
-            print(
-                f"cursor-cli adapter: {config} has no {server} entry for this Specular checkout; "
-                "the agent uses the equivalent shell scripts (run `specular setup` to register it)",
-                file=sys.stderr,
-            )
-            continue
-        server_env = dict(server_env)
         if server == "specular_tlc":
             # Cursor ends every MCP tool call after a fixed 60 s; keep each wait_tlc below it.
-            server_env["SPECULAR_TLC_TOOL_WAIT_LIMIT"] = str(TLC_WAIT_LIMIT_SECONDS)
-        description = json.dumps({"server": args[0], "env": server_env}, sort_keys=True)
-        env[cursor_mcp_launch.SERVERS[server][1]] = base64.b64encode(description.encode()).decode("ascii")
-        servers.append(server)
+            server_env = entry.get("env")
+            entry["env"] = {
+                **(server_env if isinstance(server_env, dict) else {}),
+                "SPECULAR_TLC_TOOL_WAIT_LIMIT": str(TLC_WAIT_LIMIT_SECONDS),
+            }
+        servers[server] = entry
     return servers
+
+
+def _plugin_location(env: dict[str, str]) -> str | None:
+    """The run's TLC tool directory when it exists, else the system temporary directory."""
+    config = env.get("SPECULAR_TLC_TOOL_CONFIG", "")
+    if config and Path(config).parent.is_dir():
+        return str(Path(config).parent)
+    return None
+
+
+def _write_plugin(parent: Path, servers: dict[str, dict[str, object]]) -> Path:
+    """Write a Cursor plugin that provides ``servers`` under ``parent``; return its directory."""
+    plugin = parent / PLUGIN_NAME
+    (plugin / ".cursor-plugin").mkdir(parents=True)
+    (plugin / ".cursor-plugin" / "plugin.json").write_text(json.dumps({"name": PLUGIN_NAME}), encoding="utf-8")
+    # The context server's entry carries the run's request token.
+    fd = os.open(plugin / "mcp.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        json.dump({"mcpServers": servers}, stream, indent=2)
+    return plugin
 
 
 def main(argv: list[str]) -> int:
@@ -287,12 +282,18 @@ def main(argv: list[str]) -> int:
         options.cleanup()
         print(f"cursor-cli adapter: failed to stage prompt: {exc}", file=sys.stderr)
         return 1
+    servers = _run_servers(child_env)
+    plugin_parent: Path | None = None
     try:
-        _export_mcp_servers(child_env)
+        if servers:
+            plugin_parent = Path(tempfile.mkdtemp(prefix="cursor-plugin-", dir=_plugin_location(child_env)))
+            command += ["--plugin-dir", str(_write_plugin(plugin_parent, servers))]
         return run_json_cli("cursor-cli", command, stream_options, child_env=child_env)
     finally:
         options.cleanup()
         stream_options.cleanup()
+        if plugin_parent is not None:
+            shutil.rmtree(plugin_parent, ignore_errors=True)
 
 
 if __name__ == "__main__":

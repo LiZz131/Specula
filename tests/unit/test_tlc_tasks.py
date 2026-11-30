@@ -1062,7 +1062,6 @@ def test_all_adapters_receive_tools_without_skill_changes(tmp_path: Path, phase:
         )
     elif agent == "cursor-cli":
         fixture = json.dumps({"type": "result", "subtype": "success", "result": "ok", "session_id": "s"})
-        env["HOME"] = str(adapters.register_cursor_run_servers(tmp_path / "home"))
     flags = ["--prompt=tool registration smoke", "--max-turns=1", f"--log={tmp_path / 'agent.log'}"]
     if resume and agent == "codex":
         state = tmp_path / "resume.json"
@@ -1100,9 +1099,10 @@ def test_all_adapters_receive_tools_without_skill_changes(tmp_path: Path, phase:
             config = json.loads(observed["opencode_config"])
             assert config["mcp"]["specular_tlc"]["timeout"] == tasks.CLIENT_TIMEOUT_MS
         elif agent == "cursor-cli":
-            # Registered once by setup; the run only exports the launch description.
+            # Passed for this launch only, as a temporary plugin.
             assert "--approve-mcps" not in argv
-            assert "SPECULAR_CURSOR_MCP_TLC" in observed["cursor_mcp"].split()
+            assert "--plugin-dir" in argv
+            assert "specular_tlc" in json.loads(observed["cursor_mcp"])["mcpServers"]
             assert "workspace .cursor" not in observed["stderr"]
         else:
             assert argv[argv.index("--extension") + 1] == env["SPECULAR_TLC_TOOL_EXTENSION"]

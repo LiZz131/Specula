@@ -529,28 +529,20 @@ done
 # skills also serves interactive use, and ~/.cursor/skills takes precedence over
 # same-named skills Cursor finds in ~/.claude/skills or ~/.agents/skills, which
 # may belong to another checkout. Cursor has no `mcp add`; merge into its config.
-# Cursor also cannot add an MCP server for one run, so the per-run TLC task and
-# context tools get constant entries here too; each run supplies their values.
-register_cursor_mcp() {
-  local cursor_output cursor_rc
-  set +e
-  cursor_output="$(python3 -I "$SCRIPT_DIR/setup_cursor_mcp.py" "$HOME/.cursor/mcp.json" "$@" 2>&1)"
-  cursor_rc=$?
-  set -e
-  if [[ $cursor_rc -eq 0 ]]; then
-    print_success "$cursor_output"
-  else
-    print_warning "$cursor_output"
-  fi
-}
 if command_exists cursor-agent && ask_yn "Install Specular skills and MCP servers for Cursor CLI (~/.cursor)?"; then
   setup_skills "$HOME/.cursor/skills" "$SKILLS_SOURCE"
   for entry in "${MCP_SERVERS[@]}"; do
     IFS='|' read -r mcp_name mcp_python mcp_server <<< "$entry"
-    register_cursor_mcp "$mcp_name" "$PROJECT_ROOT" "$mcp_python" "$mcp_server"
-  done
-  for mcp_name in specular_tlc specular_context; do
-    register_cursor_mcp --run-server "$mcp_name" "$PROJECT_ROOT"
+    set +e
+    cursor_output="$(python3 -I "$SCRIPT_DIR/setup_cursor_mcp.py" \
+      "$HOME/.cursor/mcp.json" "$mcp_name" "$PROJECT_ROOT" "$mcp_python" "$mcp_server" 2>&1)"
+    cursor_rc=$?
+    set -e
+    if [[ $cursor_rc -eq 0 ]]; then
+      print_success "$cursor_output"
+    else
+      print_warning "$cursor_output"
+    fi
   done
 fi
 print_status "CI context tools are registered automatically for incremental runs."

@@ -297,10 +297,7 @@ printf '\\n' >> "$FAKE_COMMAND_LOG"
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn(f"--target\t{root / 'home/.cursor/skills'}", commands)
-        # The three static servers, then the per-run TLC task and context servers.
-        self.assertEqual(commands.count("setup_cursor_mcp.py\t"), 5)
-        self.assertIn("--run-server\tspecular_tlc", commands)
-        self.assertIn("--run-server\tspecular_context", commands)
+        self.assertEqual(commands.count("setup_cursor_mcp.py\t"), 3)
         self.assertIn(str(root / "home/.cursor/mcp.json"), commands)
 
     def test_only_agents_on_path_are_prompted(self) -> None:
