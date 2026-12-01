@@ -12,7 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
-- When OpenCode, Pi, Antigravity or Cursor CLI fails for a reason Specular does not classify, such as not being logged in or an unknown model, the terminal and `pipeline.log` now show the CLI's own message next to the phase failure, and name the phase log when the message has more lines or is shortened.
+- When Claude Code, OpenCode, Pi, Antigravity or Cursor CLI fails for a reason Specular does not classify, such as not being logged in or an unknown model, the terminal and `pipeline.log` now show the CLI's own message next to the phase failure, and name the phase log when the message has more lines or is shortened.
 - A repair round now confirms again only the findings the repair can have changed and keeps every other verdict; `--reconfirm-all` restores confirming every current violation.
 - Policy recovery now escalates from continuing the same session to compacting it and then to fresh conversations, stops early when fresh conversations make no progress, and defaults to 40 retries.
 

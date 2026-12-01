@@ -1548,6 +1548,50 @@ class ClaudeCodeAdapter(AdapterCase):
                 r = self.invoke(self.base_flags(base), env_extra={"ADAPTER_EXIT_CODE": native_rc})
                 self.assertEqual(r["returncode"], 1, r["stderr"])
 
+    def _failed_run(self, fixture_text: str, exit_code: str, *, streaming: bool) -> AdapterRun:
+        base = self.sandbox()
+        env_extra = {"ADAPTER_EXIT_CODE": exit_code}
+        if streaming:
+            env_extra["SPECULAR_ACTIVITY_LOG"] = str(base / "out.activity.jsonl")
+        return self.run_adapter(
+            self.CMD,
+            self.base_flags(base),
+            fake_name="claude",
+            fixture_text=fixture_text,
+            record_extra=True,
+            env_extra=env_extra,
+        )
+
+    def test_failed_cli_reports_its_result_message_on_stderr(self) -> None:
+        # Not logged in and an unknown model end in a failed result record;
+        # without it on stderr only the phase log shows the reason.
+        logged_out = {"type": "result", "subtype": "success", "is_error": True, "result": "Not logged in"}
+        no_session = {"type": "result", "subtype": "error_during_execution", "errors": ["No conversation found"]}
+        for record, reason in ((logged_out, "Not logged in"), (no_session, "No conversation found")):
+            for streaming in (False, True):
+                with self.subTest(reason=reason, streaming=streaming):
+                    r = self._failed_run(json.dumps(record) + "\n", "1", streaming=streaming)
+                    self.assertEqual(r["returncode"], 1)
+                    self.assertIn(f"claude-code adapter: CLI exited with status 1: {reason}\n", r["stderr"])
+
+    def test_failed_cli_reports_its_last_plain_line_on_stderr(self) -> None:
+        for streaming in (False, True):
+            with self.subTest(streaming=streaming):
+                r = self._failed_run("Warning: retrying\nError: Settings file not found\n", "1", streaming=streaming)
+                self.assertEqual(r["returncode"], 1)
+                self.assertRegex(
+                    r["stderr"],
+                    r"claude-code adapter: CLI exited with status 1: Error: Settings file not found "
+                    r"\(2 lines; full message in /\S+/out\.log\)\n",
+                )
+
+    def test_successful_or_silent_cli_adds_no_failure_line(self) -> None:
+        for fixture, exit_code in ((self.FIXTURE, "0"), ("", "1")):
+            with self.subTest(exit_code=exit_code):
+                r = self._failed_run(fixture, exit_code, streaming=False)
+                self.assertEqual(r["returncode"], int(exit_code))
+                self.assertNotIn("CLI exited with status", r["stderr"])
+
     def test_rate_limit_in_stream_result_exits_75(self) -> None:
         base = self.sandbox()
         activity = base / "out.activity.jsonl"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from pathlib import Path
 
 _ESCAPE_RE = re.compile(r"\x1b(?:\][^\x07]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~])")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
@@ -21,6 +22,17 @@ def summary(text: str, limit: int | None = SUMMARY_LIMIT) -> str:
     if limit is not None and len(result) > limit:
         return result[: limit - 3].rstrip() + "..."
     return result
+
+
+def failure_reason(reason: str, lines: int, log_path: Path) -> str:
+    """*reason* as one terminal line, naming *log_path* for the full message
+    when the CLI printed *lines* > 1 lines or the reason is shortened."""
+    shown = summary(reason)
+    if lines > 1:
+        return f"{shown} ({lines} lines; full message in {log_path.absolute()})"
+    if shown != summary(reason, None):
+        return f"{shown} (full message in {log_path.absolute()})"
+    return shown
 
 
 def readable(text: str) -> str:
