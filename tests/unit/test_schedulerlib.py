@@ -735,6 +735,7 @@ class TestMainLoop(Base):
             "--agent=claude-code": True,
             f"--agent-config={mixed}": True,
             f"--agent-config={root / 'missing.json'}": True,  # unreadable: keep the gate
+            "--agent-config=~no-such-user-specular/x.json": True,  # unexpandable: keep the gate
         }
         s = LoopSched(quota_answers=[True] * len(cases))
         s.log_dir = str(root)

@@ -317,7 +317,7 @@ class Scheduler:
             elif flag.startswith("--agent-config="):
                 try:
                     routing = load_agent_routing(Path(flag.split("=", 1)[1]).expanduser())
-                except AgentConfigError:
+                except (AgentConfigError, RuntimeError):  # RuntimeError: unknown ~user
                     return None
                 selections = [routing.default, *(routing.profiles[name] for name in routing.phases.values())]
                 return {selection.agent for selection in selections}
