@@ -2767,6 +2767,24 @@ class OpenCodeAdapter(AdapterCase):
         self.assertEqual(result["returncode"], 75, result["stderr"])
         self.assertIn("rate limit hit", result["stderr"])
 
+    def test_plan_usage_limit_maps_to_retry_status(self) -> None:
+        # OpenCode Go's limit messages name a usage limit, not a rate limit.
+        base = self.sandbox()
+        record = {
+            "type": "error",
+            "sessionID": "ses_go",
+            "error": {"name": "APIError", "data": {"message": "5-hour usage limit reached. Resets in 2h13m."}},
+        }
+        result = self.run_adapter(
+            self.CMD,
+            self.base_flags(base),
+            fake_name="opencode",
+            fixture_text=json.dumps(record) + "\n",
+            env_extra={"ADAPTER_EXIT_CODE": "1"},
+            record_extra=True,
+        )
+        self.assertEqual(result["returncode"], 75, result["stderr"])
+
     def test_rate_limit_phrase_in_agent_text_is_not_a_retry_signal(self) -> None:
         base = self.sandbox()
         records = [
@@ -4812,6 +4830,33 @@ class CodexAdapter(AdapterCase):
         )
         self.assertEqual(r["returncode"], 75, r["stderr"])
 
+    def test_plan_usage_limit_maps_to_retry_status(self) -> None:
+        # Codex's text for usage_limit_reached (codex-rs protocol/src/error.rs);
+        # exec --json keeps only the message, which names no 429 or rate limit.
+        cases = {
+            "You\u2019ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit "
+            "https://chatgpt.com/settings/usage to purchase more credits or try again at 3:05 PM.": 75,
+            "You\u2019ve hit your usage limit. Try again later.": 75,
+            # Credits and spend caps need someone to act; waiting does not help.
+            "Your workspace is out of credits. Add credits to continue.": 1,
+            "You hit your spend cap set in your workspace. Increase your spend cap to continue.": 1,
+        }
+        for message, expected in cases.items():
+            with self.subTest(message=message[:40]):
+                base = self.sandbox()
+                r = self.run_adapter(
+                    self.CMD,
+                    self.base_flags(base),
+                    fake_name="codex",
+                    fixture_text=json.dumps({"type": "turn.failed", "error": {"message": message}}),
+                    env_extra={
+                        "SPECULAR_ACTIVITY_LOG": str(base / "out.activity.jsonl"),
+                        "ADAPTER_EXIT_CODE": "1",
+                    },
+                    record_extra=True,
+                )
+                self.assertEqual(r["returncode"], expected, r["stderr"])
+
     def test_streaming_plain_policy_diagnostic_uses_failed_cli_status(self) -> None:
         fixture = "\n".join(
             [
@@ -5399,6 +5444,41 @@ class CopilotAdapter(AdapterCase):
         )
         self.assertEqual(result["returncode"], 74, result["stderr"])
         self.assertEqual(json.loads(state.read_text())["session_id"], session_id)
+
+    def test_structured_rate_limit_code_maps_to_retry_status(self) -> None:
+        # Copilot classifies limits in errorType/errorCode; the message text
+        # alone need not name them.
+        base = self.sandbox()
+        session_id = "44444444-4444-4444-8444-444444444444"
+        fixture = "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "session.error",
+                        "data": {
+                            "errorType": "rate_limit",
+                            "errorCode": "user_weekly_rate_limited",
+                            "message": "Sorry, you have reached your weekly limit. Please try again in 3 hours.",
+                        },
+                    }
+                ),
+                json.dumps({"type": "result", "sessionId": session_id, "exitCode": 1, "usage": {}}),
+            ]
+        )
+        result = self.run_adapter(
+            self.CMD,
+            self.base_flags(base),
+            fake_name="copilot",
+            fixture_text=fixture,
+            env_extra={
+                "ADAPTER_EXIT_CODE": "1",
+                "SPECULAR_ACTIVITY_LOG": str(base / "out.activity.jsonl"),
+                "COPILOT_HELP_TEXT": "--autopilot\n--output-format\n--stream",
+                "TMPDIR": str(base),
+            },
+            run_dir=base,
+        )
+        self.assertEqual(result["returncode"], 75, result["stderr"])
 
     def test_resume_plumbing_environment_is_stripped_before_spawn(self) -> None:
         base = self.sandbox()

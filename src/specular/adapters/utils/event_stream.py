@@ -272,9 +272,14 @@ def _pi_tool_result_text(result: object) -> str:
     )
 
 
+# Plan usage limits that reset on their own count as rate limits: Codex's
+# "You've hit your usage limit. ... Try again at <time>." (usage_limit_reached)
+# and OpenCode Go's "5-hour usage limit reached" carry no 429 or "rate limit"
+# in the text. Exhausted credits and spend caps need someone to act, so they
+# stay ordinary failures.
 _RATE_LIMIT_RE = re.compile(
     r"(?:\b429\b|rate[\s_-]*limit|too many requests|quota|resource[\s_-]*exhausted|"
-    r"insufficient[\s_-]*quota)",
+    r"insufficient[\s_-]*quota|usage[\s_-]*limit)",
     re.IGNORECASE,
 )
 
@@ -291,7 +296,9 @@ def _looks_rate_limited(value: object, depth: int = 0) -> bool:
         status_code = value.get(key)
         if status_code == 429 or status_code == "429":
             return True
-    for key in ("name", "type", "code", "message", "errorMessage", "responseBody"):
+    # errorType/errorCode: Copilot's session.error (e.g. "rate_limit",
+    # "user_weekly_rate_limited"), whose message need not name the limit.
+    for key in ("name", "type", "code", "errorType", "errorCode", "message", "errorMessage", "responseBody"):
         if _looks_rate_limited(value.get(key), depth + 1):
             return True
     return any(_looks_rate_limited(value.get(key), depth + 1) for key in ("data", "error"))
