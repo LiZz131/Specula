@@ -579,6 +579,15 @@ def _failing_cli(
         (["Cannot use this model: nope. Available models: auto, grok-4.7-low"], 1),
         # Provider failures in the CLI's own text (not yet observed verbatim).
         (["Error: 429 Too Many Requests: rate limit exceeded"], RATE_LIMIT_RC),
+        # Plan usage limit as reported on the Cursor forum (cursor-agent 2025.08.09).
+        (
+            [
+                "You've hit your usage limit",
+                "Switch to Auto for more usage or set a Spend Limit to continue with Sonnet.",
+                "Your usage limits will reset when your monthly cycle ends on 12/1/2026.",
+            ],
+            RATE_LIMIT_RC,
+        ),
         (["Error: HTTP 503 service unavailable"], TRANSIENT_FAILURE_RC),
         (["Error: output blocked by content filtering policy"], POLICY_BLOCKED_RC),
     ],
