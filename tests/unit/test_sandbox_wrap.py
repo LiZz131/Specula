@@ -8,6 +8,7 @@ outer layer, never nested.
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import shutil
@@ -16,6 +17,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from specular.adapters.utils.sandbox import warn_unsupported
 from specular.adapters.utils.sandbox import wrap as _maybe_wrap_sandbox
 
 BASE = ["claude", "--print", "--dangerously-skip-permissions", "--output-format", "json"]
@@ -90,6 +92,27 @@ class SandboxWrapTests(unittest.TestCase):
                 "agent",
             ],
         )
+
+
+class UnsupportedAgentWarningTests(unittest.TestCase):
+    def _warnings(self, sandbox: str | None, agents: list[str]) -> str:
+        env = {} if sandbox is None else {"SPECULAR_SANDBOX": sandbox}
+        with mock.patch.dict(os.environ, env), mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            if sandbox is None:
+                os.environ.pop("SPECULAR_SANDBOX", None)
+            warn_unsupported(agents)
+        return stderr.getvalue()
+
+    def test_each_unsupported_agent_is_warned_once(self) -> None:
+        lines = self._warnings("on", ["pi", "claude-code", "opencode", "pi"]).splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertIn("agent 'opencode' does not support the sandbox; running it without the sandbox", lines[0])
+        self.assertIn("agent 'pi'", lines[1])
+
+    def test_supported_agents_or_sandbox_off_are_silent(self) -> None:
+        self.assertEqual(self._warnings("on", ["claude-code", "codex", "cursor-cli"]), "")
+        self.assertEqual(self._warnings(None, ["pi"]), "")
+        self.assertEqual(self._warnings("off", ["pi"]), "")
 
 
 @unittest.skipUnless(shutil.which("node"), "Node.js is required")

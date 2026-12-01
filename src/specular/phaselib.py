@@ -42,6 +42,7 @@ import specular.progress as progress
 from specular import brief as modeling_brief
 from specular import policy_recovery, quota, rename_check, resumelib, tlc_tasks
 from specular.adapters.utils.policy import POLICY_BLOCKED_RC
+from specular.adapters.utils.sandbox import warn_unsupported as warn_unsandboxed_agents
 from specular.adapters.utils.transient import AUTH_REFRESH_FAILURE_RC, TRANSIENT_FAILURE_RC
 from specular.agent_config import codex_profile_name_error
 from specular.context_control import CONFIRMATION_YIELD_RC, CONTEXT_CONTROL_PHASES
@@ -1293,6 +1294,7 @@ class Phase:
         if not adapter.is_file():
             print(f"ERROR: Unknown agent '{agent}' — adapter not found at {adapter}")
             return 1
+        warn_unsandboxed_agents([agent])
         self._rate_limit_agent = agent
 
         ws = Workspace(targets, artifact=artifact, opts=extra)
@@ -3905,6 +3907,7 @@ Output:
         if not adapter.is_file():
             print(f"ERROR: Unknown agent '{agent}' — adapter not found at {adapter}")
             return 1
+        warn_unsandboxed_agents([agent])
         self._rate_limit_agent = agent
 
         ws = Workspace(targets)

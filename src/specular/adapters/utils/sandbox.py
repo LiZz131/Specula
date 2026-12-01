@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from collections.abc import Iterable
 
 
@@ -39,3 +40,19 @@ def wrap(cmd: list[str], work_dir: str, *, write: Iterable[str] = ()) -> list[st
     for path in write:
         wrapped += ["--write", path]
     return [*wrapped, "--", *cmd]
+
+
+# The agents whose adapter runs them in the sandbox.
+SUPPORTED_AGENTS = ("claude-code", "codex", "cursor-cli")
+
+
+def warn_unsupported(agents: Iterable[str]) -> None:
+    """Warn about each agent that runs without the sandbox although ``SPECULAR_SANDBOX=on``."""
+    if os.environ.get("SPECULAR_SANDBOX", "").lower() != "on":
+        return
+    for agent in sorted(set(agents) - set(SUPPORTED_AGENTS)):
+        print(
+            f"WARNING: SPECULAR_SANDBOX=on, but agent '{agent}' does not support the sandbox; "
+            f"running it without the sandbox (supported: {', '.join(SUPPORTED_AGENTS)})",
+            file=sys.stderr,
+        )

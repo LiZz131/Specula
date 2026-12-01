@@ -55,6 +55,7 @@ from specular import (
 )
 from specular import quota as _quota
 from specular.adapters.utils.run_lock import inherited_run_lock_fds
+from specular.adapters.utils.sandbox import warn_unsupported as warn_unsandboxed_agents
 from specular.agent_config import (
     AgentConfigError,
     AgentRouting,
@@ -2126,6 +2127,7 @@ class Pipeline:
                     file=sys.stderr,
                 )
                 raise SystemExit(1)
+        warn_unsandboxed_agents(self._configured_agents())
 
     def get_work_dir(self, name: str) -> str:
         """Legacy: $PWD is evaluated at call time — after the single-target cd.
