@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Added Cursor CLI as a supported agent (`--agent=cursor-cli`), including per-phase selection with `--agent-config`, exact chat resume, usage reporting, skills and MCP tools installed by `specular setup`.
+
 ### Changed
 
 - A repair round now confirms again only the findings the repair can have changed and keeps every other verdict; `--reconfirm-all` restores confirming every current violation.
