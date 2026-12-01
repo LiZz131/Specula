@@ -70,7 +70,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Collection, Mapping, Sequence
 from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
@@ -107,6 +107,8 @@ Options:
   --threshold-7day N  Usage % to pause at for longer windows, such as
                       Claude's 7-day window or Cursor's billing cycle
                       (default: 95); alias: --threshold-long
+                      (Cursor's usage is checked only with
+                      SPECULAR_CURSOR_QUOTA=1)
   --windows N         Max resets to wait through (default: 3)
   --queue FILE     Task queue file (default: scripts/exp/tasks.queue)
   --max-turns N    Max agent turns per task (default: 0 = unlimited)
@@ -264,18 +266,28 @@ class Scheduler:
         return None
 
     # ── usage gate ──────────────────────────────────────────────────────────
-    def check_usage(self, agents: Sequence[str] = ("claude-code",)) -> bool:
+    def check_usage(
+        self,
+        agents: Sequence[str] = ("claude-code",),
+        models: Mapping[str, Collection[str | None]] | None = None,
+    ) -> bool:
         """True = under quota, proceed. When an agent is over a threshold,
         writes the earliest resets_at into .reset_at and returns False. A
-        fetch or parse failure warns and proceeds."""
+        fetch or parse failure warns and proceeds. *models* lists the models a
+        task may run per agent (Cursor's usage depends on the model)."""
         resets: list[str] = []
         over_any = False
         self.over_report = ""
-        for agent in agents:
+        queries = [(agent, model) for agent in agents for model in sorted((models or {}).get(agent) or {None}, key=str)]
+        for agent, model in queries:
             check = quota.check_for_agent(agent)
             if check is None:
                 continue
-            status = check(quota.QuotaQuery(usage_script=EXP_DIR / "usage.sh", claude_alias=self.claude_alias))
+            query = quota.QuotaQuery(usage_script=EXP_DIR / "usage.sh", claude_alias=self.claude_alias, model=model)
+            try:
+                status = check(query)
+            except Exception:  # a failing check must not stop the scheduler
+                status = quota.QuotaStatus(error="fetch")
             # Raw provider output for debugging; Claude's keeps its old name.
             name = ".usage.json" if agent == "claude-code" else f".usage-{agent}.json"
             Path(f"{self.log_dir}/{name}").write_bytes(status.raw)
@@ -292,30 +304,43 @@ class Scheduler:
                 over_any = True
                 resets += [window.resets_at for window, _ in over]
                 described = ", ".join(quota.describe(window, threshold) for window, threshold in over)
-                self.over_report = f"{self.over_report}; {agent} {described}".lstrip("; ")
+                if f"{agent} {described}" not in self.over_report:  # e.g. one Claude account, two models
+                    self.over_report = f"{self.over_report}; {agent} {described}".lstrip("; ")
         if not over_any:
             return True
         known = sorted(r for r in resets if r)
         Path(f"{self.log_dir}/.reset_at").write_text(known[0] if known else "")
         return False
 
-    def task_agents(self, idx: int) -> set[str] | None:
-        """Agents task idx may run: its --agent (the pipeline default is
-        claude-code), or the default profile and every profile routed to a
-        phase in its --agent-config. None when that config is unreadable; the
+    def task_models(self, idx: int) -> dict[str, set[str | None]] | None:
+        """Models task idx may run, by agent: its --agent and --model (the
+        pipeline default is claude-code), or the default profile and every
+        profile routed to a phase in its --agent-config. A model of None is
+        the agent's own default. None when that config is unreadable; the
         pipeline then reports the error itself."""
-        agent = "claude-code"
+        default_model = os.environ.get("SPECULAR_MODEL") or None  # as the pipeline resolves an unset model
+        agent, model = "claude-code", default_model
         for flag in self.task_flags[idx].split():
             if flag.startswith("--agent="):
                 agent = flag.split("=", 1)[1]
+            elif flag.startswith("--model="):
+                model = flag.split("=", 1)[1] or None
             elif flag.startswith("--agent-config="):
                 try:
                     routing = load_agent_routing(Path(flag.split("=", 1)[1]).expanduser())
                 except (AgentConfigError, RuntimeError):  # RuntimeError: unknown ~user
                     return None
-                selections = [routing.default, *(routing.profiles[name] for name in routing.phases.values())]
-                return {selection.agent for selection in selections}
-        return {agent}
+                models: dict[str, set[str | None]] = {}
+                for selection in [routing.default, *(routing.profiles[name] for name in routing.phases.values())]:
+                    chosen = default_model if selection.model is None else selection.model or None
+                    models.setdefault(selection.agent, set()).add(chosen)
+                return models
+        return {agent: {model}}
+
+    def task_agents(self, idx: int) -> set[str] | None:
+        """Agents task idx may run; None when its --agent-config is unreadable."""
+        models = self.task_models(idx)
+        return None if models is None else set(models)
 
     def quota_agents(self, idx: int) -> list[str]:
         """Agents of task idx whose quota is checked before it starts, noting
@@ -333,9 +358,13 @@ class Scheduler:
             )
         return checked
 
-    def wait_for_quota(self, agents: Sequence[str] = ("claude-code",)) -> bool:
+    def wait_for_quota(
+        self,
+        agents: Sequence[str] = ("claude-code",),
+        models: Mapping[str, Collection[str | None]] | None = None,
+    ) -> bool:
         """Block until under quota; False once MAX_WINDOWS resets are exhausted."""
-        while not self.check_usage(agents):
+        while not self.check_usage(agents, models):
             over = f"Over quota: {self.over_report}" if self.over_report else "Over quota"
             self.windows_used += 1
             if self.windows_used > self.max_windows:
@@ -524,7 +553,7 @@ class Scheduler:
             # fill worker slots
             while len(active) < self.workers and task_idx < len(self.task_targets):
                 agents = self.quota_agents(task_idx)
-                if agents and not self.wait_for_quota(agents):
+                if agents and not self.wait_for_quota(agents, self.task_models(task_idx)):
                     self.log(f"Draining {len(active)} active tasks...")
                     for t in active:
                         t.join()

@@ -21,7 +21,7 @@ import tempfile
 import threading
 import time
 import unittest
-from collections.abc import Sequence
+from collections.abc import Collection, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -342,7 +342,11 @@ class QuotaSched(Sched):
         super().__init__()
         self.answers = list(answers)
 
-    def check_usage(self, agents: Sequence[str] = ("claude-code",)) -> bool:
+    def check_usage(
+        self,
+        agents: Sequence[str] = ("claude-code",),
+        models: Mapping[str, Collection[str | None]] | None = None,
+    ) -> bool:
         return self.answers.pop(0)
 
 
@@ -681,7 +685,11 @@ class LoopSched(Sched):
         self.peak = 0
         self._cnt_lock = threading.Lock()
 
-    def wait_for_quota(self, agents: Sequence[str] = ("claude-code",)) -> bool:
+    def wait_for_quota(
+        self,
+        agents: Sequence[str] = ("claude-code",),
+        models: Mapping[str, Collection[str | None]] | None = None,
+    ) -> bool:
         if self.quota_answers is None:
             return True
         return self.quota_answers.pop(0)

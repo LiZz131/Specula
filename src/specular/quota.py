@@ -164,6 +164,8 @@ def cursor_windows(body: bytes, model: str | None) -> tuple[QuotaWindow, ...] | 
 
 def cursor_quota(query: QuotaQuery) -> QuotaStatus:
     """Cursor plan usage for the account `cursor-agent` is logged into."""
+    if os.environ.get("CURSOR_API_KEY") or os.environ.get("CURSOR_CONFIG_DIR"):
+        return QuotaStatus(error="unavailable")  # the run may use another account than the stored login
     try:
         token = json.loads(_cursor_auth_file().read_text())["accessToken"]
     except (OSError, ValueError, KeyError, TypeError):
@@ -171,11 +173,9 @@ def cursor_quota(query: QuotaQuery) -> QuotaStatus:
     if not isinstance(token, str) or not token:
         return QuotaStatus(error="unavailable")
     request = urllib.request.Request(
-        CURSOR_USAGE_URL,
-        data=b"{}",
-        method="POST",
-        headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
+        CURSOR_USAGE_URL, data=b"{}", method="POST", headers={"Content-Type": "application/json"}
     )
+    request.add_unredirected_header("Authorization", f"Bearer {token}")  # not forwarded on a redirect
     try:
         with urllib.request.urlopen(request, timeout=CURSOR_USAGE_TIMEOUT_SECONDS) as response:
             raw = response.read()
@@ -202,11 +202,21 @@ NO_QUOTA_CHECK = {
 }
 
 
+# Checks that run only when their environment variable is set. Cursor's reads
+# an undocumented endpoint.
+OPT_IN_CHECKS = {"cursor-cli": "SPECULAR_CURSOR_QUOTA"}
+
+
 def check_for_agent(agent: str) -> QuotaCheck | None:
+    flag = OPT_IN_CHECKS.get(agent)
+    if flag and os.environ.get(flag, "").lower() not in {"1", "true", "yes", "on"}:
+        return None
     return QUOTA_CHECKS.get(agent)
 
 
 def no_check_reason(agent: str) -> str:
+    if agent in OPT_IN_CHECKS:
+        return f"off unless {OPT_IN_CHECKS[agent]}=1"
     return NO_QUOTA_CHECK.get(agent, "no usage query is known for this agent")
 
 
@@ -269,7 +279,10 @@ def wait_for_quota(
     query = QuotaQuery(usage_script=Path(usage_script), claude_alias=claude_alias, model=model)
 
     while True:
-        status = check(query)
+        try:
+            status = check(query)
+        except Exception:  # a failing check must not stop the run
+            status = QuotaStatus(error="fetch")
         if status.error == "unavailable":
             if reactive and waits == 0:
                 _sleep_fallback(
