@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import os
 import re
 import tempfile
@@ -708,6 +709,64 @@ class TestMainLoop(Base):
         s.main_loop()
         self.assertEqual(s.spawned, [0])
         self.assertIn("Draining 1 active tasks...", s.lines)
+
+    def test_quota_is_checked_only_before_tasks_that_run_claude_code(self) -> None:
+        root = self.tmp()
+        codex_only = root / "codex.json"
+        codex_only.write_text(
+            json.dumps({"version": 1, "default_profile": "codex", "profiles": {"codex": {"agent": "codex"}}})
+        )
+        mixed = root / "mixed.json"
+        mixed.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "default_profile": "codex",
+                    "profiles": {"codex": {"agent": "codex"}, "claude": {"agent": "claude-code"}},
+                    "phases": {"analyze": "claude"},
+                }
+            )
+        )
+        cases = {
+            "--agent=codex": False,
+            "--skip-analysis --agent=copilot-cli": False,
+            f"--agent-config={codex_only}": False,
+            "": True,  # the pipeline's default agent is claude-code
+            "--agent=claude-code": True,
+            f"--agent-config={mixed}": True,
+            f"--agent-config={root / 'missing.json'}": True,  # unreadable: keep the gate
+            "--agent-config=~no-such-user-specular/x.json": True,  # unexpandable: keep the gate
+        }
+        s = LoopSched(quota_answers=[True] * len(cases))
+        s.log_dir = str(root)
+        s.workers = 1
+        s.task_targets = [f"t{i}|a/b|Go|r" for i in range(len(cases))]
+        s.task_flags = list(cases)
+        s.main_loop()
+        self.assertEqual(sorted(s.spawned), list(range(len(cases))))
+        self.assertEqual(len(s.quota_answers or []), len(cases) - sum(cases.values()))
+
+    def test_queue_without_claude_code_runs_while_claude_is_over_quota(self) -> None:
+        s = LoopSched(quota_answers=[False])
+        s.log_dir = str(self.tmp())
+        s.workers = 1
+        s.task_targets = ["t0|a/b|Go|r", "t1|a/b|Go|r"]
+        s.task_flags = ["--agent=codex", "--agent=codex"]
+        s.main_loop()
+        self.assertEqual(s.spawned, [0, 1])
+        self.assertEqual(s.quota_answers, [False])  # never consulted
+
+    def test_agents_without_a_usage_check_are_noted_once(self) -> None:
+        s = LoopSched()
+        s.log_dir = str(self.tmp())
+        s.workers = 1
+        s.task_targets = [f"t{i}|a/b|Go|r" for i in range(4)]
+        s.task_flags = ["--agent=codex", "--agent=codex", "--agent=claude-code", "--agent=new-agent"]
+        s.main_loop()
+        notes = [line for line in s.lines if "no pre-run usage check" in line]
+        self.assertEqual(len(notes), 2)
+        self.assertIn(f"for codex ({sl.NO_PRE_RUN_USAGE_CHECK['codex']})", notes[0])
+        self.assertIn("for new-agent (no usage query is known for this agent)", notes[1])
 
 
 class TestSummary(Base):
