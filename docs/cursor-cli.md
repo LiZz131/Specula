@@ -52,8 +52,10 @@ Specular checks your Cursor plan usage only when `SPECULAR_CURSOR_QUOTA=1` is se
 
 With `--orchestration=single-session` and `--incremental`, Cursor CLI has no command that compacts a conversation from a script. When the controller requests compaction, Specular continues the same chat without compacting it, as with Antigravity CLI; Cursor summarizes the conversation itself when the context window fills. Policy recovery likewise skips its compaction step for Cursor CLI: after the same-session continuations it starts a fresh conversation.
 
-## Limitations
+## Sandbox
 
-- The optional agent sandbox (`SPECULAR_SANDBOX=on`) is not available for Cursor CLI.
+With `SPECULAR_SANDBOX=on`, Cursor runs in the same sandbox as Claude Code and Codex (see [Optional sandbox dependencies](Usage.md#optional-sandbox-dependencies)). Cursor exits unless it can write its own state, so the sandbox also allows writes to `chats`, `projects`, and `sandbox-policies` in Cursor's configuration directory (`~/.cursor`, or `CURSOR_CONFIG_DIR`). The rest of that directory, including `mcp.json`, skills, rules, hooks, and plugins, stays read-only.
+
+## Limitations
 - Cursor does not provide Specular's agent-side stop gate.
 - `--max-turns` is accepted but not enforced.

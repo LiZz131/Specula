@@ -278,7 +278,15 @@ def _env(tmp_path: Path, bin_dir: Path, **extra: str) -> dict[str, str]:
         key: value
         for key, value in os.environ.items()
         if not key.startswith(
-            ("CURSOR_", "SPECULAR_TLC_TOOL_", "SPECULAR_CONTEXT_", "SPECULAR_PHASE", "SPECULAR_TARGET", "SPECULAR_WORK")
+            (
+                "CURSOR_",
+                "SPECULAR_TLC_TOOL_",
+                "SPECULAR_CONTEXT_",
+                "SPECULAR_PHASE",
+                "SPECULAR_TARGET",
+                "SPECULAR_WORK",
+                "SPECULAR_SANDBOX",
+            )
         )
     }
     env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
@@ -866,6 +874,62 @@ def test_plugin_left_by_a_killed_adapter_stays_in_the_run_directory(tmp_path: Pa
     assert result.returncode != 0
     plugin = Path(seen.read_text())
     assert plugin.is_dir() and plugin.parent.parent == tools
+
+
+def _recording_node(bin_dir: Path, calls: Path) -> None:
+    """A fake `node` that records the sandbox backend's arguments and runs the wrapped command."""
+    node = bin_dir / "node"
+    node.write_text(
+        f'#!/usr/bin/env bash\nprintf "%s\\n" "$@" > {str(calls)!r}\n'
+        'while [[ "$1" != "--" ]]; do shift; done\nshift\nexec "$@"\n',
+        encoding="utf-8",
+    )
+    node.chmod(0o755)
+
+
+def test_sandbox_wraps_cursor_and_allows_only_its_state_dirs(tmp_path: Path) -> None:
+    bin_dir, capture, calls = tmp_path / "bin", tmp_path / "capture.json", tmp_path / "sandbox-args.txt"
+    _recording_cli(bin_dir, capture)
+    _recording_node(bin_dir, calls)
+    work_dir = tmp_path / "run"
+    work_dir.mkdir()
+    env = _env(
+        tmp_path,
+        bin_dir,
+        SPECULAR_SANDBOX="on",
+        SPECULAR_SANDBOX_BACKEND="/x/backend.mjs",
+        SPECULAR_WORK_DIR=str(work_dir),
+        SPECULAR_TLC_TOOL_JSON=_tlc_tool_json(),
+    )
+    result = _run(["--prompt=x", f"--log={tmp_path / 'p.log'}"], env, tmp_path)
+    assert result.returncode == 0, result.stderr
+
+    config = tmp_path / "cursor-config"
+    state = [config / name for name in ("chats", "projects", "sandbox-policies")]
+    args = calls.read_text().splitlines()
+    separator = args.index("--")
+    assert args[:separator] == [
+        "/x/backend.mjs",
+        "--workspace",
+        str(work_dir),
+        *[item for path in state for item in ("--write", str(path))],
+    ]
+    assert all(path.is_dir() for path in state)  # srt ignores a write path that does not exist
+    # The sandbox wraps the whole Cursor command, including the run's plugin.
+    recorded = json.loads(capture.read_text())
+    assert args[separator + 1 :] == ["cursor-agent", *recorded["argv"]]
+    assert "--plugin-dir" in recorded["argv"]
+
+
+def test_sandbox_off_launches_cursor_directly(tmp_path: Path) -> None:
+    bin_dir, capture, calls = tmp_path / "bin", tmp_path / "capture.json", tmp_path / "sandbox-args.txt"
+    _recording_cli(bin_dir, capture)
+    _recording_node(bin_dir, calls)
+    for extra in ({}, {"SPECULAR_SANDBOX": "off"}):
+        result = _run(["--prompt=x", f"--log={tmp_path / 'p.log'}"], _env(tmp_path, bin_dir, **extra), tmp_path)
+        assert result.returncode == 0, result.stderr
+    assert not calls.exists()
+    assert not (tmp_path / "cursor-config" / "sandbox-policies").exists()
 
 
 def test_plugin_is_removed_when_cursor_fails(tmp_path: Path) -> None:

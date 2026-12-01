@@ -26,10 +26,12 @@ posture cannot be expressed in srt's settings-file schema.
 ## Usage
 
 ```bash
-backend.mjs --workspace DIR [--config PATH] -- CMD [ARGS...]
+backend.mjs --workspace DIR [--config PATH] [--write PATH]... -- CMD [ARGS...]
 ```
 
 `--workspace` is the writable run directory (`${WORKSPACE}` in the config).
+`--write` adds a writable path for one run; an agent adapter uses it for the
+agent's own state (Cursor CLI: `chats`, `projects`, `sandbox-policies`).
 Config is resolved in order: `--config PATH` → `<cwd>/.specular/sandbox.json` →
 `~/.specular/sandbox.json` (written from the default on first run).
 

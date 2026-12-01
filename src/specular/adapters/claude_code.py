@@ -45,6 +45,7 @@ if __package__:
     )
     from .utils.resume import ResumeStateError, capture_session_id, read_session_id
     from .utils.run_lock import inherited_run_lock_fds
+    from .utils.sandbox import wrap as _maybe_wrap_sandbox
     from .utils.transient import (
         AUTH_REFRESH_FAILURE_RC,
         TRANSIENT_FAILURE_RC,
@@ -72,6 +73,7 @@ else:
         read_session_id,
     )
     from utils.run_lock import inherited_run_lock_fds  # type: ignore[import-not-found, no-redef]
+    from utils.sandbox import wrap as _maybe_wrap_sandbox  # type: ignore[import-not-found, no-redef]
     from utils.transient import (  # type: ignore[import-not-found, no-redef]
         AUTH_REFRESH_FAILURE_RC,
         TRANSIENT_FAILURE_RC,
@@ -94,38 +96,6 @@ def _derived_path(log_file: str, suffix: str) -> str:
     """Mirror bash `${LOG_FILE%.log}<suffix>`."""
     stem = log_file[:-4] if log_file.endswith(".log") else log_file
     return stem + suffix
-
-
-def _maybe_wrap_sandbox(cmd: list[str], work_dir: str) -> list[str]:
-    """Optionally wrap the agent command in the outer srt sandbox (M1.3).
-
-    Opt-in via ``SPECULAR_SANDBOX=on``; additive — when off/unset the command is
-    returned byte-for-byte (legacy). One outer srt layer wraps claude and every
-    descendant it spawns (TLC / MCP / build); the inner
-    ``--dangerously-skip-permissions`` stays, so the agent runs YOLO with no
-    nested second sandbox. Backend path is repo-relative but overridable via
-    ``SPECULAR_SANDBOX_BACKEND`` (e.g. an installed layout).
-    """
-    if os.environ.get("SPECULAR_SANDBOX", "").lower() != "on":
-        return cmd
-    backend = os.environ.get("SPECULAR_SANDBOX_BACKEND") or os.path.normpath(
-        os.path.join(
-            os.path.dirname(os.path.abspath(__file__)),
-            "..",
-            "..",
-            "..",
-            "scripts",
-            "launch",
-            "sandbox",
-            "backend.mjs",
-        )
-    )
-    workspace = work_dir or os.getcwd()
-    wrapped = ["node", backend, "--workspace", workspace]
-    config = os.environ.get("SPECULAR_SANDBOX_CONFIG", "")
-    if config:
-        wrapped += ["--config", config]
-    return [*wrapped, "--", *cmd]
 
 
 def _parse_result(raw_text: str) -> dict[str, Any] | None:

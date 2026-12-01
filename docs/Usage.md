@@ -38,7 +38,7 @@ Model checking can be long-running and memory-intensive. On machines with limite
 
 The agent sandbox is **disabled by default** and its dependencies are **not installed** by `specular setup`. Normal runs do not need SRT or Bubblewrap.
 
-To enable the sandbox for Claude Code or Codex, install Node.js 20.11+ and SRT:
+To enable the sandbox for Claude Code, Codex, or Cursor CLI, install Node.js 20.11+ and SRT:
 
 ```bash
 npm install -g @anthropic-ai/sandbox-runtime

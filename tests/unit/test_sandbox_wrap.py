@@ -8,11 +8,15 @@ outer layer, never nested.
 
 from __future__ import annotations
 
+import json
 import os
+import shutil
+import subprocess
 import unittest
+from pathlib import Path
 from unittest import mock
 
-from specular.adapters.claude_code import _maybe_wrap_sandbox
+from specular.adapters.utils.sandbox import wrap as _maybe_wrap_sandbox
 
 BASE = ["claude", "--print", "--dangerously-skip-permissions", "--output-format", "json"]
 
@@ -66,6 +70,43 @@ class SandboxWrapTests(unittest.TestCase):
         backend = got[1]
         self.assertTrue(backend.endswith(os.path.join("scripts", "launch", "sandbox", "backend.mjs")))
         self.assertTrue(os.path.exists(backend))
+
+    def test_adapter_write_paths_are_forwarded(self) -> None:
+        with mock.patch.dict(os.environ, {"SPECULAR_SANDBOX": "on", "SPECULAR_SANDBOX_BACKEND": "/x/backend.mjs"}):
+            os.environ.pop("SPECULAR_SANDBOX_CONFIG", None)
+            got = _maybe_wrap_sandbox(["agent"], "/tmp/ws", write=["/state/a", "/state/b"])
+        self.assertEqual(
+            got,
+            [
+                "node",
+                "/x/backend.mjs",
+                "--workspace",
+                "/tmp/ws",
+                "--write",
+                "/state/a",
+                "--write",
+                "/state/b",
+                "--",
+                "agent",
+            ],
+        )
+
+
+@unittest.skipUnless(shutil.which("node"), "Node.js is required")
+class BackendTranslationTests(unittest.TestCase):
+    def test_write_paths_add_to_the_configuration(self) -> None:
+        backend = Path(__file__).resolve().parents[2] / "scripts" / "launch" / "sandbox" / "backend.mjs"
+        script = (
+            f"import {{ translate }} from {json.dumps(backend.as_uri())};\n"
+            "const cfg = { write: { allow: ['${WORKSPACE}'] } };\n"
+            "process.stdout.write(JSON.stringify(translate(cfg, '/ws', ['~/.agent/chats']).filesystem.allowWrite));\n"
+        )
+        env = {**os.environ, "HOME": "/home/u", "SPECULAR_SANDBOX_EXTRA_WRITE": "/extra"}
+        result = subprocess.run(
+            ["node", "--input-type=module", "-e", script], capture_output=True, text=True, env=env, check=False
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), ["/ws", "/extra", "/home/u/.agent/chats"])
 
 
 if __name__ == "__main__":

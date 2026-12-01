@@ -35,6 +35,7 @@ from pathlib import Path
 if __package__:
     from .utils.json_cli import AdapterArgumentError, AdapterOptions, parse_options, run_json_cli
     from .utils.resume import ResumeStateError, read_session_id
+    from .utils.sandbox import wrap as wrap_in_sandbox
 else:
     from utils.json_cli import (  # type: ignore[import-not-found, no-redef]
         AdapterArgumentError,
@@ -43,6 +44,7 @@ else:
         run_json_cli,
     )
     from utils.resume import ResumeStateError, read_session_id  # type: ignore[import-not-found, no-redef]
+    from utils.sandbox import wrap as wrap_in_sandbox  # type: ignore[import-not-found, no-redef]
 
 HELP = __doc__
 SPECULAR_ROOT = Path(__file__).resolve().parents[3]
@@ -98,6 +100,22 @@ def _chat_exists(env: dict[str, str], session_id: str) -> bool | None:
         return any((workspace / session_id / name).is_file() for workspace in root.iterdir() for name in _CHAT_FILES)
     except OSError:
         return None
+
+
+# Cursor exits unless it can write these on every launch: chats (resume needs
+# them), per-workspace data, and the policies of its own shell sandbox. Under
+# SPECULAR_SANDBOX=on the rest of its configuration directory stays read-only,
+# like the rest of the home directory.
+_SANDBOX_STATE_DIRS = ("chats", "projects", "sandbox-policies")
+
+
+def _sandbox_state_dirs(env: dict[str, str]) -> list[str]:
+    """Create Cursor's state directories (srt ignores a write path that does not exist) and return them."""
+    config = _chats_root(env).parent
+    paths = [config / name for name in _SANDBOX_STATE_DIRS]
+    for path in paths:
+        path.mkdir(parents=True, exist_ok=True)
+    return [str(path) for path in paths]
 
 
 def _extra_workspace_dirs(env: dict[str, str], cwd: Path) -> list[str]:
@@ -288,6 +306,10 @@ def main(argv: list[str]) -> int:
         if servers:
             plugin_parent = Path(tempfile.mkdtemp(prefix="cursor-plugin-", dir=_plugin_location(child_env)))
             command += ["--plugin-dir", str(_write_plugin(plugin_parent, servers))]
+        if child_env.get("SPECULAR_SANDBOX", "").lower() == "on":
+            command = wrap_in_sandbox(
+                command, child_env.get("SPECULAR_WORK_DIR") or os.getcwd(), write=_sandbox_state_dirs(child_env)
+            )
         return run_json_cli("cursor-cli", command, stream_options, child_env=child_env)
     finally:
         options.cleanup()

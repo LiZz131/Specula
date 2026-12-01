@@ -11,7 +11,9 @@
 // srt through SandboxManager here.
 //
 // Usage:
-//   backend.mjs --workspace DIR [--config PATH] -- CMD [ARGS...]
+//   backend.mjs --workspace DIR [--config PATH] [--write PATH]... -- CMD [ARGS...]
+//
+// --write adds a path the agent itself must write for this run (its own state).
 
 import { spawn, spawnSync, execSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -50,12 +52,13 @@ export async function loadSrt() {
 }
 
 function parseArgs(argv) {
-  const out = { workspace: null, config: null, cmd: [] };
+  const out = { workspace: null, config: null, write: [], cmd: [] };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--') { out.cmd = argv.slice(i + 1); break; }
     else if (a === '--workspace') out.workspace = argv[++i];
     else if (a === '--config') out.config = argv[++i];
+    else if (a === '--write') out.write.push(argv[++i]);
     else throw new Error(`unknown argument: ${a}`);
   }
   if (!out.workspace) throw new Error('--workspace DIR is required');
@@ -95,7 +98,7 @@ export function expandPlaceholders(s, workspace) {
 }
 
 // Specular sandbox.json → srt runtime config.
-export function translate(cfg, workspace) {
+export function translate(cfg, workspace, write = []) {
   const expand = s => expandPlaceholders(s, workspace);
   const arr = x => (Array.isArray(x) ? x : []);
   // Run-specific write paths the launcher can inject without editing the config
@@ -104,7 +107,7 @@ export function translate(cfg, workspace) {
     .split(path.delimiter).filter(Boolean).map(expand);
   const runtime = {
     filesystem: {
-      allowWrite: [...arr(cfg.write?.allow).map(expand), ...extraWrite],
+      allowWrite: [...arr(cfg.write?.allow).map(expand), ...extraWrite, ...write.map(expand)],
       denyWrite: arr(cfg.write?.deny).map(expand),
       denyRead: arr(cfg.read?.deny).map(expand),
       allowRead: arr(cfg.read?.allow).map(expand),
@@ -172,7 +175,7 @@ async function main() {
   ensureCapable(source);
 
   const { SandboxManager } = await loadSrt();
-  const runtimeConfig = translate(cfg, workspace);
+  const runtimeConfig = translate(cfg, workspace, args.write);
   await SandboxManager.initialize(runtimeConfig);
   const wrapped = await SandboxManager.wrapWithSandbox(command);
   runChild(wrapped).on('exit', (code, signal) => {
