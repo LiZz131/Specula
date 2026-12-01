@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import subprocess
 import time
+import urllib.request
 from collections.abc import Callable
-from datetime import datetime
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
 RATE_LIMIT_RC = 75
@@ -17,24 +18,211 @@ QUOTA_POLL_FALLBACK_SECONDS = 600.0
 RATE_LIMIT_FALLBACK_SECONDS = 3600.0
 
 
-def quota_check(usage_json: str, q5: str, q7: str) -> str | None:
-    """Return ``ok``, the first over-limit window, or None on bad input."""
+# Windows up to a day long use the short-window threshold (e.g. Claude's
+# five-hour window); longer ones use the long-window threshold (e.g. Claude's
+# seven-day window or a monthly billing cycle).
+SHORT_WINDOW_MAX_MINUTES = 24 * 60
+# A reset further away than this is reported instead of waited for.
+MAX_QUOTA_WAIT_SECONDS = 7 * 24 * 60 * 60
+
+
+@dataclass(frozen=True)
+class QuotaWindow:
+    name: str
+    used_percent: float
+    window_minutes: int | None = None
+    resets_at: str = ""  # ISO 8601, or "" when the provider gives none
+
+
+@dataclass(frozen=True)
+class QuotaStatus:
+    """One usage query. ``error`` is "unavailable", "fetch" or "parse" when
+    the windows could not be read; ``raw`` keeps the provider's output."""
+
+    windows: tuple[QuotaWindow, ...] = ()
+    error: str = ""
+    raw: bytes = b""
+
+
+@dataclass(frozen=True)
+class QuotaQuery:
+    usage_script: Path  # Claude's usage.sh
+    claude_alias: str = "claude"
+    model: str | None = None  # the model about to run, when known
+
+
+QuotaCheck = Callable[[QuotaQuery], QuotaStatus]
+
+
+def over_windows(status: QuotaStatus, short: str, long: str) -> list[tuple[QuotaWindow, str]]:
+    """Windows above their threshold, each with the threshold it exceeded."""
+    over: list[tuple[QuotaWindow, str]] = []
+    for window in status.windows:
+        is_short = window.window_minutes is not None and window.window_minutes <= SHORT_WINDOW_MAX_MINUTES
+        threshold = short if is_short else long
+        if window.used_percent > float(threshold):
+            over.append((window, threshold))
+    return over
+
+
+def describe(window: QuotaWindow, threshold: str) -> str:
+    return f"{window.name}={window.used_percent}% (limit {threshold}%) resets_at={window.resets_at}"
+
+
+_CLAUDE_WINDOWS = (
+    ("5h", "five_hour", 5 * 60),
+    ("7d", "seven_day", 7 * 24 * 60),
+    ("7d_opus", "seven_day_opus", 7 * 24 * 60),
+    ("7d_sonnet", "seven_day_sonnet", 7 * 24 * 60),
+)
+
+
+def claude_windows(usage_json: str) -> tuple[QuotaWindow, ...] | None:
+    """Windows from usage.sh's JSON, or None on bad input."""
     try:
         payload = json.loads(usage_json)
-        windows = (
-            ("5h", "five_hour", q5),
-            ("7d", "seven_day", q7),
-            ("7d_opus", "seven_day_opus", q7),
-            ("7d_sonnet", "seven_day_sonnet", q7),
-        )
-        for label, key, threshold in windows:
+        windows: list[QuotaWindow] = []
+        for label, key, minutes in _CLAUDE_WINDOWS:
             window = payload.get(key) or {}
             utilization = window.get("utilization", 0) or 0
-            if utilization > float(threshold):
-                return f"{label}={utilization}% (limit {threshold}%) resets_at={window.get('resets_at', '')}"
-        return "ok"
+            resets_at = window.get("resets_at") or ""
+            if not isinstance(utilization, (int, float)) or not isinstance(resets_at, str):
+                return None
+            windows.append(QuotaWindow(label, utilization, minutes, resets_at))
+        return tuple(windows)
     except Exception:
         return None
+
+
+def quota_check(usage_json: str, short: str, long: str) -> str | None:
+    """Return ``ok``, the first over-limit window, or None on bad input."""
+    windows = claude_windows(usage_json)
+    if windows is None:
+        return None
+    try:
+        over = over_windows(QuotaStatus(windows=windows), short, long)
+    except ValueError:
+        return None
+    return describe(*over[0]) if over else "ok"
+
+
+def claude_quota(query: QuotaQuery) -> QuotaStatus:
+    """Claude Code's subscription windows, read through usage.sh."""
+    script = Path(query.usage_script)
+    if not script.is_file():
+        return QuotaStatus(error="unavailable")
+    env = dict(os.environ)
+    env["CLAUDE_ALIAS"] = query.claude_alias
+    try:
+        result = subprocess.run(["bash", str(script)], env=env, capture_output=True)
+    except OSError:
+        return QuotaStatus(error="fetch")
+    if result.returncode != 0:
+        return QuotaStatus(error="fetch", raw=result.stdout)
+    try:
+        windows = claude_windows(result.stdout.decode())
+    except UnicodeDecodeError:
+        windows = None
+    if windows is None:
+        return QuotaStatus(error="parse", raw=result.stdout)
+    return QuotaStatus(windows=windows, raw=result.stdout)
+
+
+# Cursor's plan usage, read the way the CLI's interactive /usage reads it.
+# The endpoint is undocumented: any failure leaves the check "unknown".
+CURSOR_USAGE_URL = "https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage"
+CURSOR_USAGE_TIMEOUT_SECONDS = 10.0
+
+
+def _cursor_auth_file() -> Path:
+    return Path.home() / ".config" / "cursor" / "auth.json"  # written by `cursor-agent login`
+
+
+def cursor_windows(body: bytes, model: str | None) -> tuple[QuotaWindow, ...] | None:
+    """The billing-cycle window of the pool *model* draws from, or None on bad input.
+
+    Cursor plans have two pools: models listed in autoBucketModels (Auto,
+    Composer, Grok, ...) use the auto pool, other named models the API pool.
+    The percent fields are the gauge; the dollar fields can read as spent
+    while the plan still works.
+    """
+    try:
+        payload = json.loads(body)
+        start = int(payload["billingCycleStart"])
+        end = int(payload["billingCycleEnd"])
+        selected = model or os.environ.get("CURSOR_MODEL") or "default"
+        if selected == "auto":
+            selected = "default"
+        pool = "auto" if selected in payload.get("autoBucketModels", []) else "api"
+        used = payload["planUsage"][f"{pool}PercentUsed"]
+    except (ValueError, KeyError, TypeError):
+        return None
+    if isinstance(used, bool) or not isinstance(used, (int, float)) or end <= start:
+        return None
+    resets_at = datetime.fromtimestamp(end / 1000, timezone.utc).isoformat()
+    return (QuotaWindow(f"cursor-{pool}", round(used, 1), (end - start) // 60_000, resets_at),)
+
+
+def cursor_quota(query: QuotaQuery) -> QuotaStatus:
+    """Cursor plan usage for the account `cursor-agent` is logged into."""
+    if os.environ.get("CURSOR_API_KEY") or os.environ.get("CURSOR_CONFIG_DIR"):
+        return QuotaStatus(error="unavailable")  # the run may use another account than the stored login
+    try:
+        token = json.loads(_cursor_auth_file().read_text())["accessToken"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return QuotaStatus(error="unavailable")
+    if not isinstance(token, str) or not token:
+        return QuotaStatus(error="unavailable")
+    request = urllib.request.Request(
+        CURSOR_USAGE_URL, data=b"{}", method="POST", headers={"Content-Type": "application/json"}
+    )
+    request.add_unredirected_header("Authorization", f"Bearer {token}")  # not forwarded on a redirect
+    try:
+        with urllib.request.urlopen(request, timeout=CURSOR_USAGE_TIMEOUT_SECONDS) as response:
+            raw = response.read()
+    except (OSError, ValueError):  # urllib.error.URLError and HTTPError are OSErrors
+        return QuotaStatus(error="fetch")
+    windows = cursor_windows(raw, query.model)
+    if windows is None:
+        return QuotaStatus(error="parse", raw=raw)
+    return QuotaStatus(windows=windows, raw=raw)
+
+
+# Agents whose usage can be read before work starts and after a rate limit.
+QUOTA_CHECKS: dict[str, QuotaCheck] = {"claude-code": claude_quota, "cursor-cli": cursor_quota}
+
+# Checks whose answer depends on the model about to run. The others are asked
+# once however many models a task runs.
+MODEL_DEPENDENT_CHECKS = {"cursor-cli"}
+
+# The other agents, with what their providers offer for a future check. They
+# start without a check and rely on their adapters reporting a rate limit
+# (exit 75); after one, the pipeline sleeps RATE_LIMIT_FALLBACK_SECONDS.
+NO_QUOTA_CHECK = {
+    "codex": "codex app-server reports ChatGPT-plan limits (account/rateLimits/read), not wired up yet",
+    "agy": "agy -p /usage reports remaining quota, not wired up yet",
+    "copilot-cli": "Copilot has no documented query for remaining quota",
+    "opencode": "usage depends on the provider OpenCode is configured with",
+    "pi": "pi has no usage query",
+}
+
+
+# Checks that run only when their environment variable is set. Cursor's reads
+# an undocumented endpoint.
+OPT_IN_CHECKS = {"cursor-cli": "SPECULAR_CURSOR_QUOTA"}
+
+
+def check_for_agent(agent: str) -> QuotaCheck | None:
+    flag = OPT_IN_CHECKS.get(agent)
+    if flag and os.environ.get(flag, "").lower() not in {"1", "true", "yes", "on"}:
+        return None
+    return QUOTA_CHECKS.get(agent)
+
+
+def no_check_reason(agent: str) -> str:
+    if agent in OPT_IN_CHECKS:
+        return f"off unless {OPT_IN_CHECKS[agent]}=1"
+    return NO_QUOTA_CHECK.get(agent, "no usage query is known for this agent")
 
 
 def _epoch(timestamp: str) -> int:
@@ -67,37 +255,50 @@ def wait_for_quota(
     log_fn: Callable[[str], object] = print,
     reactive: bool = False,
     fallback_seconds: float | None = None,
+    agent: str = "claude-code",
+    model: str | None = None,
 ) -> int:
-    """Wait for quota availability.
+    """Wait for quota availability of *agent*. q5 and q7 are the short- and
+    long-window thresholds (named after Claude's 5-hour and 7-day windows).
 
     Preflight calls are fail-open when usage cannot be inspected. Reactive
     calls follow an adapter's exit 75 and therefore always sleep at least once,
     even when the usage endpoint is unavailable or has not caught up yet.
+    An agent without a check in QUOTA_CHECKS is not gated before work; after a
+    rate limit it sleeps the fallback.
     """
-    script = Path(usage_script)
     waits = 0
     if fallback_seconds is None:
         fallback_seconds = RATE_LIMIT_FALLBACK_SECONDS if reactive else QUOTA_POLL_FALLBACK_SECONDS
 
-    if not script.is_file():
+    check = check_for_agent(agent)
+    if check is None:
         if reactive:
             _sleep_fallback(
-                reason="WARN: usage fetch failed",
+                reason=f"No quota reset endpoint for {agent} ({no_check_reason(agent)})",
                 fallback_seconds=fallback_seconds,
                 sleep_fn=sleep_fn,
                 log_fn=log_fn,
             )
         return 0
+    query = QuotaQuery(usage_script=Path(usage_script), claude_alias=claude_alias, model=model)
 
     while True:
-        env = dict(os.environ)
-        env["CLAUDE_ALIAS"] = claude_alias
         try:
-            result = subprocess.run(["bash", str(script)], env=env, capture_output=True)
-        except OSError:
-            result = None
+            status = check(query)
+        except Exception:  # a failing check must not stop the run
+            status = QuotaStatus(error="fetch")
+        if status.error == "unavailable":
+            if reactive and waits == 0:
+                _sleep_fallback(
+                    reason="WARN: usage fetch failed",
+                    fallback_seconds=fallback_seconds,
+                    sleep_fn=sleep_fn,
+                    log_fn=log_fn,
+                )
+            return 0
 
-        if result is None or result.returncode != 0:
+        if status.error == "fetch":
             if reactive and waits == 0:
                 _sleep_fallback(
                     reason="WARN: usage fetch failed",
@@ -110,10 +311,10 @@ def wait_for_quota(
             return 0
 
         try:
-            check = quota_check(result.stdout.decode(), q5, q7)
-        except UnicodeDecodeError:
-            check = None
-        if check is None:
+            over = over_windows(status, q5, q7) if not status.error else None
+        except ValueError:
+            over = None
+        if over is None:
             if reactive and waits == 0:
                 _sleep_fallback(
                     reason="WARN: usage parse failed",
@@ -125,7 +326,7 @@ def wait_for_quota(
                 log_fn("WARN: usage parse failed, proceeding")
             return 0
 
-        if check == "ok":
+        if not over:
             if reactive and waits == 0:
                 _sleep_fallback(
                     reason="Quota API is below the configured thresholds",
@@ -144,8 +345,9 @@ def wait_for_quota(
             log_fn(f"ERROR: quota still over limit after {max_waits} waits, aborting")
             raise SystemExit(1)
 
-        match = re.search(r"resets_at=(\S+)", check)
-        reset_at = match.group(1) if match else ""
+        window, threshold = over[0]
+        check_text = describe(window, threshold)
+        reset_at = window.resets_at
         sleep_seconds: float
         if reset_at:
             sleep_seconds = _epoch(reset_at) - int(time.time()) + 120
@@ -153,7 +355,13 @@ def wait_for_quota(
                 sleep_seconds = 60
         else:
             sleep_seconds = fallback_seconds
-        log_fn(f"Quota: {check} - sleeping {sleep_seconds:g}s (wait {waits}/{max_waits})")
+        if sleep_seconds > MAX_QUOTA_WAIT_SECONDS:
+            log_fn(
+                f"ERROR: {agent} is over quota: {check_text}; the reset is {sleep_seconds / 86400:.1f} days away, "
+                "past the 7-day wait limit, so not waiting"
+            )
+            raise SystemExit(1)
+        log_fn(f"Quota: {check_text} - sleeping {sleep_seconds:g}s (wait {waits}/{max_waits})")
         sleep_fn(sleep_seconds)
 
 

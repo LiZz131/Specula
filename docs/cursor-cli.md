@@ -44,6 +44,10 @@ Cursor ends every MCP tool call after 60 seconds. Each TLC wait therefore return
 
 Cursor applies the User Rules of your Cursor account (Cursor Settings → Rules) and any Team Rules set by your team's administrators to every Specular run, including headless ones. They are stored with the account rather than on this machine, so they apply on every machine where you are logged in, and Specular cannot turn them off. A rule meant for interactive use can change Specular's results: for example, a rule asking for replies in another language makes agents write confirmation reports in that language. Review these rules before starting a run and remove ones that conflict with Specular's workflow.
 
+## Usage check
+
+Specular checks your Cursor plan usage only when `SPECULAR_CURSOR_QUOTA=1` is set, because the check reads an endpoint Cursor does not document (the one behind the CLI's `/usage`), with the login stored by `cursor-agent login`. With it set, when the plan usage for a run's model is above the threshold (95% by default; `QUOTA_LONG`, or `--threshold-long` for `specular batch`), Specular waits for the billing cycle to reset if that is at most seven days away. Otherwise the run stops, and `specular batch` skips the task and continues with the queue. If the usage cannot be read, for example when `CURSOR_API_KEY` is set, the run proceeds without the check.
+
 ## Single-session and incremental runs
 
 With `--orchestration=single-session` and `--incremental`, Cursor CLI has no command that compacts a conversation from a script. When the controller requests compaction, Specular continues the same chat without compacting it, as with Antigravity CLI; Cursor summarizes the conversation itself when the context window fills. Policy recovery likewise skips its compaction step for Cursor CLI: after the same-session continuations it starts a fresh conversation.
