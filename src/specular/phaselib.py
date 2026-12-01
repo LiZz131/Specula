@@ -1078,10 +1078,11 @@ class Phase:
         return os.environ.get("SPECULAR_RATE_LIMIT_REACTIVE", "").lower() in {"1", "true", "yes", "on"}
 
     def _wait_for_rate_limit(self) -> None:
-        if self._rate_limit_agent != "claude-code":
+        agent = self._rate_limit_agent
+        if quota.check_for_agent(agent) is None:
             seconds = quota.RATE_LIMIT_FALLBACK_SECONDS
             print(
-                f"[{_ts()}] No quota reset endpoint for {self._rate_limit_agent}; "
+                f"[{_ts()}] No quota reset endpoint for {agent} ({quota.no_check_reason(agent)}); "
                 f"sleeping {seconds:g}s after rate limit"
             )
             time.sleep(seconds)
@@ -1094,6 +1095,8 @@ class Phase:
             claude_alias=os.environ.get("SPECULAR_CLAUDE_ALIAS") or "claude",
             log_fn=lambda message: print(f"[{_ts()}] {message}"),
             reactive=True,
+            agent=agent,
+            model=self._model,
         )
 
     # ── shared prompt-extra injection (identical across phases) ──

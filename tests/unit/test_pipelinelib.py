@@ -410,7 +410,8 @@ class TestWaitForQuota(TmpCwd):
         self.assertIn("usage parse failed", out)
 
     def test_over_aborts_after_max_waits(self) -> None:
-        rc, _, out = self.gate(usage(86, 50))
+        soon = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(time.time() + 1000))
+        rc, _, out = self.gate(usage(86, 50, r5=soon))
         self.assertEqual(rc, 1)
         self.assertIn("quota still over limit", out)
 
@@ -1792,7 +1793,7 @@ class TestAgentRouting(TmpCwd):
         p.wait_for_phase_quota("repair", fallback="validate")
         p.wait_for_phase_quota("specgen")
 
-        wait.assert_called_once_with()
+        wait.assert_called_once_with(agent="claude-code", model="claude-sonnet")
 
     def test_run_metadata_records_config_hash_and_resolved_review_routes(self) -> None:
         config = write_agent_config(
@@ -2342,7 +2343,7 @@ class TestRepairLoop(RRDirCase):
         self.p.reconcile_repair_without_violations = lambda *_args: None  # type: ignore[method-assign]
         self.p.run_repair_confirmation = lambda *_args: None  # type: ignore[method-assign]
 
-        def no_quota_wait(*, reactive: bool = False) -> None:
+        def no_quota_wait(*, reactive: bool = False, agent: str = "claude-code", model: str | None = None) -> None:
             pass
 
         self.p.wait_for_quota = no_quota_wait  # type: ignore[method-assign]
