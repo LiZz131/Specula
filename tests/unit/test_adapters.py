@@ -2018,8 +2018,11 @@ class OpenCodeAdapter(AdapterCase):
         fixture = self.FIXTURE + "Warning: retrying\nError: Model not found: no-such/model\n\n"
         result = self._failed_run(fixture, "3")
         self.assertEqual(result["returncode"], 3)
-        self.assertIn(
-            "opencode adapter: CLI exited with status 3: Error: Model not found: no-such/model", result["stderr"]
+        # Two lines follow the last JSON event, so the line names the log with the rest.
+        self.assertRegex(
+            result["stderr"],
+            r"opencode adapter: CLI exited with status 3: Error: Model not found: no-such/model "
+            r"\(2 lines; full message in /\S+/out\.log\)\n",
         )
         self.assertNotIn("Warning: retrying", result["stderr"])
 
