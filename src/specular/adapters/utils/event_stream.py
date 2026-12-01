@@ -53,6 +53,10 @@ class StreamStatus:
     successful_terminal: bool
     terminal_error: str | None
     plain_diagnostics: tuple[str, ...]
+    # The CLI's last non-JSON line after its final JSON event, and how many
+    # non-blank lines that trailing run has.
+    final_plain_diagnostic: str
+    final_plain_line_count: int
     subagent_results: tuple[PiSubagentResult, ...]
     usage: dict[str, object]
 
@@ -943,6 +947,7 @@ def stream_events(
     # The trailing run of non-JSON lines, so Claude Code's policy fallback can
     # look past the correlation-ID lines that follow its diagnostic.
     final_plain_block: deque[str] = deque(maxlen=_PLAIN_DIAGNOSTIC_TAIL_LINES)
+    final_plain_line_count = 0
     plain_diagnostics: list[str] = []
     subagent_results: list[PiSubagentResult] = []
     raw_failures: list[str] = []
@@ -992,7 +997,8 @@ def stream_events(
         nonlocal fragment_active, last_event, line_open, pi_message_had_fragments
         nonlocal pi_agent_ended, pi_terminating_tool_completed
         nonlocal opencode_recovery_activity
-        nonlocal captured_session_id, final_plain_diagnostic, policy_block_error, rate_limit_error
+        nonlocal captured_session_id, final_plain_diagnostic, final_plain_line_count
+        nonlocal policy_block_error, rate_limit_error
         nonlocal transient_error
         nonlocal structured_error, successful_terminal, terminal_record
         decoded = raw_line.decode(errors="replace")
@@ -1006,12 +1012,14 @@ def stream_events(
                 plain_diagnostics.append(decoded)
                 final_plain_diagnostic = decoded
                 final_plain_block.append(decoded)
+                final_plain_line_count += 1
             else:
                 # Only the final non-JSON stream output may serve as the
                 # out-of-band fallback: its last line (Claude Code's policy
                 # check skips trailing ID lines). A later JSON event supersedes it.
                 final_plain_diagnostic = ""
                 final_plain_block.clear()
+                final_plain_line_count = 0
         detected_session_id = _session_id(adapter_name, record)
         if detected_session_id is not None and detected_session_id not in seen_session_ids:
             seen_session_ids.add(detected_session_id)
@@ -1263,6 +1271,8 @@ def stream_events(
             pi_terminating_tool_completed=pi_terminating_tool_completed,
         ),
         plain_diagnostics=tuple(plain_diagnostics),
+        final_plain_diagnostic=final_plain_diagnostic,
+        final_plain_line_count=final_plain_line_count,
         subagent_results=tuple(subagent_results),
         usage=usage_totals.as_payload(adapter_name),
     )

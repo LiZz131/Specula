@@ -189,6 +189,34 @@ def _write_spawn_failure(adapter_name: str, command: list[str], options: Adapter
     print(diagnostic, file=sys.stderr)
 
 
+def _failure_reason(status: StreamStatus | None, log_path: Path) -> str:
+    """One line on why a failed CLI stopped, or "" when it gave no reason.
+
+    The reason is the CLI's structured error, else the last line of the
+    non-JSON output it printed after its final JSON event, else Specular's
+    note about its terminal record. When that output has more lines, or the
+    reason is shortened, the line names the phase log that keeps it in full.
+    """
+    if status is None:
+        return ""
+    lines = 1
+    if status.structured_error:
+        reason = status.structured_error
+    elif status.final_plain_diagnostic.strip():
+        reason = status.final_plain_diagnostic
+        lines = status.final_plain_line_count
+    elif status.terminal_error:
+        reason = status.terminal_error
+    else:
+        return ""
+    shown = summary(reason)
+    if lines > 1:
+        return f"{shown} ({lines} lines; full message in {log_path.absolute()})"
+    if shown != summary(reason, None):
+        return f"{shown} (full message in {log_path.absolute()})"
+    return shown
+
+
 def _opencode_database_path(env: Mapping[str, str]) -> Path | None:
     data_home = env.get("XDG_DATA_HOME")
     if data_home:
@@ -373,6 +401,12 @@ def run_json_cli(
                 )
                 return TRANSIENT_FAILURE_RC
             if native_status != 0:
+                # Not logged in, an unknown model, and similar CLI failures
+                # otherwise reach only the phase log; show the reason where the
+                # phase failure is reported.
+                reason = _failure_reason(status, options.log_path)
+                if reason:
+                    print(f"{adapter_name} adapter: CLI exited with status {native_status}: {reason}", file=sys.stderr)
                 # 74 is Specular's normalized transient contract, not a native
                 # CLI passthrough. An unrelated EX_IOERR must not trigger twenty
                 # session resumes without a classified provider diagnostic, nor

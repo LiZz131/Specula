@@ -602,6 +602,91 @@ def test_cli_diagnostics_are_classified(tmp_path: Path, stderr_lines: list[str],
     assert stderr_lines[-1][-20:] in log.read_text()
 
 
+@pytest.mark.parametrize(
+    "diagnostic",
+    [
+        # Verbatim Cursor CLI 2026.11.22 output when logged out and for an unknown model.
+        "Error: Authentication required. Please run 'agent login' first, or set CURSOR_API_KEY environment variable.",
+        "Cannot use this model: nope. Available models: auto, grok-4.7-low",
+    ],
+)
+def test_unclassified_cli_failure_shows_its_reason_on_stderr(tmp_path: Path, diagnostic: str) -> None:
+    bin_dir = tmp_path / "bin"
+    _failing_cli(bin_dir, [diagnostic])
+    result = _run(["--prompt=x", f"--log={tmp_path / 'p.log'}"], _env(tmp_path, bin_dir), tmp_path)
+    assert result.returncode == 1
+    # A short one-line reason is complete, so the line does not point at the log.
+    assert f"cursor-cli adapter: CLI exited with status 1: {diagnostic}\n" in result.stderr
+
+
+def test_multi_line_failure_points_at_the_phase_log(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    # Verbatim Cursor CLI 2026.11.22 output for an invalid API key.
+    _failing_cli(
+        bin_dir, ["\x1b[33m⚠ Warning: The provided API key is invalid.\x1b[0m", "Please check you have the right key."]
+    )
+    log = tmp_path / "p.log"
+    result = _run(["--prompt=x", f"--log={log}"], _env(tmp_path, bin_dir), tmp_path)
+    assert result.returncode == 1
+    assert (
+        "cursor-cli adapter: CLI exited with status 1: Please check you have the right key. "
+        f"(2 lines; full message in {log})"
+    ) in result.stderr
+    assert "The provided API key is invalid." in log.read_text()
+
+
+def test_shortened_reason_points_at_the_phase_log(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    models = ", ".join(f"model-{n}" for n in range(60))
+    _failing_cli(bin_dir, [f"Cannot use this model: nope. Available models: {models}"])
+    log = tmp_path / "p.log"
+    result = _run(["--prompt=x", f"--log={log}"], _env(tmp_path, bin_dir), tmp_path)
+    assert result.returncode == 1
+    assert "cursor-cli adapter: CLI exited with status 1: Cannot use this model: nope." in result.stderr
+    assert f"... (full message in {log})" in result.stderr
+    assert "model-59" not in result.stderr
+    assert "model-59" in log.read_text()
+
+
+def test_shortened_structured_error_points_at_the_phase_log(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    failed = {"type": "result", "subtype": "error", "is_error": True, "result": "x" * 300, "session_id": "s"}
+    _failing_cli(bin_dir, [], events=[failed])
+    log = tmp_path / "p.log"
+    result = _run(["--prompt=x", f"--log={log}"], _env(tmp_path, bin_dir), tmp_path)
+    assert result.returncode == 1
+    assert f"cursor-cli adapter: CLI exited with status 1: {'x' * 177}... (full message in {log})" in result.stderr
+
+
+def test_output_before_the_last_json_event_is_not_the_reason(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    assistant = {"type": "assistant", "session_id": "s", "message": {"content": [{"type": "text", "text": "hi"}]}}
+    _fake_cli(
+        bin_dir,
+        "sys.stdin.read()\n"
+        "print('Warning: slow network, retrying', file=sys.stderr, flush=True)\n"
+        f"print(json.dumps({assistant!r}), flush=True)\n"
+        "raise SystemExit(1)",
+    )
+    result = _run(["--prompt=x", f"--log={tmp_path / 'p.log'}"], _env(tmp_path, bin_dir), tmp_path)
+    assert result.returncode == 1
+    assert "slow network" not in result.stderr
+    # The stream's own end is the reason instead.
+    assert "CLI exited with status 1: stream ended without a Cursor result event\n" in result.stderr
+
+
+def test_classified_and_successful_runs_add_no_failure_reason(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    _failing_cli(bin_dir, ["Error: 429 Too Many Requests: rate limit exceeded"])
+    result = _run(["--prompt=x", f"--log={tmp_path / 'p.log'}"], _env(tmp_path, bin_dir), tmp_path)
+    assert result.returncode == RATE_LIMIT_RC
+    assert "CLI exited with status" not in result.stderr
+    _recording_cli(bin_dir, tmp_path / "capture.json")
+    result = _run(["--prompt=x", f"--log={tmp_path / 'q.log'}"], _env(tmp_path, bin_dir), tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert "CLI exited with status" not in result.stderr
+
+
 def test_failed_result_text_is_classified(tmp_path: Path) -> None:
     bin_dir = tmp_path / "bin"
     failed = {
