@@ -357,6 +357,8 @@ def wait_for_quota(
     *,
     reactive: bool = False,
     fallback_seconds: float | None = None,
+    agent: str = "claude-code",
+    model: str | None = None,
 ) -> int:
     """Compatibility wrapper retaining pipelinelib's timestamped logging."""
     return _wait_for_quota(
@@ -369,6 +371,8 @@ def wait_for_quota(
         log_fn=log,
         reactive=reactive,
         fallback_seconds=fallback_seconds,
+        agent=agent,
+        model=model,
     )
 
 
@@ -448,8 +452,10 @@ class Pipeline:
         self.tlc_memory_limit: str | None = None
         self.tlc_worker_limit: str | None = None
         self.targets: list[str] = []
-        self.quota_5h = os.environ.get("QUOTA_5H") or "85"
-        self.quota_7d = os.environ.get("QUOTA_7D") or "95"
+        # QUOTA_SHORT/QUOTA_LONG name the thresholds by window length (up to
+        # a day / longer); they take precedence over QUOTA_5H/QUOTA_7D.
+        self.quota_5h = os.environ.get("QUOTA_SHORT") or os.environ.get("QUOTA_5H") or "85"
+        self.quota_7d = os.environ.get("QUOTA_LONG") or os.environ.get("QUOTA_7D") or "95"
         self.quota_max_waits = os.environ.get("QUOTA_MAX_WAITS") or "6"
         self._targets_given = False
         # workspace isolation (step 4; default since step 7d) — run_dir stays
@@ -742,8 +748,8 @@ class Pipeline:
         # where a bad threshold read as "usage parse failed" and silently
         # DISABLED the gate, and a bad QUOTA_MAX_WAITS crashed mid-run.
         for label, val, conv in (
-            ("QUOTA_5H", self.quota_5h, float),
-            ("QUOTA_7D", self.quota_7d, float),
+            ("QUOTA_SHORT" if os.environ.get("QUOTA_SHORT") else "QUOTA_5H", self.quota_5h, float),
+            ("QUOTA_LONG" if os.environ.get("QUOTA_LONG") else "QUOTA_7D", self.quota_7d, float),
             ("QUOTA_MAX_WAITS", self.quota_max_waits, int),
         ):
             try:
@@ -2562,7 +2568,7 @@ class Pipeline:
             label = "changes captured" if changed else "no changes"
             log(f"Source diff for {name}: {patch} ({label})")
 
-    def wait_for_quota(self, *, reactive: bool = False) -> None:
+    def wait_for_quota(self, *, reactive: bool = False, agent: str = "claude-code", model: str | None = None) -> None:
         wait_for_quota(
             usage_script=USAGE_SCRIPT,
             q5=self.quota_5h,
@@ -2570,12 +2576,16 @@ class Pipeline:
             max_waits=self.quota_max_waits,
             claude_alias=self.claude_alias,
             reactive=reactive,
+            agent=agent,
+            model=model,
         )
 
     def wait_for_phase_quota(self, phase: str, *, fallback: str | None = None) -> None:
-        """The proactive usage endpoint is Claude-specific."""
-        if self._agent_selection(phase, fallback=fallback).agent == "claude-code":
-            self.wait_for_quota()
+        """Wait for the quota of the agent the phase runs, when it has a check."""
+        selection = self._agent_selection(phase, fallback=fallback)
+        if _quota.check_for_agent(selection.agent) is not None:
+            model, _effort = self._resolved_run_tuning(selection)
+            self.wait_for_quota(agent=selection.agent, model=model)
 
     # ── repair-loop helpers ──
     def repair_dir(self, name: str) -> str:

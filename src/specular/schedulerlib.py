@@ -64,16 +64,23 @@ Sanctioned deviations from the bash (agreed 2026-07-04, unit-test pinned):
 
 from __future__ import annotations
 
-import json
 import os
 import re
 import subprocess
 import sys
 import threading
 import time
+from collections.abc import Collection, Mapping, Sequence
 from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
+
+# scheduler.sh runs this file by path, which puts src/specular/ on sys.path but
+# not src/; add the package root as pipelinelib does.
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from specular import quota
+from specular.agent_config import AgentConfigError, load_agent_routing
 
 SCRIPT_DIR = Path(__file__).resolve().parent  # src/specular
 SPECULAR_ROOT = SCRIPT_DIR.parent.parent
@@ -94,8 +101,14 @@ Usage:
 
 Options:
   --workers N         Parallel workers (default: 3)
-  --threshold N       5-hour window usage % to pause at (default: 80)
-  --threshold-7day N  7-day window usage % to pause at (default: 95)
+  --threshold N       Usage % to pause at for windows up to a day long,
+                      such as Claude's 5-hour window (default: 80);
+                      alias: --threshold-short
+  --threshold-7day N  Usage % to pause at for longer windows, such as
+                      Claude's 7-day window or Cursor's billing cycle
+                      (default: 95); alias: --threshold-long
+                      (Cursor's usage is checked only with
+                      SPECULAR_CURSOR_QUOTA=1)
   --windows N         Max resets to wait through (default: 3)
   --queue FILE     Task queue file (default: scripts/exp/tasks.queue)
   --max-turns N    Max agent turns per task (default: 0 = unlimited)
@@ -148,6 +161,8 @@ class Scheduler:
         self.threshold = "80"  # raw strings: displayed verbatim + exported to QUOTA_5H/7D
         self.threshold_7day = "95"
         self.max_windows = 3
+        self.unchecked_agents_noted: set[str] = set()
+        self.over_report = ""  # what check_usage found over quota, for the log
         self.queue_file = str(EXP_DIR / "tasks.queue")
         self.max_turns = 0
         self.prompt_file = ""
@@ -196,7 +211,9 @@ class Scheduler:
             if a in (
                 "--workers",
                 "--threshold",
+                "--threshold-short",
                 "--threshold-7day",
+                "--threshold-long",
                 "--windows",
                 "--queue",
                 "--max-turns",
@@ -209,16 +226,16 @@ class Scheduler:
                 if a in ("--workers", "--windows", "--max-turns"):
                     if num(a, v, as_int=True) is None:
                         return 1
-                if a in ("--threshold", "--threshold-7day") and num(a, v, as_int=False) is None:
+                if a.startswith("--threshold") and num(a, v, as_int=False) is None:
                     return 1
                 if a == "--workers":
                     self.workers = int(v)
                     if self.workers < 1:  # 0/negative would spin the fill loop forever
                         print(f"ERROR: --workers must be >= 1 (got {v})", file=sys.stderr)
                         return 1
-                elif a == "--threshold":
+                elif a in ("--threshold", "--threshold-short"):
                     self.threshold = v
-                elif a == "--threshold-7day":
+                elif a in ("--threshold-7day", "--threshold-long"):
                     self.threshold_7day = v
                 elif a == "--windows":
                     self.max_windows = int(v)
@@ -249,63 +266,137 @@ class Scheduler:
         return None
 
     # ── usage gate ──────────────────────────────────────────────────────────
-    def check_usage(self) -> bool:
-        """True = under quota, proceed. Over-threshold writes the earliest
-        resets_at into .reset_at and returns False. A fetch failure warns and
-        proceeds; unparseable JSON is treated as over (the bash's embedded
-        python died nonzero — kept as-is, revisited in the cutover commit)."""
-        tmp = f"{self.log_dir}/.usage.json"
-        proc = subprocess.run(
-            ["bash", str(EXP_DIR / "usage.sh")],
-            env={**os.environ, "CLAUDE_ALIAS": self.claude_alias},
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
-        Path(tmp).write_bytes(proc.stdout)
-        if proc.returncode != 0:
-            self.log("WARN: usage fetch failed")
+    def check_usage(
+        self,
+        agents: Sequence[str] = ("claude-code",),
+        models: Mapping[str, Collection[str | None]] | None = None,
+    ) -> bool:
+        """True = under quota, proceed. When an agent is over a threshold,
+        writes the earliest resets_at into .reset_at and returns False. A
+        fetch or parse failure warns and proceeds. *models* lists the models a
+        task may run per agent (Cursor's usage depends on the model)."""
+        resets: list[str] = []
+        over_any = False
+        self.over_report = ""
+        queries: list[tuple[str, str | None]] = []
+        for agent in agents:
+            # A check that does not depend on the model is asked once per agent.
+            per_model = (models or {}).get(agent) if agent in quota.MODEL_DEPENDENT_CHECKS else None
+            queries += [(agent, model) for model in sorted(per_model or {None}, key=str)]
+        for agent, model in queries:
+            check = quota.check_for_agent(agent)
+            if check is None:
+                continue
+            query = quota.QuotaQuery(usage_script=EXP_DIR / "usage.sh", claude_alias=self.claude_alias, model=model)
+            try:
+                status = check(query)
+            except Exception:  # a failing check must not stop the scheduler
+                status = quota.QuotaStatus(error="fetch")
+            # Raw provider output for debugging; Claude's keeps its old name.
+            name = ".usage.json" if agent == "claude-code" else f".usage-{agent}.json"
+            Path(f"{self.log_dir}/{name}").write_bytes(status.raw)
+            if status.error:
+                kind = "parse" if status.error == "parse" else "fetch"
+                self.log(f"WARN: usage {kind} failed for {agent}")
+                continue
+            try:
+                over = quota.over_windows(status, self.threshold, self.threshold_7day)
+            except ValueError:
+                self.log(f"WARN: usage parse failed for {agent}")
+                continue
+            if over:
+                over_any = True
+                resets += [window.resets_at for window, _ in over]
+                described = ", ".join(quota.describe(window, threshold) for window, threshold in over)
+                if f"{agent} {described}" not in self.over_report:  # e.g. two models in one Cursor pool
+                    self.over_report = f"{self.over_report}; {agent} {described}".lstrip("; ")
+        if not over_any:
             return True
-        try:
-            d = json.loads(Path(tmp).read_text())
-            resets: list[str] = []
-            for key, thr in (("five_hour", self.threshold), ("seven_day", self.threshold_7day)):
-                obj = d.get(key)
-                if obj and obj.get("utilization", 0) > float(thr):
-                    resets.append(obj.get("resets_at", ""))
-            if resets:
-                earliest = sorted([r for r in resets if r])[0] if any(resets) else ""
-                Path(f"{self.log_dir}/.reset_at").write_text(earliest)
-                return False
-            return True
-        except Exception:
-            # cutover fix: the bash treated unparseable usage JSON as over-quota
-            # (its embedded python died nonzero) and slept through reset windows
-            # on garbage input; align with the pipeline gate's WARN + proceed
-            self.log("WARN: usage parse failed")
-            return True
+        known = sorted(r for r in resets if r)
+        Path(f"{self.log_dir}/.reset_at").write_text(known[0] if known else "")
+        return False
 
-    def wait_for_quota(self) -> bool:
-        """Block until under quota; False once MAX_WINDOWS resets are exhausted."""
-        while not self.check_usage():
-            self.windows_used += 1
-            if self.windows_used > self.max_windows:
-                self.log(f"Max resets ({self.max_windows}) exhausted, stopping scheduler")
-                return False
+    def task_models(self, idx: int) -> dict[str, set[str | None]] | None:
+        """Models task idx may run, by agent: its --agent and --model (the
+        pipeline default is claude-code), or the default profile and every
+        profile routed to a phase in its --agent-config. A model of None is
+        the agent's own default. None when that config is unreadable; the
+        pipeline then reports the error itself."""
+        default_model = os.environ.get("SPECULAR_MODEL") or None  # as the pipeline resolves an unset model
+        agent, model = "claude-code", default_model
+        for flag in self.task_flags[idx].split():
+            if flag.startswith("--agent="):
+                agent = flag.split("=", 1)[1]
+            elif flag.startswith("--model="):
+                model = flag.split("=", 1)[1] or None
+            elif flag.startswith("--agent-config="):
+                try:
+                    routing = load_agent_routing(Path(flag.split("=", 1)[1]).expanduser())
+                except (AgentConfigError, RuntimeError):  # RuntimeError: unknown ~user
+                    return None
+                models: dict[str, set[str | None]] = {}
+                for selection in [routing.default, *(routing.profiles[name] for name in routing.phases.values())]:
+                    chosen = default_model if selection.model is None else selection.model or None
+                    models.setdefault(selection.agent, set()).add(chosen)
+                return models
+        return {agent: {model}}
+
+    def task_agents(self, idx: int) -> set[str] | None:
+        """Agents task idx may run; None when its --agent-config is unreadable."""
+        models = self.task_models(idx)
+        return None if models is None else set(models)
+
+    def quota_agents(self, idx: int) -> list[str]:
+        """Agents of task idx whose quota is checked before it starts, noting
+        once per agent that the others have no pre-run check. An unreadable
+        --agent-config keeps the default agent's check."""
+        agents = self.task_agents(idx)
+        if agents is None:
+            agents = {"claude-code"}
+        checked = sorted(agent for agent in agents if quota.check_for_agent(agent) is not None)
+        for agent in sorted(agents - set(checked) - self.unchecked_agents_noted):
+            self.unchecked_agents_noted.add(agent)
+            self.log(
+                f"NOTE: no pre-run usage check for {agent} ({quota.no_check_reason(agent)}); "
+                "relying on rate-limit detection"
+            )
+        return checked
+
+    def wait_for_quota(
+        self,
+        agents: Sequence[str] = ("claude-code",),
+        models: Mapping[str, Collection[str | None]] | None = None,
+    ) -> bool | None:
+        """Block until under quota. False once MAX_WINDOWS resets are exhausted:
+        the scheduler stops. None when the reset is too far away to wait for:
+        only the task being started is skipped."""
+        while not self.check_usage(agents, models):
+            over = f"Over quota: {self.over_report}" if self.over_report else "Over quota"
             reset_at = ""
             with suppress(OSError):
                 reset_at = Path(f"{self.log_dir}/.reset_at").read_text().rstrip("\n")
+            sleep_secs = 600
             if reset_at:
                 sleep_secs = _epoch(reset_at) - int(time.time()) + 120
                 if sleep_secs < 60:
                     sleep_secs = 60
+            if sleep_secs > quota.MAX_QUOTA_WAIT_SECONDS:
                 self.log(
-                    f"Over {self.threshold}%, sleeping {sleep_secs}s until {reset_at}"
-                    f" (reset {self.windows_used}/{self.max_windows})"
+                    f"{over}; the reset at {reset_at} is {sleep_secs / 86400:.1f} days away, "
+                    "past the 7-day wait limit, so not waiting"
+                )
+                return None
+            self.windows_used += 1
+            if self.windows_used > self.max_windows:
+                self.log(over)
+                self.log(f"Max resets ({self.max_windows}) exhausted, stopping scheduler")
+                return False
+            if reset_at:
+                self.log(
+                    f"{over}, sleeping {sleep_secs}s until {reset_at} (reset {self.windows_used}/{self.max_windows})"
                 )
             else:
-                sleep_secs = 600
-                self.log(f"Over {self.threshold}%, no reset time, sleeping {sleep_secs}s")
+                self.log(f"{over}, no reset time, sleeping {sleep_secs}s")
             self._sleep(sleep_secs)
         return True
 
@@ -468,7 +559,15 @@ class Scheduler:
 
             # fill worker slots
             while len(active) < self.workers and task_idx < len(self.task_targets):
-                if not self.wait_for_quota():
+                agents = self.quota_agents(task_idx)
+                under = self.wait_for_quota(agents, self.task_models(task_idx)) if agents else True
+                if under is None:  # nothing to wait for: skip this task, keep the rest of the queue
+                    name = self.task_targets[task_idx].split("|")[0]
+                    self.log(f"SKIP  #{task_idx + 1} {name}  (over quota)")
+                    self._write_status(task_idx, "over-quota")
+                    task_idx += 1
+                    continue
+                if not under:
                     self.log(f"Draining {len(active)} active tasks...")
                     for t in active:
                         t.join()
@@ -551,8 +650,8 @@ class Scheduler:
 
         # forward thresholds to launch_pipeline.sh's internal quota gate (its
         # QUOTA_5H/QUOTA_7D defaults don't read --threshold flags)
-        os.environ["QUOTA_5H"] = self.threshold
-        os.environ["QUOTA_7D"] = self.threshold_7day
+        os.environ["QUOTA_5H"] = os.environ["QUOTA_SHORT"] = self.threshold
+        os.environ["QUOTA_7D"] = os.environ["QUOTA_LONG"] = self.threshold_7day
 
         if self.prompt_file and not self.prompt_file.startswith("/"):
             self.prompt_file = os.path.abspath(self.prompt_file)

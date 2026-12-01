@@ -14,16 +14,19 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import os
 import re
 import tempfile
 import threading
 import time
 import unittest
+from collections.abc import Collection, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from specular import quota
 from specular import schedulerlib as sl
 
 
@@ -46,7 +49,7 @@ class Sched(sl.Scheduler):
 
 class Base(unittest.TestCase):
     def setUp(self) -> None:
-        saved = {k: os.environ.get(k) for k in ("CLAUDE_ALIAS", "QUOTA_5H", "QUOTA_7D")}
+        saved = {k: os.environ.get(k) for k in ("CLAUDE_ALIAS", "QUOTA_5H", "QUOTA_7D", "QUOTA_SHORT", "QUOTA_LONG")}
 
         def restore() -> None:
             for k, v in saved.items():
@@ -309,21 +312,26 @@ class TestCheckUsage(Base):
         # cutover fix: bash treated unparseable JSON as over-quota (its embedded
         # python died nonzero) and slept through reset windows on garbage input;
         # aligned with the pipeline gate's WARN + proceed
-        for payload in ("not json {", "3", '{"five_hour":{"utilization":"lots"}}'):
+        for payload in (
+            "not json {",
+            "3",
+            '{"five_hour":{"utilization":"lots"}}',
+            '{"five_hour":{"utilization":90,"resets_at":1796113028}}',
+        ):
             with self.subTest(payload=payload):
                 s = self.gated(self.json_stub(payload))
                 self.assertTrue(s.check_usage())
-                self.assertEqual(s.lines[-1], "WARN: usage parse failed")
+                self.assertEqual(s.lines[-1], "WARN: usage parse failed for claude-code")
 
     def test_fetch_failure_warns_and_proceeds(self) -> None:
         s = self.gated("#!/usr/bin/env bash\nexit 3\n")
         self.assertTrue(s.check_usage())
-        self.assertEqual(s.lines[-1], "WARN: usage fetch failed")
+        self.assertEqual(s.lines[-1], "WARN: usage fetch failed for claude-code")
 
     def test_missing_usage_script_warns_and_proceeds(self) -> None:
         s = self.gated(None)
         self.assertTrue(s.check_usage())
-        self.assertEqual(s.lines[-1], "WARN: usage fetch failed")
+        self.assertEqual(s.lines[-1], "WARN: usage fetch failed for claude-code")
 
     def test_usage_json_written_and_alias_forwarded(self) -> None:
         s = self.gated('#!/usr/bin/env bash\necho "{\\"alias\\": \\"$CLAUDE_ALIAS\\"}"\n')
@@ -339,7 +347,11 @@ class QuotaSched(Sched):
         super().__init__()
         self.answers = list(answers)
 
-    def check_usage(self) -> bool:
+    def check_usage(
+        self,
+        agents: Sequence[str] = ("claude-code",),
+        models: Mapping[str, Collection[str | None]] | None = None,
+    ) -> bool:
         return self.answers.pop(0)
 
 
@@ -350,6 +362,15 @@ class TestWaitForQuota(Base):
         if reset_at is not None:
             (Path(s.log_dir) / ".reset_at").write_text(reset_at)
         return s
+
+    def test_reset_past_the_wait_limit_skips_the_task_with_a_report(self) -> None:
+        far = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(time.time() + quota.MAX_QUOTA_WAIT_SECONDS + 3600))
+        s = self.quota([False], reset_at=far)
+        s.over_report = "what check_usage found"
+        s.max_windows = 0  # no reset is waited for, so none is used up and the scheduler goes on
+        self.assertIsNone(s.wait_for_quota())
+        self.assertEqual((s.sleeps, s.windows_used), ([], 0))
+        self.assertTrue(s.lines[-1].startswith(f"Over quota: {s.over_report}; the reset at {far}"))
 
     def test_under_immediately(self) -> None:
         s = self.quota([True])
@@ -662,7 +683,7 @@ class TestRunTask(WorkerBase):
 class LoopSched(Sched):
     """run_task replaced by a concurrency recorder; quota scripted."""
 
-    def __init__(self, quota_answers: list[bool] | None = None) -> None:
+    def __init__(self, quota_answers: list[bool | None] | None = None) -> None:
         super().__init__()
         self.quota_answers = quota_answers
         self.spawned: list[int] = []
@@ -670,7 +691,11 @@ class LoopSched(Sched):
         self.peak = 0
         self._cnt_lock = threading.Lock()
 
-    def wait_for_quota(self) -> bool:
+    def wait_for_quota(
+        self,
+        agents: Sequence[str] = ("claude-code",),
+        models: Mapping[str, Collection[str | None]] | None = None,
+    ) -> bool | None:
         if self.quota_answers is None:
             return True
         return self.quota_answers.pop(0)
@@ -708,6 +733,76 @@ class TestMainLoop(Base):
         s.main_loop()
         self.assertEqual(s.spawned, [0])
         self.assertIn("Draining 1 active tasks...", s.lines)
+
+    def test_task_over_quota_past_the_wait_limit_is_skipped_alone(self) -> None:
+        s = LoopSched(quota_answers=[None, True])
+        s.log_dir = str(self.tmp())
+        Path(s.log_dir, "status").mkdir()
+        s.workers = 1
+        s.task_targets = ["t0|a/b|Go|r", "t1|a/b|Go|r"]
+        s.task_flags = ["", ""]
+        s.main_loop()
+        self.assertEqual(s.spawned, [1])
+        self.assertIn("SKIP  #1 t0  (over quota)", s.lines)
+        self.assertEqual((Path(s.log_dir) / "status" / "0").read_text(), "over-quota\n")
+
+    def test_quota_is_checked_only_before_tasks_that_run_claude_code(self) -> None:
+        root = self.tmp()
+        codex_only = root / "codex.json"
+        codex_only.write_text(
+            json.dumps({"version": 1, "default_profile": "codex", "profiles": {"codex": {"agent": "codex"}}})
+        )
+        mixed = root / "mixed.json"
+        mixed.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "default_profile": "codex",
+                    "profiles": {"codex": {"agent": "codex"}, "claude": {"agent": "claude-code"}},
+                    "phases": {"analyze": "claude"},
+                }
+            )
+        )
+        cases = {
+            "--agent=codex": False,
+            "--skip-analysis --agent=copilot-cli": False,
+            f"--agent-config={codex_only}": False,
+            "": True,  # the pipeline's default agent is claude-code
+            "--agent=claude-code": True,
+            f"--agent-config={mixed}": True,
+            f"--agent-config={root / 'missing.json'}": True,  # unreadable: keep the gate
+            "--agent-config=~no-such-user-specular/x.json": True,  # unexpandable: keep the gate
+        }
+        s = LoopSched(quota_answers=[True] * len(cases))
+        s.log_dir = str(root)
+        s.workers = 1
+        s.task_targets = [f"t{i}|a/b|Go|r" for i in range(len(cases))]
+        s.task_flags = list(cases)
+        s.main_loop()
+        self.assertEqual(sorted(s.spawned), list(range(len(cases))))
+        self.assertEqual(len(s.quota_answers or []), len(cases) - sum(cases.values()))
+
+    def test_queue_without_claude_code_runs_while_claude_is_over_quota(self) -> None:
+        s = LoopSched(quota_answers=[False])
+        s.log_dir = str(self.tmp())
+        s.workers = 1
+        s.task_targets = ["t0|a/b|Go|r", "t1|a/b|Go|r"]
+        s.task_flags = ["--agent=codex", "--agent=codex"]
+        s.main_loop()
+        self.assertEqual(s.spawned, [0, 1])
+        self.assertEqual(s.quota_answers, [False])  # never consulted
+
+    def test_agents_without_a_usage_check_are_noted_once(self) -> None:
+        s = LoopSched()
+        s.log_dir = str(self.tmp())
+        s.workers = 1
+        s.task_targets = [f"t{i}|a/b|Go|r" for i in range(4)]
+        s.task_flags = ["--agent=codex", "--agent=codex", "--agent=claude-code", "--agent=new-agent"]
+        s.main_loop()
+        notes = [line for line in s.lines if "no pre-run usage check" in line]
+        self.assertEqual(len(notes), 2)
+        self.assertIn(f"for codex ({quota.NO_QUOTA_CHECK['codex']})", notes[0])
+        self.assertIn("for new-agent (no usage query is known for this agent)", notes[1])
 
 
 class TestSummary(Base):
