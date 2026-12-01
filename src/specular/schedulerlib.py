@@ -278,7 +278,11 @@ class Scheduler:
         resets: list[str] = []
         over_any = False
         self.over_report = ""
-        queries = [(agent, model) for agent in agents for model in sorted((models or {}).get(agent) or {None}, key=str)]
+        queries: list[tuple[str, str | None]] = []
+        for agent in agents:
+            # A check that does not depend on the model is asked once per agent.
+            per_model = (models or {}).get(agent) if agent in quota.MODEL_DEPENDENT_CHECKS else None
+            queries += [(agent, model) for model in sorted(per_model or {None}, key=str)]
         for agent, model in queries:
             check = quota.check_for_agent(agent)
             if check is None:
@@ -304,7 +308,7 @@ class Scheduler:
                 over_any = True
                 resets += [window.resets_at for window, _ in over]
                 described = ", ".join(quota.describe(window, threshold) for window, threshold in over)
-                if f"{agent} {described}" not in self.over_report:  # e.g. one Claude account, two models
+                if f"{agent} {described}" not in self.over_report:  # e.g. two models in one Cursor pool
                     self.over_report = f"{self.over_report}; {agent} {described}".lstrip("; ")
         if not over_any:
             return True
@@ -362,33 +366,36 @@ class Scheduler:
         self,
         agents: Sequence[str] = ("claude-code",),
         models: Mapping[str, Collection[str | None]] | None = None,
-    ) -> bool:
-        """Block until under quota; False once MAX_WINDOWS resets are exhausted."""
+    ) -> bool | None:
+        """Block until under quota. False once MAX_WINDOWS resets are exhausted:
+        the scheduler stops. None when the reset is too far away to wait for:
+        only the task being started is skipped."""
         while not self.check_usage(agents, models):
             over = f"Over quota: {self.over_report}" if self.over_report else "Over quota"
+            reset_at = ""
+            with suppress(OSError):
+                reset_at = Path(f"{self.log_dir}/.reset_at").read_text().rstrip("\n")
+            sleep_secs = 600
+            if reset_at:
+                sleep_secs = _epoch(reset_at) - int(time.time()) + 120
+                if sleep_secs < 60:
+                    sleep_secs = 60
+            if sleep_secs > quota.MAX_QUOTA_WAIT_SECONDS:
+                self.log(
+                    f"{over}; the reset at {reset_at} is {sleep_secs / 86400:.1f} days away, "
+                    "past the 7-day wait limit, so not waiting"
+                )
+                return None
             self.windows_used += 1
             if self.windows_used > self.max_windows:
                 self.log(over)
                 self.log(f"Max resets ({self.max_windows}) exhausted, stopping scheduler")
                 return False
-            reset_at = ""
-            with suppress(OSError):
-                reset_at = Path(f"{self.log_dir}/.reset_at").read_text().rstrip("\n")
             if reset_at:
-                sleep_secs = _epoch(reset_at) - int(time.time()) + 120
-                if sleep_secs < 60:
-                    sleep_secs = 60
-                if sleep_secs > quota.MAX_QUOTA_WAIT_SECONDS:
-                    self.log(
-                        f"{over}; the reset at {reset_at} is {sleep_secs / 86400:.1f} days away, "
-                        "past the 7-day wait limit, so not waiting; stopping scheduler"
-                    )
-                    return False
                 self.log(
                     f"{over}, sleeping {sleep_secs}s until {reset_at} (reset {self.windows_used}/{self.max_windows})"
                 )
             else:
-                sleep_secs = 600
                 self.log(f"{over}, no reset time, sleeping {sleep_secs}s")
             self._sleep(sleep_secs)
         return True
@@ -553,7 +560,14 @@ class Scheduler:
             # fill worker slots
             while len(active) < self.workers and task_idx < len(self.task_targets):
                 agents = self.quota_agents(task_idx)
-                if agents and not self.wait_for_quota(agents, self.task_models(task_idx)):
+                under = self.wait_for_quota(agents, self.task_models(task_idx)) if agents else True
+                if under is None:  # nothing to wait for: skip this task, keep the rest of the queue
+                    name = self.task_targets[task_idx].split("|")[0]
+                    self.log(f"SKIP  #{task_idx + 1} {name}  (over quota)")
+                    self._write_status(task_idx, "over-quota")
+                    task_idx += 1
+                    continue
+                if not under:
                     self.log(f"Draining {len(active)} active tasks...")
                     for t in active:
                         t.join()

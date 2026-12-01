@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import tempfile
 import time
 import unittest
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
@@ -43,6 +45,27 @@ def wait(agent: str, sleeps: list[float], logs: list[str], **kwargs: object) -> 
     )
 
 
+class Sched(sl.Scheduler):
+    """A scheduler that records its log and the tasks it starts, and never sleeps."""
+
+    def __init__(self, log_dir: str, *task_flags: str) -> None:
+        super().__init__()
+        self.log_dir = log_dir
+        self.task_flags = list(task_flags)
+        self.task_targets = [f"t{i}|g|l|r" for i in range(len(task_flags))]
+        self.lines: list[str] = []
+        self.started: list[int] = []
+
+    def log(self, msg: str) -> None:
+        self.lines.append(msg)
+
+    def _sleep(self, secs: int) -> None:
+        pass
+
+    def run_task(self, idx: int) -> None:
+        self.started.append(idx)
+
+
 class TestOverWindows(unittest.TestCase):
     def test_threshold_follows_the_window_length(self) -> None:
         used = (float(SHORT) + float(LONG)) / 2  # over the short threshold only
@@ -77,6 +100,13 @@ class TestWaitForQuota(unittest.TestCase):
             wait(AGENT, sleeps, logs)
         self.assertEqual(sleeps, [])
         self.assertIn(f"{AGENT} is over quota: {quota.describe(over, SHORT)}", logs[0])
+
+    def test_a_check_that_raises_leaves_the_usage_unknown(self) -> None:
+        sleeps: list[float] = []
+        logs: list[str] = []
+        with mock.patch.dict(quota.QUOTA_CHECKS, {AGENT: mock.Mock(side_effect=RuntimeError)}):
+            wait(AGENT, sleeps, logs)
+        self.assertEqual((sleeps, logs), ([], ["WARN: usage fetch failed, proceeding"]))
 
     def test_an_agent_without_a_check_waits_only_after_a_rate_limit(self) -> None:
         sleeps: list[float] = []
@@ -143,6 +173,54 @@ class TestCallSites(unittest.TestCase):
         for check in checks.values():
             check.assert_called_once()
 
+    def test_scheduler_proceeds_when_a_check_raises(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            s = Sched(tmp)
+            with mock.patch.dict(quota.QUOTA_CHECKS, {AGENT: mock.Mock(side_effect=RuntimeError)}):
+                self.assertTrue(s.check_usage([AGENT]))
+        self.assertEqual(s.lines, [f"WARN: usage fetch failed for {AGENT}"])
+
+    def test_scheduler_asks_a_check_once_unless_it_depends_on_the_model(self) -> None:
+        models = {AGENT: {"model-a", "model-b"}}
+        check = fake_check()
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(quota.QUOTA_CHECKS, {AGENT: check}):
+            s = Sched(tmp)
+            self.assertTrue(s.check_usage([AGENT], models))
+            self.assertEqual([call.args[0].model for call in check.call_args_list], [None])
+            check.reset_mock()
+            with mock.patch.object(quota, "MODEL_DEPENDENT_CHECKS", {AGENT}):
+                self.assertTrue(s.check_usage([AGENT], models))
+            self.assertEqual([call.args[0].model for call in check.call_args_list], ["model-a", "model-b"])
+
+    def test_scheduler_gives_a_model_dependent_check_the_models_of_each_task(self) -> None:
+        check = fake_check()
+        profiles = {
+            "a": {"agent": AGENT, "model": "model-a"},
+            "b": {"agent": AGENT, "model": "model-b"},
+            "c": {"agent": AGENT},
+        }
+        routing = {
+            "version": 1,
+            "default_profile": "a",
+            "profiles": profiles,
+            "phases": {"analyze": "b", "confirm": "c"},
+        }
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.dict(os.environ, {"SPECULAR_MODEL": "model-from-env"}),
+            mock.patch.dict(quota.QUOTA_CHECKS, {AGENT: check}, clear=True),
+            mock.patch.object(quota, "MODEL_DEPENDENT_CHECKS", {AGENT}),
+        ):
+            config = Path(tmp) / "agents.json"
+            config.write_text(json.dumps(routing))
+            s = Sched(tmp, f"--agent={AGENT} --model=model-a", f"--agent={AGENT}", f"--agent-config={config}")
+            s.main_loop()
+        self.assertEqual(sorted(s.started), [0, 1, 2])
+        self.assertEqual(
+            [call.args[0].model for call in check.call_args_list],
+            ["model-a", "model-from-env", "model-a", "model-b", "model-from-env"],
+        )
+
 
 def cursor_body(**overrides: object) -> dict[str, object]:
     start = 1_000_000_000_000  # milliseconds
@@ -153,6 +231,25 @@ def cursor_body(**overrides: object) -> dict[str, object]:
         "autoBucketModels": ["default", "model-in-auto-pool"],
     }
     return {**body, **overrides}
+
+
+@contextlib.contextmanager
+def cursor_home() -> Iterator[Path]:
+    """A home directory, with no other Cursor account named in the environment."""
+    with (
+        tempfile.TemporaryDirectory() as home,
+        mock.patch.object(Path, "home", return_value=Path(home)),
+        mock.patch.dict(os.environ),
+    ):
+        for var in ("CURSOR_API_KEY", "CURSOR_CONFIG_DIR"):
+            os.environ.pop(var, None)
+        yield Path(home)
+
+
+def cursor_login(home: Path) -> None:
+    auth = home / ".config" / "cursor" / "auth.json"
+    auth.parent.mkdir(parents=True)
+    auth.write_text(json.dumps({"accessToken": "token"}))
 
 
 class TestCursorQuota(unittest.TestCase):
@@ -187,12 +284,10 @@ class TestCursorQuota(unittest.TestCase):
 
     def test_the_cli_login_is_sent_only_to_cursor(self) -> None:
         query = quota.QuotaQuery(usage_script=Path("/nonexistent"))
-        with tempfile.TemporaryDirectory() as home, mock.patch.object(Path, "home", return_value=Path(home)):
+        with cursor_home() as home:
             self.assertEqual(quota.cursor_quota(query).error, "unavailable")  # not logged in
 
-            auth = Path(home) / ".config" / "cursor" / "auth.json"
-            auth.parent.mkdir(parents=True)
-            auth.write_text(json.dumps({"accessToken": "token"}))
+            cursor_login(home)
             response = mock.MagicMock()
             response.__enter__.return_value.read.return_value = json.dumps(cursor_body()).encode()
             with mock.patch("urllib.request.urlopen", return_value=response) as urlopen:
@@ -201,6 +296,24 @@ class TestCursorQuota(unittest.TestCase):
             self.assertEqual(
                 (request.full_url, request.get_header("Authorization")), (quota.CURSOR_USAGE_URL, "Bearer token")
             )
+            self.assertNotIn("Authorization", request.headers)  # not repeated to the target of a redirect
 
             with mock.patch("urllib.request.urlopen", side_effect=OSError):
                 self.assertEqual(quota.cursor_quota(query).error, "fetch")
+
+    def test_a_run_that_may_use_another_account_is_not_checked(self) -> None:
+        query = quota.QuotaQuery(usage_script=Path("/nonexistent"))
+        for var in ("CURSOR_API_KEY", "CURSOR_CONFIG_DIR"):
+            with self.subTest(var=var), cursor_home() as home, mock.patch("urllib.request.urlopen") as urlopen:
+                cursor_login(home)
+                os.environ[var] = "set"
+                self.assertEqual(quota.cursor_quota(query).error, "unavailable")
+                urlopen.assert_not_called()
+
+    def test_the_check_runs_only_when_opted_in(self) -> None:
+        with mock.patch.dict(os.environ):
+            os.environ.pop("SPECULAR_CURSOR_QUOTA", None)
+            self.assertIsNone(quota.check_for_agent("cursor-cli"))
+            self.assertIn("SPECULAR_CURSOR_QUOTA", quota.no_check_reason("cursor-cli"))
+            os.environ["SPECULAR_CURSOR_QUOTA"] = "1"
+            self.assertIs(quota.check_for_agent("cursor-cli"), quota.cursor_quota)

@@ -312,7 +312,12 @@ class TestCheckUsage(Base):
         # cutover fix: bash treated unparseable JSON as over-quota (its embedded
         # python died nonzero) and slept through reset windows on garbage input;
         # aligned with the pipeline gate's WARN + proceed
-        for payload in ("not json {", "3", '{"five_hour":{"utilization":"lots"}}'):
+        for payload in (
+            "not json {",
+            "3",
+            '{"five_hour":{"utilization":"lots"}}',
+            '{"five_hour":{"utilization":90,"resets_at":1796113028}}',
+        ):
             with self.subTest(payload=payload):
                 s = self.gated(self.json_stub(payload))
                 self.assertTrue(s.check_usage())
@@ -358,12 +363,13 @@ class TestWaitForQuota(Base):
             (Path(s.log_dir) / ".reset_at").write_text(reset_at)
         return s
 
-    def test_reset_past_the_wait_limit_stops_with_a_report(self) -> None:
+    def test_reset_past_the_wait_limit_skips_the_task_with_a_report(self) -> None:
         far = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(time.time() + quota.MAX_QUOTA_WAIT_SECONDS + 3600))
         s = self.quota([False], reset_at=far)
         s.over_report = "what check_usage found"
-        self.assertFalse(s.wait_for_quota())
-        self.assertEqual(s.sleeps, [])
+        s.max_windows = 0  # no reset is waited for, so none is used up and the scheduler goes on
+        self.assertIsNone(s.wait_for_quota())
+        self.assertEqual((s.sleeps, s.windows_used), ([], 0))
         self.assertTrue(s.lines[-1].startswith(f"Over quota: {s.over_report}; the reset at {far}"))
 
     def test_under_immediately(self) -> None:
@@ -677,7 +683,7 @@ class TestRunTask(WorkerBase):
 class LoopSched(Sched):
     """run_task replaced by a concurrency recorder; quota scripted."""
 
-    def __init__(self, quota_answers: list[bool] | None = None) -> None:
+    def __init__(self, quota_answers: list[bool | None] | None = None) -> None:
         super().__init__()
         self.quota_answers = quota_answers
         self.spawned: list[int] = []
@@ -689,7 +695,7 @@ class LoopSched(Sched):
         self,
         agents: Sequence[str] = ("claude-code",),
         models: Mapping[str, Collection[str | None]] | None = None,
-    ) -> bool:
+    ) -> bool | None:
         if self.quota_answers is None:
             return True
         return self.quota_answers.pop(0)
@@ -727,6 +733,18 @@ class TestMainLoop(Base):
         s.main_loop()
         self.assertEqual(s.spawned, [0])
         self.assertIn("Draining 1 active tasks...", s.lines)
+
+    def test_task_over_quota_past_the_wait_limit_is_skipped_alone(self) -> None:
+        s = LoopSched(quota_answers=[None, True])
+        s.log_dir = str(self.tmp())
+        Path(s.log_dir, "status").mkdir()
+        s.workers = 1
+        s.task_targets = ["t0|a/b|Go|r", "t1|a/b|Go|r"]
+        s.task_flags = ["", ""]
+        s.main_loop()
+        self.assertEqual(s.spawned, [1])
+        self.assertIn("SKIP  #1 t0  (over quota)", s.lines)
+        self.assertEqual((Path(s.log_dir) / "status" / "0").read_text(), "over-quota\n")
 
     def test_quota_is_checked_only_before_tasks_that_run_claude_code(self) -> None:
         root = self.tmp()

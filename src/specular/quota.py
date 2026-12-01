@@ -85,9 +85,10 @@ def claude_windows(usage_json: str) -> tuple[QuotaWindow, ...] | None:
         for label, key, minutes in _CLAUDE_WINDOWS:
             window = payload.get(key) or {}
             utilization = window.get("utilization", 0) or 0
-            if not isinstance(utilization, (int, float)):
+            resets_at = window.get("resets_at") or ""
+            if not isinstance(utilization, (int, float)) or not isinstance(resets_at, str):
                 return None
-            windows.append(QuotaWindow(label, utilization, minutes, window.get("resets_at") or ""))
+            windows.append(QuotaWindow(label, utilization, minutes, resets_at))
         return tuple(windows)
     except Exception:
         return None
@@ -189,6 +190,10 @@ def cursor_quota(query: QuotaQuery) -> QuotaStatus:
 
 # Agents whose usage can be read before work starts and after a rate limit.
 QUOTA_CHECKS: dict[str, QuotaCheck] = {"claude-code": claude_quota, "cursor-cli": cursor_quota}
+
+# Checks whose answer depends on the model about to run. The others are asked
+# once however many models a task runs.
+MODEL_DEPENDENT_CHECKS = {"cursor-cli"}
 
 # The other agents, with what their providers offer for a future check. They
 # start without a check and rely on their adapters reporting a rate limit

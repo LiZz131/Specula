@@ -251,6 +251,7 @@ class TestQuotaCheck(unittest.TestCase):
     def test_parse_failures_return_none(self) -> None:
         self.assertIsNone(self.check("not json {"))
         self.assertIsNone(self.check(usage("86", 50)))  # string utilization: bash TypeError
+        self.assertIsNone(self.check('{"five_hour": {"utilization": 86, "resets_at": 1796113028}}'))
         # a garbage threshold still degrades to parse-fail at this layer, but
         # parse_args rejects it before the gate ever runs (wart fix, step 7)
         self.assertIsNone(self.check(usage(86, 50), q5="abc"))
