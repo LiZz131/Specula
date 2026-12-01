@@ -4315,7 +4315,7 @@ class Pipeline:
         print(f"Max turns:    {self.max_turns}")
         print(f"Policy retries: {self.policy_retries}")
         print(f"Transient resumes: {self.transient_resumes}")
-        if self.agent_routing is None:
+        if self.agent_routing is None and self._restored_routes is None:
             default = self._agent_selection()
             model, effort = self._resolved_run_tuning(default)
             print(f"Agent:        {self._selection_text(AgentSelection(default.agent, model, effort))}")
