@@ -294,9 +294,10 @@ def _failure_reason(
     if result is not None and _failed_result(result):
         if str(result.get("result") or "").strip():
             return failure_reason(str(result["result"]), 1, Path(log_file))
-        errors = "; ".join(map(str, result.get("errors") or ()))
-        if errors.strip():
-            return failure_reason(errors, 1, Path(raw_json))
+        errors = result.get("errors")
+        message = "; ".join(map(str, errors)) if isinstance(errors, list) else ""
+        if message.strip():
+            return failure_reason(message, 1, Path(raw_json))
     return failure_reason(plain_tail, plain_lines, Path(log_file)) if plain_tail.strip() else ""
 
 

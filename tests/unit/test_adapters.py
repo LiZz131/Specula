@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Any, TypedDict
 
 from specular.adapters.utils.run_lock import RUN_LOCK_FD_ENV, RunLockError, inherited_run_lock_fds
+from specular.adapters.utils.transient import TRANSIENT_FAILURE_RC
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CLAUDE_PY = REPO_ROOT / "src" / "specular" / "adapters" / "claude_code.py"
@@ -1600,12 +1601,39 @@ class ClaudeCodeAdapter(AdapterCase):
                     r"\(2 lines; full message in /\S+/out\.log\)\n",
                 )
 
-    def test_successful_or_silent_cli_adds_no_failure_line(self) -> None:
-        for fixture, exit_code in ((self.FIXTURE, "0"), ("", "1")):
-            with self.subTest(exit_code=exit_code):
-                r = self._failed_run(fixture, exit_code, streaming=False)
-                self.assertEqual(r["returncode"], int(exit_code))
-                self.assertNotIn("CLI exited with status", r["stderr"])
+    def test_successful_silent_or_classified_cli_adds_no_failure_line(self) -> None:
+        rate_limited = {"type": "result", **CLAUDE_JSON, "is_error": True, "result": "you hit your limit for today"}
+        overloaded = {
+            "type": "result",
+            **CLAUDE_JSON,
+            "is_error": True,
+            "api_error_status": 529,
+            "result": "Overloaded",
+        }
+        cases = (
+            ("success", self.FIXTURE, "0", 0),
+            ("silent", "", "1", 1),
+            ("rate limit", json.dumps(rate_limited), "1", 75),
+            ("transient", json.dumps(overloaded), "1", TRANSIENT_FAILURE_RC),
+        )
+        for name, fixture, exit_code, expected_rc in cases:
+            for streaming in (False, True):
+                with self.subTest(case=name, streaming=streaming):
+                    r = self._failed_run(fixture, exit_code, streaming=streaming)
+                    self.assertEqual(r["returncode"], expected_rc, r["stderr"])
+                    self.assertNotIn("CLI exited with status", r["stderr"])
+
+    def test_malformed_errors_field_never_crashes_the_adapter(self) -> None:
+        # Claude Code sends `errors` as a list of strings; anything else is
+        # ignored rather than iterated, and the CLI's exit status survives.
+        for errors in (5, "boom", {"message": "boom"}):
+            for streaming in (False, True):
+                with self.subTest(errors=errors, streaming=streaming):
+                    record = {"type": "result", "subtype": "error_during_execution", "errors": errors}
+                    r = self._failed_run(json.dumps(record) + "\n", "3", streaming=streaming)
+                    self.assertEqual(r["returncode"], 3, r["stderr"])
+                    self.assertNotIn("Traceback", r["stderr"])
+                    self.assertNotIn("b; o; o; m", r["stderr"])
 
     def test_rate_limit_in_stream_result_exits_75(self) -> None:
         base = self.sandbox()
