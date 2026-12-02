@@ -20,7 +20,7 @@ from .event_stream import StreamStatus, stream_events
 from .policy import POLICY_BLOCKED_RC
 from .resume import capture_session_id
 from .run_lock import inherited_run_lock_fds
-from .text import summary
+from .text import failure_reason, summary
 from .transient import AUTH_REFRESH_FAILURE_RC, TRANSIENT_FAILURE_RC
 from .usage import augment_opencode_usage, augment_pi_usage
 
@@ -209,12 +209,7 @@ def _failure_reason(status: StreamStatus | None, log_path: Path) -> str:
         reason = status.terminal_error
     else:
         return ""
-    shown = summary(reason)
-    if lines > 1:
-        return f"{shown} ({lines} lines; full message in {log_path.absolute()})"
-    if shown != summary(reason, None):
-        return f"{shown} (full message in {log_path.absolute()})"
-    return shown
+    return failure_reason(reason, lines, log_path)
 
 
 def _opencode_database_path(env: Mapping[str, str]) -> Path | None:
