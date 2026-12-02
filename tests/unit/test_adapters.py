@@ -22,6 +22,7 @@ import contextlib
 import fcntl
 import json
 import os
+import re
 import signal
 import sqlite3
 import stat
@@ -35,6 +36,7 @@ from pathlib import Path
 from typing import Any, TypedDict
 
 from specular.adapters.utils.run_lock import RUN_LOCK_FD_ENV, RunLockError, inherited_run_lock_fds
+from specular.adapters.utils.transient import TRANSIENT_FAILURE_RC
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CLAUDE_PY = REPO_ROOT / "src" / "specular" / "adapters" / "claude_code.py"
@@ -1548,6 +1550,91 @@ class ClaudeCodeAdapter(AdapterCase):
                 r = self.invoke(self.base_flags(base), env_extra={"ADAPTER_EXIT_CODE": native_rc})
                 self.assertEqual(r["returncode"], 1, r["stderr"])
 
+    def _failed_run(self, fixture_text: str, exit_code: str, *, streaming: bool) -> AdapterRun:
+        base = self.sandbox()
+        env_extra = {"ADAPTER_EXIT_CODE": exit_code}
+        if streaming:
+            env_extra["SPECULAR_ACTIVITY_LOG"] = str(base / "out.activity.jsonl")
+        return self.run_adapter(
+            self.CMD,
+            self.base_flags(base),
+            fake_name="claude",
+            fixture_text=fixture_text,
+            record_extra=True,
+            env_extra=env_extra,
+        )
+
+    def test_failed_cli_reports_its_result_message_on_stderr(self) -> None:
+        # Not logged in and an unknown model end in a failed result record;
+        # without it on stderr only the phase log shows the reason.
+        logged_out = {"type": "result", "subtype": "success", "is_error": True, "result": "Not logged in"}
+        no_session = {"type": "result", "subtype": "error_during_execution", "errors": ["No conversation found"]}
+        for record, reason in ((logged_out, "Not logged in"), (no_session, "No conversation found")):
+            for streaming in (False, True):
+                with self.subTest(reason=reason, streaming=streaming):
+                    r = self._failed_run(json.dumps(record) + "\n", "1", streaming=streaming)
+                    self.assertEqual(r["returncode"], 1)
+                    self.assertIn(f"claude-code adapter: CLI exited with status 1: {reason}\n", r["stderr"])
+
+    def test_shortened_errors_message_names_the_file_that_keeps_it(self) -> None:
+        # The phase log keeps a result's `result` but not its `errors`.
+        message = "No conversation found with session ID: " + "x" * 200
+        record = {"type": "result", "subtype": "error_during_execution", "errors": [message]}
+        for streaming in (False, True):
+            with self.subTest(streaming=streaming):
+                r = self._failed_run(json.dumps(record) + "\n", "1", streaming=streaming)
+                self.assertEqual(r["returncode"], 1)
+                named = re.search(r"\.\.\. \(full message in (\S+)\)\n", r["stderr"])
+                self.assertIsNotNone(named, r["stderr"])
+                assert named is not None
+                self.assertTrue(named.group(1).endswith("/out.raw.json"), named.group(1))
+                self.assertIn(message, Path(named.group(1)).read_text())
+
+    def test_failed_cli_reports_its_last_plain_line_on_stderr(self) -> None:
+        for streaming in (False, True):
+            with self.subTest(streaming=streaming):
+                r = self._failed_run("Warning: retrying\nError: Settings file not found\n", "1", streaming=streaming)
+                self.assertEqual(r["returncode"], 1)
+                self.assertRegex(
+                    r["stderr"],
+                    r"claude-code adapter: CLI exited with status 1: Error: Settings file not found "
+                    r"\(2 lines; full message in /\S+/out\.log\)\n",
+                )
+
+    def test_successful_silent_or_classified_cli_adds_no_failure_line(self) -> None:
+        rate_limited = {"type": "result", **CLAUDE_JSON, "is_error": True, "result": "you hit your limit for today"}
+        overloaded = {
+            "type": "result",
+            **CLAUDE_JSON,
+            "is_error": True,
+            "api_error_status": 529,
+            "result": "Overloaded",
+        }
+        cases = (
+            ("success", self.FIXTURE, "0", 0),
+            ("silent", "", "1", 1),
+            ("rate limit", json.dumps(rate_limited), "1", 75),
+            ("transient", json.dumps(overloaded), "1", TRANSIENT_FAILURE_RC),
+        )
+        for name, fixture, exit_code, expected_rc in cases:
+            for streaming in (False, True):
+                with self.subTest(case=name, streaming=streaming):
+                    r = self._failed_run(fixture, exit_code, streaming=streaming)
+                    self.assertEqual(r["returncode"], expected_rc, r["stderr"])
+                    self.assertNotIn("CLI exited with status", r["stderr"])
+
+    def test_malformed_errors_field_never_crashes_the_adapter(self) -> None:
+        # Claude Code sends `errors` as a list of strings; anything else is
+        # ignored rather than iterated, and the CLI's exit status survives.
+        for errors in (5, "boom", {"message": "boom"}):
+            for streaming in (False, True):
+                with self.subTest(errors=errors, streaming=streaming):
+                    record = {"type": "result", "subtype": "error_during_execution", "errors": errors}
+                    r = self._failed_run(json.dumps(record) + "\n", "3", streaming=streaming)
+                    self.assertEqual(r["returncode"], 3, r["stderr"])
+                    self.assertNotIn("Traceback", r["stderr"])
+                    self.assertNotIn("b; o; o; m", r["stderr"])
+
     def test_rate_limit_in_stream_result_exits_75(self) -> None:
         base = self.sandbox()
         activity = base / "out.activity.jsonl"
@@ -1834,12 +1921,23 @@ class ClaudeCodeAdapter(AdapterCase):
         self.assertEqual(json.loads((base / "out.usage.json").read_text()), {"error": "parse_failed"})
 
     def test_missing_claude_exits_command_not_found(self) -> None:
-        base = self.sandbox()
-        r = self.run_adapter(
-            self.CMD, self.base_flags(base), fake_name="claude", fixture_text="", with_fake=False, record_extra=True
-        )
-        self.assertEqual(r["returncode"], 127)
-        self.assertEqual(json.loads((base / "out.usage.json").read_text()), {"error": "parse_failed"})
+        for streaming in (False, True):
+            with self.subTest(streaming=streaming):
+                base = self.sandbox()
+                env_extra = {"SPECULAR_ACTIVITY_LOG": str(base / "out.activity.jsonl")} if streaming else None
+                r = self.run_adapter(
+                    self.CMD,
+                    self.base_flags(base),
+                    fake_name="claude",
+                    fixture_text="",
+                    with_fake=False,
+                    record_extra=True,
+                    env_extra=env_extra,
+                )
+                self.assertEqual(r["returncode"], 127)
+                self.assertEqual(json.loads((base / "out.usage.json").read_text()), {"error": "parse_failed"})
+                # Said once, as a launch failure rather than a CLI exit.
+                self.assertRegex(r["stderr"], r"\Aclaude-code adapter: failed to run claude: [^\n]*'claude'\n\Z")
 
     def test_prompt_xor_prompt_file(self) -> None:
         base = self.sandbox()

@@ -45,6 +45,7 @@ if __package__:
     )
     from .utils.resume import ResumeStateError, capture_session_id, read_session_id
     from .utils.run_lock import inherited_run_lock_fds
+    from .utils.text import failure_reason
     from .utils.transient import (
         AUTH_REFRESH_FAILURE_RC,
         TRANSIENT_FAILURE_RC,
@@ -72,6 +73,7 @@ else:
         read_session_id,
     )
     from utils.run_lock import inherited_run_lock_fds  # type: ignore[import-not-found, no-redef]
+    from utils.text import failure_reason  # type: ignore[import-not-found, no-redef]
     from utils.transient import (  # type: ignore[import-not-found, no-redef]
         AUTH_REFRESH_FAILURE_RC,
         TRANSIENT_FAILURE_RC,
@@ -277,6 +279,26 @@ def _result_auth_refresh_failure(record: object) -> bool:
     qualifies; a report that mentions such a failure never does.
     """
     return isinstance(record, dict) and _failed_result(record) and looks_auth_refresh_failure(record.get("result"))
+
+
+def _failure_reason(
+    result: dict[str, Any] | None, plain_tail: str, plain_lines: int, log_file: str, raw_json: str
+) -> str:
+    """One line on why a failed claude stopped, or "" when it gave no reason.
+
+    The reason is the message of a failed result record, else the last line
+    of the plain output claude printed after its final JSON (or instead of it).
+    The phase log keeps a result's `result` text but not its `errors`, so a
+    shortened `errors` message names the raw result file instead.
+    """
+    if result is not None and _failed_result(result):
+        if str(result.get("result") or "").strip():
+            return failure_reason(str(result["result"]), 1, Path(log_file))
+        errors = result.get("errors")
+        message = "; ".join(map(str, errors)) if isinstance(errors, list) else ""
+        if message.strip():
+            return failure_reason(message, 1, Path(raw_json))
+    return failure_reason(plain_tail, plain_lines, Path(log_file)) if plain_tail.strip() else ""
 
 
 def _drain(stream: IO[bytes]) -> None:
@@ -611,6 +633,9 @@ def main(argv: list[str]) -> int:
         stream_transient_error: str | None = None
         stream_plain_transient_error: str | None = None
         stream_plain_diagnostics: tuple[str, ...] = ()
+        plain_tail = ""
+        plain_tail_lines = 0
+        spawn_failed = False
         # This `try` covers the spawn ONLY. An OSError here means no agent work
         # has happened (claude missing / not executable / unreadable prompt), so
         # a conventional command-not-found status is the honest answer.
@@ -634,10 +659,12 @@ def main(argv: list[str]) -> int:
                         pass_fds=inherited_run_lock_fds(),
                     ).returncode
         except OSError as e:
+            spawn_failed = True
             error = f"claude-code adapter: failed to run claude: {e}\n"
             for path in (capture_path, log_file) if streaming else (capture_path,):
                 with contextlib.suppress(OSError), open(path, "w") as out:
                     out.write(error)
+            print(error, end="", file=sys.stderr)
 
         if proc is not None:
             if proc.stdout is not None:  # always, given stdout=PIPE
@@ -672,6 +699,8 @@ def main(argv: list[str]) -> int:
                     stream_transient_error = stream_status.transient_error
                     stream_plain_transient_error = stream_status.plain_transient_error
                     stream_plain_diagnostics = stream_status.plain_diagnostics
+                    plain_tail = stream_status.final_plain_diagnostic
+                    plain_tail_lines = stream_status.final_plain_line_count
                 except OSError as e:
                     # Sink failures are returned after a full drain. An exception
                     # here means the source pipe itself failed and neither output
@@ -807,6 +836,17 @@ def main(argv: list[str]) -> int:
             print("claude-code adapter: credential refresh failure", file=sys.stderr)
             return AUTH_REFRESH_FAILURE_RC
         if cli_rc != 0:
+            # Not logged in, an unknown model, and similar CLI failures
+            # otherwise reach only the phase log; show the reason where the
+            # phase failure is reported. A claude that never started has
+            # already printed why.
+            if not streaming and result is None:
+                plain_output = [line for line in raw_text.splitlines() if line.strip()]
+                plain_tail = plain_output[-1] if plain_output else ""
+                plain_tail_lines = len(plain_output)
+            reason = "" if spawn_failed else _failure_reason(result, plain_tail, plain_tail_lines, log_file, raw_json)
+            if reason:
+                print(f"claude-code adapter: CLI exited with status {cli_rc}: {reason}", file=sys.stderr)
             # Both are Specular retry contracts, never native CLI passthroughs.
             return 1 if cli_rc in (TRANSIENT_FAILURE_RC, AUTH_REFRESH_FAILURE_RC) else cli_rc
         return 1 if stream_failed or postprocess_failed else 0
