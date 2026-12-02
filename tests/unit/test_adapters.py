@@ -22,6 +22,7 @@ import contextlib
 import fcntl
 import json
 import os
+import re
 import signal
 import sqlite3
 import stat
@@ -1574,6 +1575,20 @@ class ClaudeCodeAdapter(AdapterCase):
                     self.assertEqual(r["returncode"], 1)
                     self.assertIn(f"claude-code adapter: CLI exited with status 1: {reason}\n", r["stderr"])
 
+    def test_shortened_errors_message_names_the_file_that_keeps_it(self) -> None:
+        # The phase log keeps a result's `result` but not its `errors`.
+        message = "No conversation found with session ID: " + "x" * 200
+        record = {"type": "result", "subtype": "error_during_execution", "errors": [message]}
+        for streaming in (False, True):
+            with self.subTest(streaming=streaming):
+                r = self._failed_run(json.dumps(record) + "\n", "1", streaming=streaming)
+                self.assertEqual(r["returncode"], 1)
+                named = re.search(r"\.\.\. \(full message in (\S+)\)\n", r["stderr"])
+                self.assertIsNotNone(named, r["stderr"])
+                assert named is not None
+                self.assertTrue(named.group(1).endswith("/out.raw.json"), named.group(1))
+                self.assertIn(message, Path(named.group(1)).read_text())
+
     def test_failed_cli_reports_its_last_plain_line_on_stderr(self) -> None:
         for streaming in (False, True):
             with self.subTest(streaming=streaming):
@@ -1878,12 +1893,23 @@ class ClaudeCodeAdapter(AdapterCase):
         self.assertEqual(json.loads((base / "out.usage.json").read_text()), {"error": "parse_failed"})
 
     def test_missing_claude_exits_command_not_found(self) -> None:
-        base = self.sandbox()
-        r = self.run_adapter(
-            self.CMD, self.base_flags(base), fake_name="claude", fixture_text="", with_fake=False, record_extra=True
-        )
-        self.assertEqual(r["returncode"], 127)
-        self.assertEqual(json.loads((base / "out.usage.json").read_text()), {"error": "parse_failed"})
+        for streaming in (False, True):
+            with self.subTest(streaming=streaming):
+                base = self.sandbox()
+                env_extra = {"SPECULAR_ACTIVITY_LOG": str(base / "out.activity.jsonl")} if streaming else None
+                r = self.run_adapter(
+                    self.CMD,
+                    self.base_flags(base),
+                    fake_name="claude",
+                    fixture_text="",
+                    with_fake=False,
+                    record_extra=True,
+                    env_extra=env_extra,
+                )
+                self.assertEqual(r["returncode"], 127)
+                self.assertEqual(json.loads((base / "out.usage.json").read_text()), {"error": "parse_failed"})
+                # Said once, as a launch failure rather than a CLI exit.
+                self.assertRegex(r["stderr"], r"\Aclaude-code adapter: failed to run claude: [^\n]*'claude'\n\Z")
 
     def test_prompt_xor_prompt_file(self) -> None:
         base = self.sandbox()
