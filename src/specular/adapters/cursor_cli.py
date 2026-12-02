@@ -347,8 +347,11 @@ def main(argv: list[str]) -> int:
             plugin_parent = Path(tempfile.mkdtemp(prefix="cursor-plugin-", dir=_plugin_location(child_env)))
             command += ["--plugin-dir", str(_write_plugin(plugin_parent, servers))]
         if child_env.get("SPECULAR_SANDBOX", "").lower() == "on":
-            # Cursor writes the policies of its own shell sandbox on every launch, even
-            # with that sandbox off; keep them in a directory private to this launch.
+            # On every launch, even with its own sandbox off, Cursor checks that sandbox
+            # with a temporary policy file in CURSOR_SANDBOX_POLICY_DIR and exits if it
+            # cannot write it. A directory private to this launch keeps the default,
+            # ~/.cursor/sandbox-policies, which also holds the walk cache of Cursor's
+            # sandbox, read-only.
             policy_dir = Path(tempfile.mkdtemp(prefix="cursor-sandbox-policies-", dir=_plugin_location(child_env)))
             child_env["CURSOR_SANDBOX_POLICY_DIR"] = str(policy_dir)
             command = wrap_in_sandbox(

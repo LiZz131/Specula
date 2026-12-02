@@ -913,8 +913,8 @@ def test_sandbox_wraps_cursor_and_allows_only_its_state_dirs(tmp_path: Path) -> 
     policies = recorded["env"]["CURSOR_SANDBOX_POLICY_DIR"]
     # Only this workspace's chats and project entries (named after the directory,
     # its Git root, the worker socket, and each --add-dir directory, which Cursor
-    # trusts too); the policies of Cursor's own sandbox in a directory private to
-    # this launch, removed after it.
+    # trusts too); and the directory for the policy file of the check Cursor runs
+    # on its own sandbox, private to this launch and removed after it.
     argv = recorded["argv"]
     add_dirs = [argv[i + 1] for i, arg in enumerate(argv) if arg == "--add-dir"]
     assert str(work_dir) in add_dirs
