@@ -22,6 +22,7 @@ Authenticate first with `cursor-agent login` or set CURSOR_API_KEY.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -102,17 +103,54 @@ def _chat_exists(env: dict[str, str], session_id: str) -> bool | None:
         return None
 
 
-# Cursor exits unless it can write these on every launch: chats (resume needs
-# them), per-workspace data, and the policies of its own shell sandbox. Under
-# SPECULAR_SANDBOX=on the rest of its configuration directory stays read-only,
-# like the rest of the home directory.
-_SANDBOX_STATE_DIRS = ("chats", "projects", "sandbox-policies")
+def _cursor_slug(path: str) -> str:
+    """Cursor's name for a directory under projects: every run of other characters becomes one '-'."""
+    return re.sub(r"[^a-zA-Z0-9]+", "-", path).strip("-")
 
 
-def _sandbox_state_dirs(env: dict[str, str]) -> list[str]:
-    """Create Cursor's state directories (srt ignores a write path that does not exist) and return them."""
-    config = _chats_root(env).parent
-    paths = [config / name for name in _SANDBOX_STATE_DIRS]
+def _cursor_project_root(cwd: Path) -> Path:
+    """The directory Cursor keeps per-project data for: the nearest one up from cwd holding .git, else cwd."""
+    return next((directory for directory in (cwd, *cwd.parents[:-1]) if (directory / ".git").exists()), cwd)
+
+
+def _cursor_worker_dir(env: dict[str, str], data: Path, root: Path) -> Path:
+    """Where Cursor puts the project's worker socket: under projects, shortened to fit a socket path."""
+    base = str(data / "projects")
+    if len(base) > 83:
+        base = str(data)
+        if len(base) > 83:
+            tmp = (env.get("TMPDIR") or env.get("TMP") or env.get("TEMP") or "/tmp").rstrip("/") or "/"
+            base = os.path.join(tmp, ".cursor") if len(os.path.join(tmp, ".cursor")) <= 83 else "/tmp/.cursor"
+    path = os.path.join(base, _cursor_slug(str(root)))
+    if len(path) > 91:
+        path = f"{path[:83]}-{hashlib.sha256(path.encode()).hexdigest()[:7]}"
+    return Path(path)
+
+
+def _sandbox_state_dirs(env: dict[str, str], cwd: Path, extra_dirs: list[str]) -> list[str]:
+    """This workspace's Cursor state directories, which a launch may write under SPECULAR_SANDBOX=on.
+
+    Cursor exits unless it can write them. They follow the naming of Cursor CLI
+    2026.12.01: its chats, ``chats/<MD5 of cwd>`` in the configuration directory
+    (the layout _chat_exists reads), and in ``projects`` under CURSOR_DATA_DIR
+    (not the configuration directory) the entries named after cwd (workspace
+    trust, transcripts), after its Git root (worker log, MCP approvals), after
+    each --add-dir directory (workspace trust), and the worker socket
+    directory. Other workspaces' entries stay read-only. The
+    directories are created first because srt ignores a write path that does
+    not exist.
+    """
+    data = Path(env.get("CURSOR_DATA_DIR", "").strip() or Path(env.get("HOME") or Path.home()) / ".cursor")
+    root = _cursor_project_root(cwd)
+    paths = dict.fromkeys(
+        [
+            _chats_root(env) / hashlib.md5(str(cwd).encode()).hexdigest(),
+            data / "projects" / _cursor_slug(str(cwd)),
+            data / "projects" / _cursor_slug(str(root)),
+            _cursor_worker_dir(env, data, root),
+            *(data / "projects" / _cursor_slug(directory) for directory in extra_dirs),
+        ]
+    )
     for path in paths:
         path.mkdir(parents=True, exist_ok=True)
     return [str(path) for path in paths]
@@ -291,7 +329,8 @@ def main(argv: list[str]) -> int:
         command += ["--resume", session_id]
     if options.model:
         command += ["--model", options.model]
-    for directory in _extra_workspace_dirs(child_env, Path.cwd()):
+    extra_dirs = _extra_workspace_dirs(child_env, Path.cwd())
+    for directory in extra_dirs:
         command += ["--add-dir", directory]
 
     try:
@@ -302,13 +341,20 @@ def main(argv: list[str]) -> int:
         return 1
     servers = _run_servers(child_env)
     plugin_parent: Path | None = None
+    policy_dir: Path | None = None
     try:
         if servers:
             plugin_parent = Path(tempfile.mkdtemp(prefix="cursor-plugin-", dir=_plugin_location(child_env)))
             command += ["--plugin-dir", str(_write_plugin(plugin_parent, servers))]
         if child_env.get("SPECULAR_SANDBOX", "").lower() == "on":
+            # Cursor writes the policies of its own shell sandbox on every launch, even
+            # with that sandbox off; keep them in a directory private to this launch.
+            policy_dir = Path(tempfile.mkdtemp(prefix="cursor-sandbox-policies-", dir=_plugin_location(child_env)))
+            child_env["CURSOR_SANDBOX_POLICY_DIR"] = str(policy_dir)
             command = wrap_in_sandbox(
-                command, child_env.get("SPECULAR_WORK_DIR") or os.getcwd(), write=_sandbox_state_dirs(child_env)
+                command,
+                child_env.get("SPECULAR_WORK_DIR") or os.getcwd(),
+                write=[*_sandbox_state_dirs(child_env, Path.cwd(), extra_dirs), str(policy_dir)],
             )
         return run_json_cli("cursor-cli", command, stream_options, child_env=child_env)
     finally:
@@ -316,6 +362,8 @@ def main(argv: list[str]) -> int:
         stream_options.cleanup()
         if plugin_parent is not None:
             shutil.rmtree(plugin_parent, ignore_errors=True)
+        if policy_dir is not None:
+            shutil.rmtree(policy_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

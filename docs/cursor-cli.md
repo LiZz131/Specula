@@ -54,7 +54,12 @@ With `--orchestration=single-session` and `--incremental`, Cursor CLI has no com
 
 ## Sandbox
 
-With `SPECULAR_SANDBOX=on`, Cursor runs in the same sandbox as Claude Code and Codex (see [Optional sandbox dependencies](Usage.md#optional-sandbox-dependencies)). Cursor exits unless it can write its own state, so the sandbox also allows writes to `chats`, `projects`, and `sandbox-policies` in Cursor's configuration directory (`~/.cursor`, or `CURSOR_CONFIG_DIR`). The rest of that directory, including `mcp.json`, skills, rules, hooks, and plugins, stays read-only.
+With `SPECULAR_SANDBOX=on`, Cursor runs in the same sandbox as Claude Code and Codex (see [Optional sandbox dependencies](Usage.md#optional-sandbox-dependencies)). Cursor exits unless it can write its own state, so the sandbox also allows writes to this workspace's entries in Cursor's state directories, following the names Cursor CLI uses:
+
+- `chats/<MD5 of the directory>` in Cursor's configuration directory (`~/.cursor`, or `CURSOR_CONFIG_DIR`);
+- in `projects` under Cursor's data directory (`~/.cursor`, or `CURSOR_DATA_DIR`): the entries named after the directory, after its Git root, and after each directory Specular adds with `--add-dir` (Cursor trusts each one), and the directory of the workspace's worker socket.
+
+The policies of Cursor's own shell sandbox, which it writes on every launch, go to a directory private to the launch (`CURSOR_SANDBOX_POLICY_DIR`) that is removed afterwards. Everything else, including `mcp.json`, skills, rules, hooks, plugins, and other workspaces' chats and project data, stays read-only. If a Cursor CLI release names these entries differently, Cursor fails to start in the sandbox (for example `EROFS` or `Failed to trust workspace`); the adapter follows Cursor CLI 2026.12.01.
 
 ## Limitations
 - Cursor does not provide Specular's agent-side stop gate.
