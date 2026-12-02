@@ -24,10 +24,10 @@ from specular.adapters.utils.transient import TRANSIENT_FAILURE_RC
 from specular.adapters.utils.usage import UsageTotals
 from specular.skill_refs import materialize_skill_refs, prompt_skill_ids
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[3]
 ADAPTER_SH = REPO_ROOT / "scripts/launch/adapters/cursor-cli.sh"
 ADAPTER_PY = REPO_ROOT / "src/specular/adapters/cursor_cli.py"
-FIXTURES = Path(__file__).parent / "fixtures/cursor-cli"
+FIXTURES = Path(__file__).parents[1] / "fixtures/cursor-cli"
 RATE_LIMIT_RC = 75
 SESSION = "8da3b009-4d34-436f-ae86-081f11d665b8"
 

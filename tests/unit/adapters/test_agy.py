@@ -14,7 +14,7 @@ from specular.adapters.utils.transient import TRANSIENT_FAILURE_RC
 from specular.adapters.utils.usage import UsageTotals
 from specular.skill_refs import materialize_skill_refs, prompt_skill_ids
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[3]
 ADAPTER_SH = REPO_ROOT / "scripts/launch/adapters/agy.sh"
 
 

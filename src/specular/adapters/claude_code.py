@@ -3,7 +3,7 @@
 Unified interface for invoking the Claude Code CLI. The command-construction
 contract (argv assembly, config-dir from the alias, exit codes incl. the
 rate-limit 75, the num_turns session fixup) is pinned by
-tests/unit/test_adapters.py.
+tests/unit/adapters/test_claude_code.py.
 
 Options:
   --prompt=...          Task prompt (mutually exclusive with --prompt-file)
@@ -289,7 +289,7 @@ def _read_capture(path: str) -> str:
     non-UTF-8 claude output (UnicodeDecodeError under set -e: non-zero exit,
     empty .log, no .usage.json — and a rate-limit hit lost its exit-75 retry
     signal). Degrade to U+FFFD + parse_failed on the normal exit-code path
-    instead (test_adapters.py::test_nonutf8_output_degrades_gracefully)."""
+    instead (adapters/test_claude_code.py::test_nonutf8_output_degrades_gracefully)."""
     with contextlib.suppress(OSError), open(path, errors="replace") as fh:
         return fh.read()
     return ""
