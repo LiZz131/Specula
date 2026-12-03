@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from . import render
 from .render import diagnostic_event, diagnostic_message, line_event, text_event
-from .spec import AgentSpec, AgentStream, AgentTraits, LogEvent, Record, StreamTracker
+from .spec import AgentSpec, AgentStream, AgentTraits, AgentUsage, LogEvent, Record, StreamTracker
 
 if TYPE_CHECKING:
-    from ..utils.usage import PiSubagentResult
+    from ...resource_summary import UsageRecord
+    from ..utils.usage import PiSubagentResult, UsageTotals
 
 
 async def compact(state: dict[str, Any], log: Path, alias: str = "") -> dict[str, Any]:
@@ -227,6 +229,55 @@ class _Tracker(StreamTracker):
         return clears
 
 
+def _accumulate_usage(record: Record, totals: UsageTotals, token_count: Callable[[object], int]) -> None:
+    if record.get("type") == "session":
+        session_id = record.get("id")
+        if totals.session_id is None and isinstance(session_id, str):
+            totals.session_id = session_id
+        return
+    if record.get("type") != "message_end":
+        return
+    message = record.get("message")
+    if not isinstance(message, dict) or message.get("role") != "assistant":
+        return
+    usage = message.get("usage")
+    if not isinstance(usage, dict):
+        return
+    totals.input_tokens += token_count(usage.get("input"))
+    totals.output_tokens += token_count(usage.get("output"))
+    totals.cached_input_tokens += token_count(usage.get("cacheRead"))
+    totals.cache_write_input_tokens += token_count(usage.get("cacheWrite"))
+    cost = usage.get("cost")
+    if isinstance(cost, dict):
+        totals.add_cost(cost.get("total"))
+
+
+def _compaction_usage(receipt: dict[str, Any]) -> UsageRecord | None:
+    usage = receipt.get("pi_usage")
+    if not isinstance(usage, dict):
+        return None
+    from specular.adapters.utils.usage import UsageTotals, accumulate_usage
+    from specular.resource_summary import _normalized_usage
+
+    totals = UsageTotals()
+    accumulate_usage("pi", {"type": "message_end", "message": {"role": "assistant", "usage": usage}}, totals)
+    return _normalized_usage(totals.as_payload("pi"), dict(totals.as_usage()))
+
+
+def _subagent_usage(
+    payload: dict[str, object],
+    subagent_results: Sequence[PiSubagentResult],
+    env: Mapping[str, str],
+    private_tmpdir: Path | None,
+) -> dict[str, object]:
+    """Add inline subagent usage, falling back to the session files under the private TMPDIR."""
+    try:
+        from ..utils.usage import augment_pi_usage
+    except ImportError:  # Run by path: ``utils`` is a top-level package beside ``agents``.
+        from utils.usage import augment_pi_usage  # type: ignore[no-redef]
+    return augment_pi_usage(payload, subagent_results, private_tmpdir)
+
+
 SPEC = AgentSpec(
     name="pi",
     model_env="PI_MODEL",
@@ -243,5 +294,11 @@ SPEC = AgentSpec(
         activity_line=_activity_line,
         tracker=_Tracker,
         fragments_replace_message=True,
+    ),
+    usage=AgentUsage(
+        accumulate=_accumulate_usage,
+        compaction=_compaction_usage,
+        private_tmpdir=True,
+        subagents=_subagent_usage,
     ),
 )

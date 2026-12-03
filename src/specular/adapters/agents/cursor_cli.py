@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
-from typing import Any
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
 
 from . import render
 from .render import diagnostic_event, diagnostic_message, line_event, text_event
-from .spec import AgentQuota, AgentSpec, AgentStream, AgentTraits, LogEvent, Record, StreamTracker
+from .spec import AgentQuota, AgentSpec, AgentStream, AgentTraits, AgentUsage, LogEvent, Record, StreamTracker
+
+if TYPE_CHECKING:
+    from ..utils.usage import UsageTotals
 
 
 def quota_check(query: Any) -> Any:
@@ -172,6 +176,23 @@ class _Tracker(StreamTracker):
         return self.successful_terminal
 
 
+def _accumulate_usage(record: Record, totals: UsageTotals, token_count: Callable[[object], int]) -> None:
+    # Cursor reports no cost, so total_cost_usd stays None (incomplete).
+    session_id = record.get("session_id")
+    if totals.session_id is None and isinstance(session_id, str) and session_id:
+        totals.session_id = session_id
+    if record.get("type") != "result":
+        return
+    usage = record.get("usage")
+    if not isinstance(usage, dict):
+        return
+    totals.input_tokens += token_count(usage.get("inputTokens"))
+    totals.output_tokens += token_count(usage.get("outputTokens"))
+    totals.reasoning_output_tokens += token_count(usage.get("reasoningTokens"))
+    totals.cached_input_tokens += token_count(usage.get("cacheReadTokens"))
+    totals.cache_write_input_tokens += token_count(usage.get("cacheWriteTokens"))
+
+
 SPEC = AgentSpec(
     name="cursor-cli",
     model_env="CURSOR_MODEL",
@@ -198,4 +219,5 @@ SPEC = AgentSpec(
         # (no error event), which the stream sees as the final non-JSON line.
         plain_rate_limit=True,
     ),
+    usage=AgentUsage(output_includes_reasoning=True, accumulate=_accumulate_usage),
 )

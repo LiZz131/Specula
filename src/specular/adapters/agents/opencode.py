@@ -10,12 +10,17 @@ import secrets
 import socket
 import urllib.error
 import urllib.request
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from . import render
 from .render import diagnostic_event, diagnostic_message, line_event, text_event
-from .spec import AgentSpec, AgentStream, AgentTraits, LogEvent, Record, StreamTracker
+from .spec import AgentSpec, AgentStream, AgentTraits, AgentUsage, LogEvent, Record, StreamTracker
+
+if TYPE_CHECKING:
+    from ...resource_summary import UsageRecord
+    from ..utils.usage import PiSubagentResult, UsageTotals
 
 
 async def compact(state: dict[str, Any], log: Path, alias: str = "") -> dict[str, Any]:
@@ -172,6 +177,65 @@ class _Tracker(StreamTracker):
         return self.recovery_activity and self.successful_terminal
 
 
+def _accumulate_usage(record: Record, totals: UsageTotals, token_count: Callable[[object], int]) -> None:
+    session_id = record.get("sessionID")
+    if totals.session_id is None and isinstance(session_id, str):
+        totals.session_id = session_id
+    if record.get("type") != "step_finish":
+        return
+    part = record.get("part")
+    if not isinstance(part, dict):
+        return
+    totals.add_cost(part.get("cost"))
+    tokens = part.get("tokens")
+    if not isinstance(tokens, dict):
+        return
+    cache = tokens.get("cache")
+    totals.input_tokens += token_count(tokens.get("input"))
+    totals.output_tokens += token_count(tokens.get("output"))
+    totals.reasoning_output_tokens += token_count(tokens.get("reasoning"))
+    if isinstance(cache, dict):
+        totals.cached_input_tokens += token_count(cache.get("read"))
+        totals.cache_write_input_tokens += token_count(cache.get("write"))
+
+
+def _compaction_usage(receipt: dict[str, Any]) -> UsageRecord | None:
+    infos = receipt.get("opencode_usage")
+    if not isinstance(infos, list):
+        return None
+    from specular.adapters.utils.usage import UsageTotals, accumulate_usage
+    from specular.resource_summary import _normalized_usage
+
+    totals = UsageTotals()
+    for info in infos:
+        accumulate_usage("opencode", {"type": "step_finish", "part": info}, totals)
+    return _normalized_usage(totals.as_payload("opencode"), dict(totals.as_usage()))
+
+
+def _database_path(env: Mapping[str, str]) -> Path | None:
+    data_home = env.get("XDG_DATA_HOME")
+    if data_home:
+        return Path(data_home) / "opencode" / "opencode.db"
+    home = env.get("HOME")
+    if home:
+        return Path(home) / ".local" / "share" / "opencode" / "opencode.db"
+    return None
+
+
+def _subagent_usage(
+    payload: dict[str, object],
+    subagent_results: Sequence[PiSubagentResult],
+    env: Mapping[str, str],
+    private_tmpdir: Path | None,
+) -> dict[str, object]:
+    """Add the persisted descendants of the streamed session from OpenCode's database."""
+    try:
+        from ..utils.usage import augment_opencode_usage
+    except ImportError:  # Run by path: ``utils`` is a top-level package beside ``agents``.
+        from utils.usage import augment_opencode_usage  # type: ignore[import-not-found, no-redef]
+    return augment_opencode_usage(payload, _database_path(env))
+
+
 SPEC = AgentSpec(
     name="opencode",
     model_env="OPENCODE_MODEL",
@@ -186,5 +250,11 @@ SPEC = AgentSpec(
         terminal_error=_terminal_error,
         parser=_events,
         tracker=_Tracker,
+    ),
+    usage=AgentUsage(
+        output_includes_reasoning=True,
+        accumulate=_accumulate_usage,
+        compaction=_compaction_usage,
+        subagents=_subagent_usage,
     ),
 )

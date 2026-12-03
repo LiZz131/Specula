@@ -8,7 +8,7 @@ from typing import Any
 
 from . import render
 from .render import diagnostic_event, diagnostic_message, line_event, text_event
-from .spec import AgentSpec, AgentStream, AgentTraits, LogEvent, Record, StreamTracker
+from .spec import AgentSpec, AgentStream, AgentTraits, AgentUsage, LogEvent, Record, StreamTracker
 
 
 async def compact(state: dict[str, Any], log: Path, alias: str = "") -> dict[str, Any]:
@@ -124,4 +124,6 @@ SPEC = AgentSpec(
         is_tool_echo=_is_tool_echo,
         tracker=_Tracker,
     ),
+    # A compaction reports context size, not billable usage: no compaction hook.
+    usage=AgentUsage(scope="session"),
 )

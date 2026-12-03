@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import subprocess
 import sys
 import unittest
@@ -127,6 +128,28 @@ class AgentLookup(unittest.TestCase):
             with self.subTest(agent=name):
                 self.assertEqual(spec.traits.account_alias, name == "claude-code")
 
+    def test_usage_scope(self) -> None:
+        scopes = {"claude-code": "invocation", "codex": "session", "copilot-cli": "session"}
+        for name, spec in AGENTS.items():
+            with self.subTest(agent=name):
+                self.assertEqual(spec.usage.scope, scopes.get(name))
+                # Known bug #23: the context runner sums Copilot's session snapshots.
+                self.assertEqual(spec.usage.session_snapshots_summed, name == "copilot-cli")
+
+    def test_usage_hooks(self) -> None:
+        reasoning_in_output = {"agy", "cursor-cli", "opencode"}
+        streamed = {"agy", "cursor-cli", "opencode", "pi"}
+        compaction = {"claude-code", "opencode", "pi"}
+        subagents = {"opencode", "pi"}
+        for name, spec in AGENTS.items():
+            with self.subTest(agent=name):
+                usage = spec.usage
+                self.assertEqual(usage.output_includes_reasoning, name in reasoning_in_output)
+                self.assertEqual(usage.accumulate is not None, name in streamed)
+                self.assertEqual(usage.compaction is not None, name in compaction)
+                self.assertEqual(usage.subagents is not None, name in subagents)
+                self.assertEqual(usage.private_tmpdir, name == "pi")
+
     def test_compaction_clients_do_not_import_the_copilot_sdk(self) -> None:
         script = "import sys, specular.native_compaction; print('copilot' in sys.modules)"
         result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
@@ -136,6 +159,34 @@ class AgentLookup(unittest.TestCase):
         for name in ("", "gemini", "Claude-Code", "claude_code"):
             with self.subTest(name=name):
                 self.assertIsNone(find_agent(name))
+
+
+class NoAgentNameComparisons(unittest.TestCase):
+    """Shared usage code reads the registry instead of comparing agent names."""
+
+    MODULES = (
+        "context_runner.py",
+        "policy_recovery.py",
+        "resource_summary.py",
+        "adapters/utils/usage.py",
+        "adapters/utils/json_cli.py",
+    )
+
+    def test_usage_modules_compare_no_agent_name(self) -> None:
+        names = {name for spec in AGENTS.values() for name in (spec.name, *spec.alternate_names)}
+        for module in self.MODULES:
+            tree = ast.parse((ADAPTERS_DIR.parent / module).read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Compare):
+                    continue
+                literals = {
+                    inner.value
+                    for operand in (node.left, *node.comparators)
+                    for inner in ast.walk(operand)
+                    if isinstance(inner, ast.Constant) and isinstance(inner.value, str)
+                }
+                with self.subTest(module=module, line=node.lineno):
+                    self.assertFalse(literals & names)
 
 
 class RunByPath(unittest.TestCase):

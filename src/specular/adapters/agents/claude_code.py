@@ -6,11 +6,14 @@ import contextlib
 import os
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from . import render
 from .render import line_event, text_event
-from .spec import AgentQuota, AgentSpec, AgentStream, AgentTraits, LogEvent, Record, StreamTracker
+from .spec import AgentQuota, AgentSpec, AgentStream, AgentTraits, AgentUsage, LogEvent, Record, StreamTracker
+
+if TYPE_CHECKING:
+    from ...resource_summary import UsageRecord
 
 
 async def compact(state: dict[str, Any], log: Path, alias: str) -> dict[str, Any]:
@@ -155,6 +158,20 @@ class _Tracker(StreamTracker):
         return self.successful_terminal
 
 
+def _compaction_usage(receipt: dict[str, Any]) -> UsageRecord | None:
+    payload = receipt.get("usage_payload")
+    if not isinstance(payload, dict):
+        return None
+    from specular.adapters.utils.claude_usage import invocation_usage
+    from specular.resource_summary import _claude_usage
+
+    # The helper resumes the session, so its result carries the session's
+    # running totals; record only what the compaction itself added.
+    restored = receipt.get("restored_usage")
+    usage = invocation_usage([payload], resumed=True, restored=restored if isinstance(restored, dict) else None)
+    return _claude_usage({"session_id": payload.get("session_id"), **usage})
+
+
 SPEC = AgentSpec(
     name="claude-code",
     alternate_names=("claude",),
@@ -180,4 +197,5 @@ SPEC = AgentSpec(
         # Claude Code prints a policy diagnostic followed by Request ID lines.
         plain_policy_block_tail=True,
     ),
+    usage=AgentUsage(scope="invocation", compaction=_compaction_usage),
 )

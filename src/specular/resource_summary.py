@@ -24,6 +24,8 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
+from specular.adapters.agents import AGENTS
+
 STATE_FILENAME = ".resource-summary-state.json"
 SUMMARY_FILENAME = "summary.md"
 FINDINGS_SUMMARY_FILENAME = ".summary-findings.md"
@@ -803,7 +805,7 @@ class ResourceSummaryTracker:
         if not record.complete:
             phase_state.usage_incomplete = True
 
-        cumulative_session = record.agent in {"codex", "copilot-cli"} and record.session_id is not None
+        cumulative_session = _usage_scope(record.agent) == "session" and record.session_id is not None
         if not cumulative_session:
             if record.total_tokens is not None and record.cached_input_tokens is not None:
                 phase_state.total_tokens += record.total_tokens
@@ -1377,13 +1379,12 @@ def _select_retry_usage(
         continued = logical_relative in continued_usage
         retry = continued or any(relative != logical_relative for relative, _record in snapshots)
         agents = {record.agent for _relative, record in snapshots}
-        # The Claude adapter records each invocation's own usage, reducing a
-        # resumed session's running totals. Codex and Copilot snapshots are
-        # cumulative within a session and are reduced to deltas by
-        # _accumulate_record.
-        precise = agents == {"claude-code"} or (
-            agents in ({"codex"}, {"copilot-cli"})
-            and all(record.session_id is not None for _relative, record in snapshots)
+        # Per-invocation snapshots (Claude Code reduces a resumed session's
+        # running totals) are exact. Session snapshots are cumulative within a
+        # session and are reduced to deltas by _accumulate_record.
+        scope = _usage_scope(next(iter(agents))) if len(agents) == 1 else None
+        precise = scope == "invocation" or (
+            scope == "session" and all(record.session_id is not None for _relative, record in snapshots)
         )
         if not retry or precise:
             selected.update(relative for relative, _record in snapshots)
@@ -1506,6 +1507,12 @@ def _usage_snapshot(phase: str, value: object) -> tuple[str, UsageRecord] | None
             complete=data["complete"] is True,
         ),
     )
+
+
+def _usage_scope(agent: str) -> str | None:
+    """What one usage file of ``agent`` covers (``AgentUsage.scope``); ``None`` when unknown."""
+    spec = AGENTS.get(agent)
+    return spec.usage.scope if spec is not None else None
 
 
 def _parse_usage_file(root: Path, path: Path) -> UsageRecord | None:
