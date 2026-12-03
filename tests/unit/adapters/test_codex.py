@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import signal
 import stat
+import subprocess
 import time
 import unittest
 from pathlib import Path
@@ -1508,3 +1511,317 @@ class CodexAdapter(AdapterCase):
         r = self.invoke(["--help"])
         self.assertEqual(r["returncode"], 0)
         self.assertIn("Adapter: codex", r["stdout"])
+
+    def test_help_text_is_the_header_block(self) -> None:
+        r = self.invoke(["--help"])
+        self.assertEqual(r["returncode"], 0)
+        self.assertTrue(r["stdout"].startswith("Adapter: codex\nCapabilities: max-turns, model-select,"))
+        self.assertIn('\nOptions:\n  --prompt "..."         Task prompt', r["stdout"])
+        self.assertTrue(r["stdout"].endswith("\n  --help                 Show this help\n\n"))
+
+    def test_options_are_read_in_order(self) -> None:
+        base = self.sandbox()
+        unknown_first = self.invoke(["--bogus", "--help"])
+        self.assertEqual(unknown_first["returncode"], 1)
+        self.assertIn("codex adapter: unknown option: --bogus", unknown_first["stderr"])
+        help_first = self.invoke(["--help", "--bogus"])
+        self.assertEqual(help_first["returncode"], 0)
+        last_wins = self.invoke([*self.base_flags(base), "--model=first", "--model=second"])
+        self.assertEqual(last_wins["argv"][last_wins["argv"].index("-m") + 1], "second")
+
+    # ── Behavior kept on purpose, known bugs included ──
+    # Each known bug has its own issue; these tests change with its fix.
+
+    def recording_node(self, base: Path, *, copy_hooks: bool = False) -> Path:
+        """A fake sandbox backend that records its argv and runs the wrapped command."""
+        bindir = base / "bin"
+        bindir.mkdir(exist_ok=True)
+        node = bindir / "node"
+        copy = 'cp .codex/hooks.json "$SANDBOX_CALLS.hooks" 2>/dev/null || true\n' if copy_hooks else ""
+        node.write_text(
+            "#!/usr/bin/env bash\n"
+            'printf "%s\\n" "$@" >> "$SANDBOX_CALLS"\n' + copy + 'while [[ "$1" != "--" ]]; do shift; done\n'
+            "shift\n"
+            'exec "$@"\n'
+        )
+        node.chmod(0o755)
+        return base / "sandbox-calls.txt"
+
+    def test_sandbox_switch_is_case_sensitive(self) -> None:
+        # Known bug #8: only the exact value "on" turns the sandbox on.
+        base = self.sandbox()
+        calls = self.recording_node(base)
+        r = self.run_adapter(
+            self.CMD,
+            self.base_flags(base),
+            fake_name="codex",
+            fixture_text='{"type":"turn.completed","usage":{}}',
+            env_extra={
+                "SPECULAR_SANDBOX": "ON",
+                "SPECULAR_SANDBOX_BACKEND": str(base / "backend.mjs"),
+                "SANDBOX_CALLS": str(calls),
+            },
+            run_dir=base,
+        )
+        self.assertEqual(r["returncode"], 0, r["stderr"])
+        self.assertFalse(calls.exists())
+        self.assertEqual(r["argv"][0], "exec")
+
+    def test_sandbox_adds_no_writable_path_for_codex_state(self) -> None:
+        # Known bug #18: no --write for CODEX_HOME, so Codex cannot start under the default policy.
+        base = self.sandbox()
+        calls = self.recording_node(base)
+        work_dir = base / "work"
+        work_dir.mkdir()
+        backend = base / "backend.mjs"
+        r = self.run_adapter(
+            self.CMD,
+            self.base_flags(base),
+            fake_name="codex",
+            fixture_text='{"type":"turn.completed","usage":{}}',
+            env_extra={
+                "SPECULAR_SANDBOX": "on",
+                "SPECULAR_SANDBOX_BACKEND": str(backend),
+                "SPECULAR_SANDBOX_CONFIG": str(base / "policy.json"),
+                "SPECULAR_WORK_DIR": str(work_dir),
+                "SANDBOX_CALLS": str(calls),
+            },
+            run_dir=base,
+        )
+        self.assertEqual(r["returncode"], 0, r["stderr"])
+        recorded = calls.read_text().splitlines()
+        self.assertEqual(
+            recorded[: recorded.index("--") + 3],
+            [str(backend), "--workspace", str(work_dir), "--config", str(base / "policy.json"), "--", "codex", "exec"],
+        )
+        self.assertNotIn("--write", recorded)
+
+    def test_sandbox_workspace_defaults_to_the_working_directory(self) -> None:
+        base = self.sandbox()
+        calls = self.recording_node(base)
+        r = self.run_adapter(
+            self.CMD,
+            self.base_flags(base),
+            fake_name="codex",
+            fixture_text='{"type":"turn.completed","usage":{}}',
+            env_extra={
+                "SPECULAR_SANDBOX": "on",
+                "SPECULAR_SANDBOX_BACKEND": str(base / "backend.mjs"),
+                "SANDBOX_CALLS": str(calls),
+            },
+            run_dir=base,
+        )
+        self.assertEqual(r["returncode"], 0, r["stderr"])
+        recorded = calls.read_text().splitlines()
+        self.assertEqual(recorded[:4], [str(base / "backend.mjs"), "--workspace", str(base), "--"])
+
+    def test_max_turns_value_is_required_but_ignored(self) -> None:
+        # Known bug #9: --max-turns must be given, but its value never reaches Codex.
+        base = self.sandbox()
+        r = self.invoke([self.with_prompt_file(base), f"--log={base}/out.log", "--max-turns=5"])
+        self.assertEqual(r["returncode"], 0, r["stderr"])
+        self.assertEqual(
+            r["argv"],
+            [
+                "exec",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--output-last-message",
+                str(base / "out.last-message.txt"),
+                "-c",
+                "tool_output_token_limit=10000",
+                "--json",
+                "-",
+            ],
+        )
+
+    def test_profile_developer_instructions_are_not_checked(self) -> None:
+        # Known bug #21: only the base config.toml is checked, so the -c override
+        # is passed even when the selected profile sets developer_instructions.
+        base = self.sandbox()
+        codex_home = base / "codex-home"
+        codex_home.mkdir()
+        (codex_home / "glm.config.toml").write_text('developer_instructions = "profile rules"\n')
+        system = base / "rules.md"
+        system.write_text('rules "quoted"\n')
+        r = self.invoke(
+            self.base_flags(base) + ["--codex-profile=glm", f"--system-prompt-file={system}"],
+            env_extra={"CODEX_HOME": str(codex_home)},
+        )
+        self.assertEqual(r["returncode"], 0, r["stderr"])
+        self.assertIn('developer_instructions="rules \\"quoted\\"\\n"', r["argv"])
+        self.assertNotIn("leaving it in place", r["stderr"])
+
+    def test_developer_instructions_escape_delete_and_keep_non_ascii(self) -> None:
+        base = self.sandbox()
+        system = base / "rules.md"
+        system.write_text("café\x7f\ttab\n", encoding="utf-8")
+        r = self.invoke(self.base_flags(base) + [f"--system-prompt-file={system}"])
+        self.assertEqual(r["returncode"], 0, r["stderr"])
+        self.assertIn('developer_instructions="café\\u007f\\ttab\\n"', r["argv"])
+
+    def test_unreadable_system_prompt_fails_before_launch(self) -> None:
+        base = self.sandbox()
+        system = base / "rules.md"
+        system.write_bytes(b"\xff\xfe not utf-8")
+        r = self.invoke(self.base_flags(base) + [f"--system-prompt-file={system}"])
+        self.assertEqual(r["returncode"], 1)
+        self.assertIn(f"cannot read system prompt file: {system}", r["stderr"])
+        self.assertEqual(r["argv"], [])
+
+    def test_zero_exit_without_successful_terminal_record_is_success(self) -> None:
+        # Known bug #11: a zero exit counts as success even when the turn failed
+        # or never completed.
+        fixtures = {
+            "failed": json.dumps({"type": "turn.failed", "error": {"message": "fatal"}}),
+            "unfinished": json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "half"}}),
+        }
+        for name, fixture in fixtures.items():
+            for streaming in (False, True):
+                with self.subTest(name=name, streaming=streaming):
+                    base = self.sandbox()
+                    env_extra = {"SPECULAR_ACTIVITY_LOG": str(base / "out.activity.jsonl")} if streaming else {}
+                    r = self.run_adapter(
+                        self.CMD, self.base_flags(base), fake_name="codex", fixture_text=fixture, env_extra=env_extra
+                    )
+                    self.assertEqual(r["returncode"], 0, r["stderr"])
+
+    def test_failed_cli_reason_is_not_shown(self) -> None:
+        # Known bug #11: the CLI's own reason stays in the phase log only.
+        base = self.sandbox()
+        r = self.run_adapter(
+            self.CMD,
+            self.base_flags(base),
+            fake_name="codex",
+            fixture_text=json.dumps({"type": "turn.failed", "error": {"message": "model not found"}}),
+            env_extra={"ADAPTER_EXIT_CODE": "9"},
+        )
+        self.assertEqual(r["returncode"], 9)
+        self.assertNotIn("model not found", r["stderr"])
+        self.assertIn("model not found", (base / "out.log").read_text())
+
+    def test_missing_cli_fails_with_command_not_found_status(self) -> None:
+        base = self.sandbox()
+        r = self.run_adapter(self.CMD, self.base_flags(base), fake_name="codex", fixture_text="", with_fake=False)
+        self.assertEqual(r["returncode"], 127)
+        usage = json.loads((base / "out.usage.json").read_text())
+        self.assertEqual(usage["agent"], "codex")
+        self.assertIsNone(usage["session_id"])
+
+    def test_provider_keeps_run_lock_after_adapter_exits(self) -> None:
+        base = self.sandbox()
+        self.assert_provider_keeps_run_lock(
+            base,
+            self.CMD,
+            self.base_flags(base),
+            fake_name="codex",
+            fixture_text='{"type":"turn.completed","usage":{}}',
+        )
+
+    def gate_env(self, base: Path, calls: Path) -> dict[str, str]:
+        work_dir = base / "work"
+        work_dir.mkdir(exist_ok=True)
+        return {
+            "SPECULAR_PHASE": "bug_confirmation_turn",
+            "SPECULAR_WORK_DIR": str(work_dir),
+            "SPECULAR_SANDBOX": "on",
+            "SPECULAR_SANDBOX_BACKEND": str(base / "backend.mjs"),
+            "SANDBOX_CALLS": str(calls),
+        }
+
+    def test_stop_gate_hook_is_armed_for_the_run_and_removed(self) -> None:
+        base = self.sandbox()
+        calls = self.recording_node(base, copy_hooks=True)
+        r = self.run_adapter(
+            self.CMD,
+            self.base_flags(base),
+            fake_name="codex",
+            fixture_text='{"type":"turn.completed","usage":{}}',
+            env_extra=self.gate_env(base, calls),
+            run_dir=base,
+        )
+        self.assertEqual(r["returncode"], 0, r["stderr"])
+        hooks = json.loads(Path(f"{calls}.hooks").read_text())
+        (hook,) = hooks["hooks"]["Stop"][0]["hooks"]
+        self.assertEqual(hook["type"], "command")
+        self.assertEqual(hook["timeout"], 60)
+        program, quoted_gate, agent = hook["command"].split(" ")
+        self.assertEqual((program, agent), ("python3", "codex"))
+        self.assertTrue(quoted_gate.startswith("'") and quoted_gate.endswith("'"))
+        gate = Path(quoted_gate.strip("'")).resolve()
+        self.assertEqual(gate, Path(__file__).resolve().parents[3] / "src" / "specular" / "stop_gate.py")
+        self.assertFalse((base / ".codex").exists())
+
+    def test_stop_gate_leaves_a_foreign_hooks_file_untouched(self) -> None:
+        base = self.sandbox()
+        calls = self.recording_node(base)
+        foreign = base / ".codex" / "hooks.json"
+        foreign.parent.mkdir()
+        foreign.write_text('{"hooks": {}}\n')
+        r = self.run_adapter(
+            self.CMD,
+            self.base_flags(base),
+            fake_name="codex",
+            fixture_text='{"type":"turn.completed","usage":{}}',
+            env_extra=self.gate_env(base, calls),
+            run_dir=base,
+        )
+        self.assertEqual(r["returncode"], 0, r["stderr"])
+        self.assertIn("exists without the stop gate; leaving it untouched", r["stderr"])
+        self.assertEqual(foreign.read_text(), '{"hooks": {}}\n')
+
+    def test_stop_gate_switch_off_is_case_sensitive(self) -> None:
+        for value, armed in (("off", False), ("OFF", True)):
+            with self.subTest(value=value):
+                base = self.sandbox()
+                calls = self.recording_node(base, copy_hooks=True)
+                env = self.gate_env(base, calls)
+                env["SPECULAR_STOP_GATE"] = value
+                r = self.run_adapter(
+                    self.CMD,
+                    self.base_flags(base),
+                    fake_name="codex",
+                    fixture_text='{"type":"turn.completed","usage":{}}',
+                    env_extra=env,
+                    run_dir=base,
+                )
+                self.assertEqual(r["returncode"], 0, r["stderr"])
+                self.assertEqual(Path(f"{calls}.hooks").exists(), armed)
+
+    def test_terminated_adapter_removes_the_hook_it_wrote(self) -> None:
+        base = self.sandbox()
+        calls = self.recording_node(base)
+        fixture = base / "fixture.txt"
+        fixture.write_text('{"type":"turn.completed","usage":{}}\n')
+        self._write_fake(base / "bin", "codex", fixture, record_extra=False)
+        ready = base / "provider.ready"
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("SPECULAR_", "CODEX_", "ADAPTER_"))}
+        env.update(self.gate_env(base, calls))
+        env.update(
+            {
+                "HOME": str(base),
+                "PATH": f"{base / 'bin'}:/usr/bin:/bin",
+                "ADAPTER_READY_FILE": str(ready),
+                "ADAPTER_WAIT_SECONDS": "30",
+            }
+        )
+        adapter = subprocess.Popen(
+            [*self.CMD, *self.base_flags(base)],
+            cwd=base,
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        try:
+            deadline = time.monotonic() + 10
+            while not ready.is_file() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(ready.is_file(), "fake codex did not become ready")
+            self.assertTrue((base / ".codex" / "hooks.json").is_file())
+            os.kill(adapter.pid, signal.SIGTERM)
+            self.assertEqual(adapter.wait(timeout=10), -signal.SIGTERM)
+            self.assertFalse((base / ".codex").exists())
+        finally:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(adapter.pid, signal.SIGKILL)
+            adapter.wait(timeout=10)
