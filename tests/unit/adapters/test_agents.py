@@ -1,0 +1,81 @@
+"""The agent registry: one agent spec per agent, looked up by name."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+from specular.adapters.agents import AGENTS, find_agent
+
+ADAPTERS_DIR = Path(__file__).resolve().parents[3] / "src" / "specular" / "adapters"
+AGENT_NAMES = ("agy", "claude-code", "codex", "copilot-cli", "cursor-cli", "opencode", "pi")
+
+
+class AgentLookup(unittest.TestCase):
+    def test_every_agent_has_a_spec(self) -> None:
+        self.assertEqual(sorted(AGENTS), sorted(AGENT_NAMES))
+        for name in AGENT_NAMES:
+            with self.subTest(agent=name):
+                spec = find_agent(name)
+                assert spec is not None
+                self.assertEqual(spec.name, name)
+                self.assertIs(AGENTS[name], spec)
+
+    def test_alternate_names_resolve_to_their_agent(self) -> None:
+        cases = (("claude", "claude-code"), ("copilot", "copilot-cli"), ("copilot-json", "copilot-cli"))
+        for alternate, name in cases:
+            with self.subTest(alternate=alternate):
+                spec = find_agent(alternate)
+                assert spec is not None
+                self.assertEqual(spec.name, name)
+
+    def test_alternate_names_are_not_agent_names(self) -> None:
+        # Shared code that keys on an adapter's file name looks up agent names only.
+        for alternate in ("claude", "copilot", "copilot-json"):
+            with self.subTest(alternate=alternate):
+                self.assertNotIn(alternate, AGENTS)
+
+    def test_stream_is_structured_except_for_plain_copilot(self) -> None:
+        plain = {"copilot", "copilot-cli"}
+        for name in (*AGENT_NAMES, "claude", "copilot", "copilot-json"):
+            with self.subTest(name=name):
+                spec = find_agent(name)
+                assert spec is not None
+                self.assertEqual(spec.structured_stream(name), name not in plain)
+
+    def test_unknown_name_has_no_spec(self) -> None:
+        for name in ("", "gemini", "Claude-Code", "claude_code"):
+            with self.subTest(name=name):
+                self.assertIsNone(find_agent(name))
+
+
+class RunByPath(unittest.TestCase):
+    """An adapter run by path has its own directory, not ``src``, on ``sys.path``."""
+
+    def _run(self, module: str) -> list[str]:
+        script = (
+            "import sys; sys.path.insert(0, sys.argv[1]); before = set(sys.modules)\n"
+            f"import {module}\n"
+            "loaded = {name.split('.')[0] for name in set(sys.modules) - before}\n"
+            "print('\\n'.join(sorted(n for n in loaded if n not in sys.stdlib_module_names)))\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-I", "-c", script, str(ADAPTERS_DIR)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.split()
+
+    def test_registry_imports_only_the_standard_library(self) -> None:
+        self.assertEqual(self._run("agents"), ["agents"])
+
+    def test_event_stream_finds_the_registry(self) -> None:
+        self.assertEqual(self._run("utils.event_stream"), ["agents", "utils"])
+
+
+if __name__ == "__main__":
+    unittest.main()
