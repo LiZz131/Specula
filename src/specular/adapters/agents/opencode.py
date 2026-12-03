@@ -1,7 +1,8 @@
 """Agent spec for OpenCode."""
 
 from . import render
-from .spec import AgentSpec, AgentStream, Record
+from .render import diagnostic_event, diagnostic_message, line_event, text_event
+from .spec import AgentSpec, AgentStream, LogEvent, Record
 
 
 def _error_payload(record: Record) -> object | None:
@@ -25,9 +26,43 @@ def _terminal_error(record: object | None, agent_ended: bool, terminating_tool_c
     return None
 
 
+def _events(record: object, concise: bool) -> list[LogEvent]:
+    if not isinstance(record, dict):
+        return []
+    if record.get("type") == "error":
+        error = record.get("error")
+        message = diagnostic_message(error)
+        if isinstance(error, dict):
+            message = diagnostic_message(error.get("data")) or message
+            name = error.get("name")
+            if not message and isinstance(name, str):
+                message = name
+        return diagnostic_event("error", message, concise)
+    part = record.get("part")
+    if not isinstance(part, dict):
+        return []
+    if part.get("type") == "text":
+        text = part.get("text")
+        return [text_event(text, concise)] if isinstance(text, str) else []
+    if part.get("type") != "tool":
+        return []
+    name = part.get("tool")
+    state = part.get("state")
+    arguments = state.get("input") if isinstance(state, dict) else None
+    events = [line_event(render.tool_summary(name, arguments))] if isinstance(name, str) else []
+    if isinstance(state, dict) and state.get("status") == "error":
+        error = diagnostic_message(state.get("error"))
+        if error:
+            tool_name = render.summary(name, 60) if isinstance(name, str) else "tool"
+            events.extend(diagnostic_event("tool error", f"{tool_name}: {error}", concise))
+    return events
+
+
 SPEC = AgentSpec(
     name="opencode",
     model_env="OPENCODE_MODEL",
     effort_env="OPENCODE_EFFORT",
-    stream=AgentStream(error_payload=_error_payload, session_id=_session_id, terminal_error=_terminal_error),
+    stream=AgentStream(
+        error_payload=_error_payload, session_id=_session_id, terminal_error=_terminal_error, parser=_events
+    ),
 )

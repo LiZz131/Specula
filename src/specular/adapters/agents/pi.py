@@ -1,7 +1,10 @@
 """Agent spec for Pi."""
 
+import json
+
 from . import render
-from .spec import AgentSpec, AgentStream, Record
+from .render import diagnostic_event, diagnostic_message, line_event, text_event
+from .spec import AgentSpec, AgentStream, LogEvent, Record
 
 
 def failed_message(record: object) -> Record | None:
@@ -15,6 +18,58 @@ def failed_message(record: object) -> Record | None:
     if not isinstance(reason, str) or reason.casefold() not in {"error", "aborted"}:
         return None
     return message
+
+
+def stop_error(record: object) -> str | None:
+    """Why a ``message_end`` stopped on an error or abort, or ``None``."""
+    message = failed_message(record)
+    if message is None:
+        return None
+    reason = message.get("stopReason")
+    detail = message.get("errorMessage")
+    if not isinstance(detail, str) or not detail.strip():
+        detail = f"assistant stopped with stopReason {reason}"
+    return render.summary(detail, None)
+
+
+def terminating_tool_succeeded(record: object) -> bool:
+    """Whether Pi completed a tool that explicitly ends the agent loop."""
+    if not isinstance(record, dict) or record.get("type") != "tool_execution_end":
+        return False
+    if record.get("isError") is not False:
+        return False
+    result = record.get("result")
+    return isinstance(result, dict) and result.get("terminate") is True
+
+
+def _message_text(message: object) -> str:
+    if not isinstance(message, dict) or message.get("role") != "assistant":
+        return ""
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    return "".join(
+        text
+        for block in content
+        if isinstance(block, dict) and block.get("type") == "text" and isinstance((text := block.get("text")), str)
+    )
+
+
+def _tool_result_text(result: object) -> str:
+    if not isinstance(result, dict):
+        return ""
+    content = result.get("content")
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    return "".join(
+        text
+        for block in content
+        if isinstance(block, dict) and block.get("type") == "text" and isinstance((text := block.get("text")), str)
+    )
 
 
 def _error_payload(record: Record) -> object | None:
@@ -49,9 +104,76 @@ def _terminal_error(record: object | None, agent_ended: bool, terminating_tool_c
     return None
 
 
+def _events(record: object, concise: bool) -> list[LogEvent]:
+    if not isinstance(record, dict):
+        return []
+    record_type = record.get("type")
+    if record_type == "error" or record_type == "warning":
+        nested = record.get(record_type)
+        diagnostic = diagnostic_message(nested) or diagnostic_message(record)
+        return diagnostic_event(record_type, diagnostic, concise)
+    if record_type == "message_update":
+        update = record.get("assistantMessageEvent")
+        if isinstance(update, dict) and update.get("type") == "text_delta":
+            delta = update.get("delta")
+            if not isinstance(delta, str) or concise:
+                return []
+            return [LogEvent(text=render.readable_fragment(delta), fragment=True)]
+        return []
+    if record_type == "message_end":
+        message = record.get("message")
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            return []
+        terminal_error = stop_error(record)
+        if terminal_error:
+            events = diagnostic_event("error", terminal_error, concise)
+            if not concise:
+                events.append(LogEvent(message_end=True))
+            return events
+        if not concise:
+            # Pi usually streams text_delta records first, but some providers
+            # populate only the terminal message. The stream handler uses this
+            # full text strictly as a fallback when it saw no deltas.
+            text = _message_text(message)
+            return [LogEvent(text=render.readable(text) if text else "", message_end=True)]
+        text = _message_text(message)
+        return [text_event(text, concise=True)] if text else []
+    if record_type == "tool_execution_start":
+        name = record.get("toolName")
+        return [line_event(render.tool_summary(name, record.get("args")))] if isinstance(name, str) else []
+    if terminating_tool_succeeded(record):
+        text = _tool_result_text(record.get("result"))
+        return [text_event(text, concise)] if text else []
+    return []
+
+
+def _activity_line(record: Record, raw_line: bytes) -> bytes:
+    """Drop Pi's repeated cumulative message while retaining live deltas."""
+    if record.get("type") != "message_update":
+        return raw_line
+    compact: dict[str, object] = {"type": "message_update"}
+    update = record.get("assistantMessageEvent")
+    if isinstance(update, dict):
+        compact_update = {
+            key: value
+            for key in ("type", "contentIndex", "delta")
+            if (value := update.get(key)) is not None and isinstance(value, (str, int, float, bool))
+        }
+        if compact_update:
+            compact["assistantMessageEvent"] = compact_update
+    newline = b"\n" if raw_line.endswith(b"\n") else b""
+    return json.dumps(compact, ensure_ascii=False, separators=(",", ":")).encode() + newline
+
+
 SPEC = AgentSpec(
     name="pi",
     model_env="PI_MODEL",
     effort_env="PI_EFFORT",
-    stream=AgentStream(error_payload=_error_payload, session_id=_session_id, terminal_error=_terminal_error),
+    stream=AgentStream(
+        error_payload=_error_payload,
+        session_id=_session_id,
+        terminal_error=_terminal_error,
+        parser=_events,
+        activity_line=_activity_line,
+    ),
 )

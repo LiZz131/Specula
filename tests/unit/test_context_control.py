@@ -19,7 +19,7 @@ import pytest
 from specular import context_control as control
 from specular import context_runner as runner
 from specular import native_compaction as native
-from specular.adapters.utils import event_stream
+from specular.adapters.agents import AGENTS
 
 
 def configure(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
@@ -219,12 +219,12 @@ def test_copilot_autopilot_yield_uses_successful_native_completion(
     result = control.request_compaction("handoff.md")
     assert "task_complete" in result["instruction"]
     record = {"type": "session.task_complete", "data": {"success": True, "summary": "SPECULAR_CONTEXT_YIELD token"}}
-    assert event_stream._copilot_events(record, False)[0].text == "SPECULAR_CONTEXT_YIELD token"
+    assert AGENTS["copilot-cli"].stream.parser(record, False)[0].text == "SPECULAR_CONTEXT_YIELD token"
     record["data"] = {"success": False, "summary": "SPECULAR_CONTEXT_YIELD token"}
-    assert not event_stream._copilot_events(record, False)
+    assert not AGENTS["copilot-cli"].stream.parser(record, False)
     monkeypatch.setenv("SPECULAR_PHASE", "code_analysis")
     record["data"] = {"success": True, "summary": "SPECULAR_CONTEXT_YIELD token"}
-    assert event_stream._copilot_events(record, False)[0].text == "SPECULAR_CONTEXT_YIELD token"
+    assert AGENTS["copilot-cli"].stream.parser(record, False)[0].text == "SPECULAR_CONTEXT_YIELD token"
 
 
 class Input:
