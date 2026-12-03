@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 # Compacts a native session in place: (session state, log file, Claude Code
 # account alias) -> receipt. See ``specular.native_compaction``.
@@ -18,6 +18,13 @@ CompactClient = Callable[[dict[str, Any], Path, str], Awaitable[dict[str, Any]]]
 # Reads the agent's remaining quota: ``specular.quota.QuotaQuery`` ->
 # ``specular.quota.QuotaStatus``.
 QuotaCheck = Callable[[Any], Any]
+
+# How the agent's prompts refer to a Specular skill. See ``specular.skill_refs``.
+#   name        the bare skill name; the agent finds the installed skill by name.
+#   invocation  ``$<skill>``, prefixed with the Specular Codex plugin name when
+#               that plugin is enabled.
+#   skill_file  the path of the skill's ``SKILL.md`` in the Specular checkout.
+SkillRef = Literal["name", "invocation", "skill_file"]
 
 
 @dataclass(frozen=True)
@@ -38,6 +45,9 @@ class AgentTraits:
     # The pipeline can read the agent's remaining quota before work starts
     # and after a rate limit (``AgentSpec.quota``).
     quota_query: bool = False
+    # The adapter installs Specular's Stop hook, which runs ``stop_gate.py``
+    # when the agent tries to end its turn (``AgentSpec.stop_gate_subcommand``).
+    stop_hook: bool = False
 
 
 @dataclass(frozen=True)
@@ -79,6 +89,10 @@ class AgentSpec:
     # Why the agent has no quota query, shown to users; set exactly when
     # ``traits.quota_query`` is false.
     no_quota_reason: str | None = None
+    skill_ref: SkillRef = "name"
+    # The ``stop_gate.py`` subcommand the agent's Stop hook runs; set exactly
+    # when ``traits.stop_hook`` is true.
+    stop_gate_subcommand: str | None = None
 
     def structured_stream(self, name: str) -> bool:
         """Whether the stream read under ``name`` holds JSON records only."""

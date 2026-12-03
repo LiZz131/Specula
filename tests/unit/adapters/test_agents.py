@@ -87,6 +87,25 @@ class AgentLookup(unittest.TestCase):
                 self.assertEqual(spec.quota is not None, name in queried)
                 self.assertEqual(spec.no_quota_reason is None, name in queried)
 
+    def test_skill_references(self) -> None:
+        expected = {
+            "agy": "skill_file",
+            "claude-code": "name",
+            "codex": "invocation",
+            "copilot-cli": "name",
+            "cursor-cli": "skill_file",
+            "opencode": "skill_file",
+            "pi": "skill_file",
+        }
+        self.assertEqual({name: spec.skill_ref for name, spec in AGENTS.items()}, expected)
+
+    def test_stop_hook(self) -> None:
+        subcommands = {"claude-code": "claude", "codex": "codex"}
+        for name, spec in AGENTS.items():
+            with self.subTest(agent=name):
+                self.assertEqual(spec.traits.stop_hook, name in subcommands)
+                self.assertEqual(spec.stop_gate_subcommand, subcommands.get(name))
+
     def test_compaction_clients_do_not_import_the_copilot_sdk(self) -> None:
         script = "import sys, specular.native_compaction; print('copilot' in sys.modules)"
         result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)

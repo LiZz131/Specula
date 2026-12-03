@@ -59,6 +59,11 @@ import time
 from pathlib import Path
 from typing import Any
 
+try:
+    from .adapters.agents import AGENTS
+except ImportError:  # run by path: this file's directory is on sys.path
+    from adapters.agents import AGENTS  # type: ignore[import-not-found, no-redef]
+
 SPECULAR_ROOT = Path(__file__).resolve().parents[2]
 STATE_DIRNAME = ".stop-gate"
 
@@ -547,7 +552,8 @@ def _accept_main(phase: str, work_dir_arg: str) -> int:
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) >= 1 and argv[0] in ("claude", "codex"):
+    hooks = {spec.stop_gate_subcommand for spec in AGENTS.values() if spec.traits.stop_hook}
+    if len(argv) >= 1 and argv[0] in hooks:
         return _hook_main(argv[0])
     if len(argv) == 3 and argv[0] == "accept":
         return _accept_main(argv[1], argv[2])

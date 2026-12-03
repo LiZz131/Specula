@@ -96,4 +96,5 @@ SPEC = AgentSpec(
     traits=AgentTraits(native_compaction=True),
     compact=compact,
     no_quota_reason="usage depends on the provider OpenCode is configured with",
+    skill_ref="skill_file",
 )

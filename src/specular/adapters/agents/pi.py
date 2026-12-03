@@ -35,4 +35,5 @@ SPEC = AgentSpec(
     traits=AgentTraits(native_compaction=True),
     compact=compact,
     no_quota_reason="pi has no usage query",
+    skill_ref="skill_file",
 )

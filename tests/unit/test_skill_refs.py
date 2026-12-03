@@ -33,6 +33,21 @@ class TestSkillRefs(unittest.TestCase):
 
                     self.assertEqual(resolved, "Use **code-analysis** now.")
 
+    def test_names_that_are_not_agent_names_keep_only_registered_name(self) -> None:
+        # Adapters are looked up by agent name only: alternate names and
+        # unknown adapters fall back to the bare skill name.
+        prompt = f"Use {skill_refs.prompt_skill_ids('code-analysis')} now."
+
+        with mock.patch(
+            "specular.skill_refs._codex_plugin_enabled",
+            side_effect=AssertionError("non-Codex adapters must not probe Codex"),
+        ):
+            for adapter in ("/adapter/claude.sh", "/adapter/copilot.sh", "/adapter/my-agent.sh"):
+                with self.subTest(adapter=adapter):
+                    resolved = skill_refs.materialize_skill_refs(prompt, adapter)
+
+                    self.assertEqual(resolved, "Use **code-analysis** now.")
+
     def test_local_skill_adapters_receive_skill_file_path(self) -> None:
         prompt = f"Use {skill_refs.prompt_skill_ids('code-analysis')} now."
 

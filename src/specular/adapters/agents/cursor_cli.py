@@ -27,4 +27,5 @@ SPEC = AgentSpec(
         # Auto-pool and API-pool models draw from different usage.
         model_dependent=True,
     ),
+    skill_ref="skill_file",
 )
