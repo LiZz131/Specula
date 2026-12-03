@@ -12,6 +12,30 @@ from dataclasses import dataclass
 Record = dict[str, object]
 
 
+@dataclass(frozen=True)
+class LogEvent:
+    """One piece of an agent's readable log, rendered from one record."""
+
+    text: str = ""
+    # Streamed text that continues the current line, not a line of its own.
+    fragment: bool = False
+    # The end of a streamed message; ``text`` is then the whole message, shown
+    # only when no fragment of it was streamed.
+    message_end: bool = False
+
+
+def _no_events(record: object, concise: bool) -> list[LogEvent]:
+    return []
+
+
+def _not_tool_echo(record: Record) -> bool:
+    return False
+
+
+def _same_activity_line(record: Record, raw_line: bytes) -> bytes:
+    return raw_line
+
+
 def _no_error_payload(record: Record) -> object | None:
     return None
 
@@ -59,6 +83,17 @@ class AgentStream:
     # flags are Pi's: whether an ``agent_end`` event and a completed terminating
     # tool followed that record. ``None`` here: the agent has no completion check.
     terminal_error: Callable[[object | None, bool, bool], str | None] | None = None
+    # The readable log events of one parsed JSON value (not always an object),
+    # concise for a progress view or whole for ``agent.log``.
+    parser: Callable[[object, bool], list[LogEvent]] = _no_events
+    # Whether a record only replays a tool's output back to the model. Such
+    # records are left out of the activity sidecar and the readable log.
+    is_tool_echo: Callable[[Record], bool] = _not_tool_echo
+    # The line the activity sidecar keeps for a record, given its raw line.
+    activity_line: Callable[[Record, bytes], bytes] = _same_activity_line
+    # Whether a non-JSON line is the agent's own text, shown as is, rather
+    # than a CLI diagnostic whose wording decides how it is shown.
+    plain_lines_are_agent_text: bool = False
 
 
 @dataclass(frozen=True)

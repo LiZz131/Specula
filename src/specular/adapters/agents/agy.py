@@ -2,7 +2,9 @@
 
 import re
 
-from .spec import AgentSpec, AgentStream, Record
+from . import render
+from .render import diagnostic_event, diagnostic_message, line_event, text_event
+from .spec import AgentSpec, AgentStream, LogEvent, Record
 
 # agy reports provider failures only in a failed result's ``error`` string,
 # after its own in-process retries are exhausted, e.g.
@@ -40,19 +42,72 @@ def _session_id(record: Record) -> object | None:
 
 
 def _terminal_error(record: object | None, agent_ended: bool, terminating_tool_completed: bool) -> str | None:
-    # Imported here: the registry itself imports only the standard library.
-    try:
-        from ..utils.text import summary
-    except ImportError:  # Run by path: ``utils`` is a top-level package beside ``agents``.
-        from utils.text import summary  # type: ignore[import-not-found, no-redef]
     if not isinstance(record, dict) or record.get("event") != "result":
         return "stream ended without an agy result event"
     res = record.get("result")
     status = res.get("status") if isinstance(res, dict) else None
     if status != "SUCCESS":
-        detail = summary(str(res.get("error") or status), 120) if isinstance(res, dict) else "missing"
+        detail = render.summary(str(res.get("error") or status), 120) if isinstance(res, dict) else "missing"
         return f"final agy status was {status!r}: {detail}"
     return None
+
+
+def _events(record: object, concise: bool) -> list[LogEvent]:
+    if not isinstance(record, dict):
+        return []
+    event_type = record.get("event")
+    if event_type == "step_update":
+        update = record.get("step_update")
+        if not isinstance(update, dict):
+            return []
+        step_type = update.get("step_type")
+        state = update.get("state")
+        if step_type == "agent_response":
+            delta = update.get("text_delta")
+            if concise:
+                return [text_event(delta, concise=True)] if isinstance(delta, str) and delta else []
+            events: list[LogEvent] = []
+            if isinstance(delta, str) and delta:
+                events.append(LogEvent(text=render.readable_fragment(delta), fragment=True))
+            if state == "DONE":
+                events.append(LogEvent(message_end=True))
+            return events
+        if step_type == "tool":
+            tool_name = update.get("tool_name")
+            tool_info = update.get("tool_info")
+            if not isinstance(tool_name, str) and isinstance(tool_info, dict):
+                tool_name = tool_info.get("name")
+            if state == "ACTIVE" and isinstance(tool_name, str):
+                params = tool_info.get("parameters") if isinstance(tool_info, dict) else None
+                return [line_event(render.tool_summary(tool_name, params))]
+            if state == "DONE" and isinstance(tool_info, dict) and tool_info.get("error"):
+                error = diagnostic_message(tool_info.get("error"))
+                if error:
+                    label = render.summary(tool_name, 60) if isinstance(tool_name, str) else "tool"
+                    return diagnostic_event("tool error", f"{label}: {error}", concise)
+        return []
+    if event_type == "result":
+        res = record.get("result")
+        if not isinstance(res, dict):
+            return []
+        status = res.get("status")
+        if status != "SUCCESS":
+            message = diagnostic_message(res.get("error")) or f"agy status={status}"
+            return diagnostic_event("error", message, concise)
+        if concise:
+            response = res.get("response")
+            return [text_event(response, concise=True)] if isinstance(response, str) and response else []
+    return []
+
+
+def _is_tool_echo(record: Record) -> bool:
+    if record.get("event") != "step_update":
+        return False
+    update = record.get("step_update")
+    if isinstance(update, dict) and update.get("step_type") == "tool" and update.get("state") == "DONE":
+        tool_info = update.get("tool_info")
+        return isinstance(tool_info, dict) and not tool_info.get("error")
+    return False
 
 
 SPEC = AgentSpec(
@@ -64,5 +119,7 @@ SPEC = AgentSpec(
         transient_text=_transient_text,
         session_id=_session_id,
         terminal_error=_terminal_error,
+        parser=_events,
+        is_tool_echo=_is_tool_echo,
     ),
 )

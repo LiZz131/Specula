@@ -2,7 +2,9 @@
 
 from collections.abc import Callable
 
-from .spec import AgentSpec, AgentStream, Record
+from . import render
+from .render import diagnostic_event, diagnostic_message, line_event, text_event
+from .spec import AgentSpec, AgentStream, LogEvent, Record
 
 
 def _failed_result(record: Record) -> bool:
@@ -37,6 +39,41 @@ def _session_id(record: Record) -> object | None:
     return None
 
 
+def _events(record: object, concise: bool) -> list[LogEvent]:
+    if not isinstance(record, dict):
+        return []
+    if record.get("type") == "session.task_complete":
+        data = record.get("data")
+        if isinstance(data, dict) and data.get("success") is True and isinstance(data.get("summary"), str):
+            return [text_event(data["summary"], concise)]
+    data = record.get("data")
+    if record.get("type") == "session.error":
+        if not isinstance(data, dict):
+            return diagnostic_event("error", diagnostic_message(record), concise)
+        message = diagnostic_message(data)
+        error_type = data.get("errorType")
+        status_code = data.get("statusCode")
+        details: list[str] = []
+        if isinstance(error_type, str) and error_type:
+            details.append(render.summary(error_type, 60))
+        if isinstance(status_code, int):
+            details.append(f"HTTP {status_code}")
+        if details:
+            message = f"{' / '.join(details)}: {message}" if message else " / ".join(details)
+        return diagnostic_event("error", message, concise)
+    if not isinstance(data, dict):
+        return []
+    content = data.get("content")
+    tool_name = data.get("toolName")
+    if record.get("type") == "assistant.message" and isinstance(content, str):
+        return [text_event(content, concise)]
+    if record.get("type") == "tool.execution_start" and isinstance(tool_name, str):
+        if tool_name == "report_intent":
+            return []
+        return [line_event(render.tool_summary(tool_name, data.get("arguments")))]
+    return []
+
+
 SPEC = AgentSpec(
     name="copilot-cli",
     # Copilot versions before JSON output emit arbitrary agent text on stdout.
@@ -45,5 +82,15 @@ SPEC = AgentSpec(
     alternate_names=("copilot", "copilot-json"),
     plain_stream_names=frozenset({"copilot-cli", "copilot"}),
     model_env="COPILOT_MODEL",
-    stream=AgentStream(error_payload=_error_payload, policy_payload=_policy_payload, session_id=_session_id),
+    stream=AgentStream(
+        error_payload=_error_payload,
+        policy_payload=_policy_payload,
+        session_id=_session_id,
+        parser=_events,
+        # No pinned event replays command output, so every record is kept whole.
+        # Pre-JSON Copilot output is the agent's response, not a diagnostic
+        # channel: wording such as "tests failed before the fix" and literal
+        # "API Error:" markers are shown without guessing their meaning.
+        plain_lines_are_agent_text=True,
+    ),
 )

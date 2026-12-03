@@ -2,7 +2,9 @@
 
 from collections.abc import Callable
 
-from .spec import AgentSpec, AgentStream, Record
+from . import render
+from .render import line_event, text_event
+from .spec import AgentSpec, AgentStream, LogEvent, Record
 
 
 def result_failed(record: Record) -> bool:
@@ -58,6 +60,37 @@ def _session_id(record: Record) -> object | None:
     return record.get("session_id")
 
 
+def _events(record: object, concise: bool) -> list[LogEvent]:
+    if not isinstance(record, dict):
+        return []
+    if record.get("type") == "result":
+        result = record.get("result")
+        return [text_event(result, concise)] if isinstance(result, str) else []
+    if record.get("type") != "assistant":
+        return []
+    message = record.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    if not isinstance(content, list):
+        return []
+    events: list[LogEvent] = []
+    for block in content:
+        if not isinstance(block, dict):
+            continue
+        text = block.get("text")
+        name = block.get("name")
+        if block.get("type") == "text" and isinstance(text, str):
+            events.append(text_event(text, concise))
+        elif block.get("type") == "tool_use" and isinstance(name, str):
+            events.append(line_event(render.tool_summary(name, block.get("input"))))
+    return events
+
+
+def _is_tool_echo(record: Record) -> bool:
+    # Claude keeps its own complete session JSONL under
+    # ``CLAUDE_CONFIG_DIR/projects/``, so dropping these costs no information.
+    return record.get("type") == "user"
+
+
 SPEC = AgentSpec(
     name="claude-code",
     alternate_names=("claude",),
@@ -72,5 +105,7 @@ SPEC = AgentSpec(
         policy_payload=_policy_payload,
         refusal=_refusal,
         session_id=_session_id,
+        parser=_events,
+        is_tool_echo=_is_tool_echo,
     ),
 )
