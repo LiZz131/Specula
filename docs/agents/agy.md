@@ -1,6 +1,6 @@
 # Antigravity CLI
 
-Select Google Antigravity CLI with `--agent=agy`, or with `"agent": "agy"` in a profile of a [hybrid agent configuration](../Usage.md#hybrid-agent-configuration). Specular runs the executable `agy`. The adapter makes no version check. The support tier and the CLI version last tested are in the [support tiers](README.md#support-tiers).
+Select Antigravity CLI with `--agent=agy`, or with `"agent": "agy"` in a profile of a [hybrid agent configuration](../Usage.md#hybrid-agent-configuration). Specular runs the executable `agy`. The adapter makes no version check. The support tier and the CLI version last tested are in the [support tiers](README.md#support-tiers).
 
 Specular runs `agy --input-format stream-json --output-format stream-json --dangerously-skip-permissions --disable-slash-commands --settings '{"allowNonWorkspaceAccess":true}'` in the step's working directory, so the agent runs tools without asking and may work outside its workspace, and prompt text is never read as a slash command. The prompt reaches `agy` on standard input as a single JSON `user` event. The directories of the Specular checkout, the target repository and the work directory are added with `--add-dir` when they exist and differ from the working directory.
 
@@ -44,7 +44,7 @@ On macOS, Antigravity CLI runs are also allowed to open pseudo-terminals, which 
 
 ### Setup-time skills and MCP
 
-When `agy` is on your `PATH`, `specular setup` offers to install Specular's skills into `.agents/skills` in the Specular checkout, and to register Specular's three MCP servers (`tracedebugger`, `spec_analyzer` and `inv_checking_tool`) with `agy mcp add --env SPECULAR_ROOT=<checkout> <name> <python> <server>`. When `agy mcp add` fails, setup prints that command to run by hand. Pipeline runs do not depend on the installed skills, because the prompts name each skill's file in the checkout (see [Skill references in prompts](#skill-references-in-prompts)). [Matrix row](README.md#row-setup-time-skills-and-mcp)
+When `agy` is on your `PATH`, `specular setup` asks once whether to install Specular's skills for it; on yes, it installs them into `.agents/skills` in the Specular checkout and registers Specular's three MCP servers (`tracedebugger`, `spec_analyzer` and `inv_checking_tool`) with `agy mcp add --env SPECULAR_ROOT=<checkout> <name> <python> <server>`. When `agy mcp add` fails, setup prints that command to run by hand. Pipeline runs do not depend on the installed skills, because the prompts name each skill's file in the checkout (see [Skill references in prompts](#skill-references-in-prompts)). [Matrix row](README.md#row-setup-time-skills-and-mcp)
 
 ### Run-scoped tools
 
@@ -68,7 +68,7 @@ Specular records the conversation ID from Antigravity CLI's stream (`conversatio
 
 ### Native compaction
 
-Specular has no compactor for Antigravity CLI. With `--orchestration=single-session` and `--incremental`, when the controller requests compaction, Specular records the compaction as failed ("Native compaction is not available for agy") and continues the same conversation without compacting it. Policy recovery likewise skips its compaction step for `agy`: after the same-session continuations it starts a fresh conversation. [Matrix row](README.md#row-native-compaction)
+Specular has no compactor for Antigravity CLI. With `--orchestration=single-session` and `--incremental`, if the agent requests compaction (the prompts name no way to do so without the context tools; see [Context control](#context-control)), Specular records the compaction as failed ("Native compaction is not available for agy") and continues the same conversation without compacting it. Policy recovery likewise skips its compaction step for `agy`: after the same-session continuations it starts a fresh conversation. [Matrix row](README.md#row-native-compaction)
 
 ### Context control
 
@@ -86,7 +86,7 @@ The launch succeeds only when Antigravity CLI's stream ends with a `result` even
 
 ### Failure reason
 
-When `agy` exits with a non-zero status, the phase failure shows `agy adapter: CLI exited with status N:` followed by the error: the `error` of a failed `result` event (or its status), or else the last line `agy` printed after its final JSON event. When the full text is longer, the line names the phase log that keeps it. [Matrix row](README.md#row-failure-reason)
+When `agy` exits with a non-zero status, the phase failure shows `agy adapter: CLI exited with status N:` followed by the error: the `error` of a failed `result` event (or its status), or else the last line `agy` printed after its final JSON event, or else the reason the completion check failed (for example `stream ended without an agy result event`). When the full text is longer, the line names the phase log that keeps it. [Matrix row](README.md#row-failure-reason)
 
 ### Rate-limit detection
 
@@ -98,7 +98,7 @@ The adapter reads policy blocks from the `error` of a failed `result` event, and
 
 ### Transient recovery
 
-Antigravity CLI retries provider failures itself and reports them only in a failed `result` event's `error`, after its own retries are exhausted, for example `API error (attempt 1): UNAVAILABLE (code 503): The service is currently unavailable.` Besides Specular's general patterns for temporary failures, the adapter treats these `error` texts as temporary: an HTTP 500, 502, 503 or 504 (`(code 503)`), `MODEL_CAPACITY_EXHAUSTED`, a request that failed with `EOF` or `unexpected EOF`, and `The stream was interrupted. Please continue the task you were working on.` It also reads temporary failures from the last text `agy` printed when it exits with a non-zero status. [Matrix row](README.md#row-transient-recovery)
+Antigravity CLI retries provider failures itself and reports them only in a failed `result` event's `error`, after its own retries are exhausted, for example `API error (attempt 1): UNAVAILABLE (code 503): The service is currently unavailable.` Besides Specular's general patterns for temporary failures, the adapter treats these `error` texts as temporary: an HTTP 500, 502, 503 or 504 (`(code 503)`), `MODEL_CAPACITY_EXHAUSTED`, an error of the form `API error (attempt N): request failed: …: EOF` (or `unexpected EOF`), and `The stream was interrupted. Please continue the task you were working on.` It also reads temporary failures from the last text `agy` printed when it exits with a non-zero status. [Matrix row](README.md#row-transient-recovery)
 
 ### Credential refresh
 
@@ -120,7 +120,7 @@ The adapter reads no cost from Antigravity CLI's stream, so the cost is left emp
 
 ### Quota check
 
-Specular does not check Antigravity CLI's quota yet, although `agy -p /usage` reports it. After a rate limit (exit 75), Specular prints `No quota reset endpoint for agy (agy -p /usage reports remaining quota, not wired up yet)` and waits one hour before retrying. [Matrix row](README.md#row-quota-check)
+Specular does not read the quota that `agy -p /usage` reports. After a rate limit (exit 75), Specular prints `No quota reset endpoint for agy (agy -p /usage reports remaining quota, not wired up yet)` and waits one hour before retrying. [Matrix row](README.md#row-quota-check)
 
 ## Limitations
 

@@ -38,7 +38,7 @@ The prompt is passed on standard input, so its size is not limited by the comman
 
 ### Agent sandbox
 
-The adapter does not run Pi in Specular's sandbox. With `SPECULAR_SANDBOX=on`, the pipeline and each phase print `WARNING: SPECULAR_SANDBOX=on, but agent 'pi' does not support the sandbox; running it without the sandbox`, and Pi runs without it. [Matrix row](README.md#row-agent-sandbox)
+The adapter does not run Pi in Specular's sandbox. With `SPECULAR_SANDBOX=on`, the pipeline and each phase print `WARNING: SPECULAR_SANDBOX=on, but agent 'pi' does not support the sandbox; running it without the sandbox (supported: …)`, and Pi runs without it. [Matrix row](README.md#row-agent-sandbox)
 
 ### Setup-time skills and MCP
 
@@ -71,7 +71,7 @@ Specular records the session ID from the `id` of Pi's `session` event and resume
 
 ### Native compaction
 
-To compact, Specular starts `pi --mode rpc --session <id>` (with the session's `--model` and `--thinking`), checks through the RPC `get_state` call that Pi opened the same session, and sends `compact`. The compaction fails when Pi opened a different session or returns no summary. The tokens and cost of the compaction are added to the turn's usage. Compaction is used in single-session and incremental runs when the controller requests it, and as a step of policy recovery. [Matrix row](README.md#row-native-compaction)
+To compact, Specular starts `pi --mode rpc --session <id>` (with the session's `--model` and `--thinking`), checks through the RPC `get_state` call that Pi opened the same session, and sends `compact`. The compaction fails when Pi opened a different session, or returns no summary or no `firstKeptEntryId`. The tokens and cost of the compaction are added to the turn's usage. Compaction runs in single-session and incremental runs when the agent requests it with `request_context_compaction` (see [Context control](#context-control)), and as a step of policy recovery. [Matrix row](README.md#row-native-compaction)
 
 ### Context control
 
@@ -130,7 +130,7 @@ Specular has no quota check for Pi, because Pi has no usage query. After a rate 
 ## Limitations
 
 - **No sandbox.** `SPECULAR_SANDBOX=on` does not apply to Pi; the run proceeds without it after a warning ([Agent sandbox](#agent-sandbox)).
-- **No MCP servers from setup.** `specular setup` installs skills only. Pipeline runs give Pi the TLC and context tools as extensions, but Specular's three MCP servers are not available to Pi in interactive use ([Setup-time skills and MCP](#setup-time-skills-and-mcp)).
+- **No MCP servers.** `specular setup` installs skills only, and Specular's three MCP servers are not set up for Pi. Only the TLC and context tools reach Pi, as extensions in pipeline runs ([Setup-time skills and MCP](#setup-time-skills-and-mcp), [Run-scoped tools](#run-scoped-tools)).
 - **Private `TMPDIR`.** Pi and every command it runs see a `TMPDIR` that the adapter deletes when the launch ends, so files written there do not outlive the launch ([Token usage](#token-usage)).
 - **Turn limit.** `--max-turns` does not bound a Pi run ([Turn limit](#turn-limit)).
 - **No agent-side stop gate.** Missing deliverables are reported only after the agent exits ([Stop gate](#stop-gate)).
