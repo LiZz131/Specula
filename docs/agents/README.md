@@ -10,8 +10,8 @@ Each agent's page describes how its adapter provides each capability (flags, env
 
 | Agent | `--agent` value | Agent page |
 |---|---|---|
-| Claude Code | `claude-code` | — |
-| Codex | `codex` | — |
+| Claude Code | `claude-code` | [Claude Code](claude-code.md) |
+| Codex | `codex` | [Codex](codex.md) |
 | GitHub Copilot CLI | `copilot-cli` | — |
 | Cursor CLI | `cursor-cli` | [Cursor CLI](cursor-cli.md) |
 | OpenCode | `opencode` | — |
@@ -70,7 +70,7 @@ A footnote on a cell also records an agent whose fallback differs from the capab
 | <a id="row-transient-recovery"></a>[Transient recovery](#transient-recovery) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | <a id="row-credential-refresh"></a>[Credential refresh](#credential-refresh) | ✓ | …[^cred-pending] | …[^cred-pending] | …[^cred-pending] | …[^cred-pending] | …[^cred-pending] | …[^cred-pending] |
 | **[Accounting](#accounting)** | | | | | | | |
-| <a id="row-token-usage"></a>[Token usage](#token-usage) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| <a id="row-token-usage"></a>[Token usage](#token-usage) | ✓ | ◐[^cx-tokens] | ✓ | ✓ | ✓ | ✓ | ✓ |
 | <a id="row-usage-across-retries"></a>[Usage across retries](#usage-across-retries) | ✓ | ✓ | ✓ | ◐[^retry-partial] | ◐[^retry-partial] | ◐[^retry-partial] | ◐[^retry-partial] |
 | <a id="row-cost"></a>[Cost](#cost) | ✓ | ◐[^cx-cost] | ✓ | ✗ | ✓ | ✓ | …[^ag-cost] |
 | <a id="row-quota-check"></a>[Quota check](#quota-check) | ✓ | …[^cx-quota] | ✗ | ◐[^cu-quota] | …[^oc-quota] | ✗ | …[^ag-quota] |
@@ -244,6 +244,7 @@ Before a launch, and after a rate limit, Specular reads the account's remaining 
 [^reason-pending]: When the CLI fails, the phase failure shows only the exit status; the reason is in the phase log (the default fallback).
 [^cred-pending]: The adapter does not recognize a failed credential refresh, and turns an exit status of 72 from the CLI into 1 (the default fallback).
 [^retry-partial]: Each launch records its own usage. When a turn was retried or resumed, only the last attempt is counted and the resource summary marks the usage as incomplete.
+[^cx-tokens]: Codex reports no usage in its stream. The adapter reads the thread's token counts with `npx --yes ccusage@20.0.19 codex session`; without `npx`, or when it fails, no token counts are recorded and the resource summary marks the usage as incomplete. The tokens used by a compaction are not counted.
 [^cx-cost]: The cost comes from `npx --yes ccusage@20.0.19 codex session`; without `npx`, or when it fails, the cost is left empty. Compactions are not priced.
 [^ag-cost]: The adapter reads token counts from Antigravity CLI's stream and records no cost (the default fallback).
 [^cx-quota]: Specular does not query Codex's quota yet (`codex app-server` reports plan limits); the default fallback applies.
