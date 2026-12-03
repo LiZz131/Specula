@@ -40,41 +40,24 @@ import math
 import os
 import re
 import shutil
-import signal
 import subprocess
 import sys
 import threading
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable
 from pathlib import Path
-from types import FrameType
 from typing import IO, Any
 
 if __package__:
     from .agents.codex import SPEC
-    from .utils.contract import (
-        AUTH_REFRESH_FAILURE_RC,
-        PLAIN_POLICY_DIAGNOSTIC_RC,
-        PLAIN_TRANSIENT_DIAGNOSTIC_RC,
-        POLICY_BLOCKED_RC,
-        RATE_LIMIT_RC,
-        RESUME_STATE_FAILURE_RC,
-        TRANSIENT_FAILURE_RC,
-    )
+    from .utils.contract import merge_exit_status
     from .utils.event_stream import StreamStatus, stream_events, stream_exit_status
     from .utils.resume import ResumeStateError, capture_session_id, read_session_id
     from .utils.run_lock import RunLockError, inherited_run_lock_fds
     from .utils.sandbox import wrap as wrap_in_sandbox
+    from .utils.termination import Terminated, die_of, terminate_by_exception
 else:
     from agents.codex import SPEC  # type: ignore[import-not-found, no-redef]
-    from utils.contract import (  # type: ignore[import-not-found, no-redef]
-        AUTH_REFRESH_FAILURE_RC,
-        PLAIN_POLICY_DIAGNOSTIC_RC,
-        PLAIN_TRANSIENT_DIAGNOSTIC_RC,
-        POLICY_BLOCKED_RC,
-        RATE_LIMIT_RC,
-        RESUME_STATE_FAILURE_RC,
-        TRANSIENT_FAILURE_RC,
-    )
+    from utils.contract import merge_exit_status  # type: ignore[import-not-found, no-redef]
     from utils.event_stream import (  # type: ignore[import-not-found, no-redef]
         StreamStatus,
         stream_events,
@@ -87,6 +70,11 @@ else:
     )
     from utils.run_lock import RunLockError, inherited_run_lock_fds  # type: ignore[import-not-found, no-redef]
     from utils.sandbox import wrap as wrap_in_sandbox  # type: ignore[import-not-found, no-redef]
+    from utils.termination import (  # type: ignore[import-not-found, no-redef]
+        Terminated,
+        die_of,
+        terminate_by_exception,
+    )
 
 HELP = __doc__
 ADAPTER = SPEC.name
@@ -94,14 +82,6 @@ CCUSAGE = "ccusage@20.0.19"
 STOP_GATE_PY = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "stop_gate.py"))
 # `grep -E '^[[:space:]]*developer_instructions[[:space:]]*='`, line by line.
 _DEVELOPER_INSTRUCTIONS_RE = re.compile(rb"^[ \t\v\f\r]*developer_instructions[ \t\v\f\r]*=", re.MULTILINE)
-
-
-class _Terminated(Exception):
-    """A termination signal arrived while this run owns files to clean up."""
-
-    def __init__(self, signum: int) -> None:
-        super().__init__(signum)
-        self.signum = signum
 
 
 def _die(message: str) -> int:
@@ -127,45 +107,6 @@ def _shell_pwd() -> str:
 def _command_output(data: bytes) -> bytes:
     """Mirror bash ``$(...)``: NUL bytes are dropped, trailing newlines removed."""
     return data.replace(b"\0", b"").rstrip(b"\n")
-
-
-def merge_exit_status(codex_rc: int, stream_rc: int) -> int:
-    """Combine the Codex CLI's exit status with the event stream's."""
-    transient_classified = False
-    if stream_rc == RESUME_STATE_FAILURE_RC:
-        # Session-integrity failure is fail-closed even when the native CLI also
-        # reports a retryable status. Never resume a state whose exact ID changed.
-        rc = 1
-    elif RATE_LIMIT_RC in (codex_rc, stream_rc):
-        rc = RATE_LIMIT_RC  # Rate limiting remains the highest-priority retry outcome.
-    elif stream_rc == POLICY_BLOCKED_RC:
-        rc = POLICY_BLOCKED_RC
-    elif codex_rc == POLICY_BLOCKED_RC:
-        rc = codex_rc  # Preserve an already-normalized policy outcome over transient status.
-    elif codex_rc != 0 and stream_rc == PLAIN_POLICY_DIAGNOSTIC_RC:
-        rc = POLICY_BLOCKED_RC
-    elif stream_rc == TRANSIENT_FAILURE_RC:
-        # A structured provider envelope is authoritative over an ordinary CLI
-        # failure (and over an accidental zero exit), but not over 75/76 above.
-        rc = TRANSIENT_FAILURE_RC
-        transient_classified = True
-    elif codex_rc != 0 and stream_rc == PLAIN_TRANSIENT_DIAGNOSTIC_RC:
-        rc = TRANSIENT_FAILURE_RC
-        transient_classified = True
-    elif codex_rc == 0:
-        # A plain diagnostic is only actionable when the CLI itself failed.
-        # Structured policy failures use POLICY_BLOCKED_RC above and remain
-        # authoritative even if a provider CLI accidentally exits zero.
-        rc = 0 if stream_rc in (PLAIN_POLICY_DIAGNOSTIC_RC, PLAIN_TRANSIENT_DIAGNOSTIC_RC) else stream_rc
-    else:
-        rc = codex_rc
-    if rc == TRANSIENT_FAILURE_RC and not transient_classified:
-        # Native 74 is EX_IOERR; only a classified provider diagnostic may expose
-        # Specular's retry/resume contract to the phase runner.
-        return 1
-    if rc == AUTH_REFRESH_FAILURE_RC:
-        return 1  # Likewise never a native passthrough.
-    return rc
 
 
 # ── Usage ──
@@ -738,21 +679,6 @@ def _disarm_stop_gate(hooks_root: str) -> None:
         os.rmdir(os.path.join(hooks_root, ".codex"))
 
 
-@contextlib.contextmanager
-def _terminate_by_exception() -> Iterator[None]:
-    """Turn termination signals into ``_Terminated`` so cleanup still runs."""
-
-    def _raise(signum: int, _frame: FrameType | None) -> None:
-        raise _Terminated(signum)
-
-    previous = {signum: signal.signal(signum, _raise) for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)}
-    try:
-        yield
-    finally:
-        for signum, handler in previous.items():
-            signal.signal(signum, handler)
-
-
 def main(argv: list[str]) -> int:
     prompt = ""
     prompt_file = ""
@@ -861,9 +787,9 @@ def main(argv: list[str]) -> int:
             return _die(f"invalid or incompatible resume state: {resume_state}")
 
     hooks_root = arm_stop_gate()
-    terminated: _Terminated | None = None
+    terminated: Terminated | None = None
     try:
-        with _terminate_by_exception() if hooks_root is not None else contextlib.nullcontext():
+        with terminate_by_exception() if hooks_root is not None else contextlib.nullcontext():
             # Launch scripts already background the adapter process when they
             # pass --background. Keep Codex in this adapter's foreground so the
             # parent can wait on the real work.
@@ -878,16 +804,14 @@ def main(argv: list[str]) -> int:
                 resume_cwd=resume_cwd,
                 resume_session_id=resume_session_id,
             )
-    except _Terminated as exc:
+    except Terminated as exc:
         terminated = exc
         return 128 + exc.signum
     finally:
         if hooks_root is not None:
             _disarm_stop_gate(hooks_root)
         if terminated is not None:
-            # Die of the signal itself, as the shell adapter did after its EXIT trap.
-            signal.signal(terminated.signum, signal.SIG_DFL)
-            os.kill(os.getpid(), terminated.signum)
+            die_of(terminated.signum)
 
 
 if __name__ == "__main__":
