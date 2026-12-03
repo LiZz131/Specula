@@ -923,7 +923,7 @@ def test_sandbox_wraps_cursor_and_allows_only_its_state_dirs(tmp_path: Path) -> 
         tmp_path / "cursor-config" / "chats" / hashlib.md5(str(workspace).encode()).hexdigest(),
         projects / cursor_cli._cursor_slug(str(workspace)),
         projects / cursor_cli._cursor_slug(str(tmp_path / "repo")),
-        cursor_cli._cursor_worker_dir({}, tmp_path / "cursor-data", tmp_path / "repo"),
+        cursor_cli._cursor_worker_dir(env, tmp_path / "cursor-data", tmp_path / "repo"),
         *(projects / cursor_cli._cursor_slug(directory) for directory in add_dirs),
     ]
     args = calls.read_text().splitlines()
@@ -975,7 +975,9 @@ def test_sandbox_project_entries_follow_cursors_naming(tmp_path: Path) -> None:
     (tmp_path / "repo" / "a" / "b").mkdir(parents=True)
     (tmp_path / "repo" / ".git").write_text("gitdir: elsewhere")  # a worktree's .git file counts too
     assert cursor_cli._cursor_project_root(tmp_path / "repo" / "a" / "b") == tmp_path / "repo"
-    assert cursor_cli._cursor_project_root(tmp_path / "plain") == tmp_path / "plain"
+    # A path outside any repository (tmp_path itself may be inside one).
+    plain = Path("/nonexistent-specular-test/plain")
+    assert cursor_cli._cursor_project_root(plain) == plain
 
 
 def test_plugin_is_removed_when_cursor_fails(tmp_path: Path) -> None:
