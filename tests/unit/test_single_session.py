@@ -1033,7 +1033,7 @@ def test_has_unfinished_work(tmp_path: Path) -> None:
 @pytest.mark.parametrize("phase", ["main", "incremental", "spec_validation"])
 @pytest.mark.parametrize("agent", ["claude-code", "codex", "copilot-cli", "cursor-cli", "opencode", "pi"])
 def test_adapters_expose_context_tools_to_single_session_phases(tmp_path: Path, phase: str, agent: str) -> None:
-    import test_adapters as adapters
+    from adapters import harness
 
     work = tmp_path / "work"
     work.mkdir()
@@ -1044,7 +1044,7 @@ def test_adapters_expose_context_tools_to_single_session_phases(tmp_path: Path, 
     env.update({"SPECULAR_PHASE": phase, "SPECULAR_WORK_DIR": str(work), "SPECULAR_STOP_GATE": "off"})
     env["COPILOT_HELP_TEXT"] = "--autopilot --additional-mcp-config"
     fake = {"claude-code": "claude", "copilot-cli": "copilot", "cursor-cli": "cursor-agent"}.get(agent, agent)
-    fixture = json.dumps(adapters.CLAUDE_JSON) if agent == "claude-code" else ""
+    fixture = json.dumps(harness.CLAUDE_JSON) if agent == "claude-code" else ""
     if agent == "opencode":
         fixture = json.dumps({"type": "step_finish", "part": {"reason": "stop", "tokens": {}, "cost": 0}})
     elif agent == "pi":
@@ -1053,7 +1053,7 @@ def test_adapters_expose_context_tools_to_single_session_phases(tmp_path: Path, 
         )
     elif agent == "cursor-cli":
         fixture = json.dumps({"type": "result", "subtype": "success", "result": "ok", "session_id": "s"})
-    case = adapters.AdapterCase()
+    case = harness.AdapterCase()
     try:
         observed = case.run_adapter(
             [str(Path(runner.ROOT) / "scripts/launch/adapters" / f"{agent}.sh")],

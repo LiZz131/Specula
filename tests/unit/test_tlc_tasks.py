@@ -21,8 +21,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import test_adapters as adapters
 import test_run_model_check as wrappers
+from adapters import harness
 
 from specular import context_runner, phaselib
 from specular import tlc_resources as resources
@@ -1063,7 +1063,7 @@ def test_real_launcher_exit_releases_lock_across_namespace(
     + [("codex", True)],
 )
 def test_all_adapters_receive_tools_without_skill_changes(tmp_path: Path, phase: str, agent: str, resume: bool) -> None:
-    case = adapters.AdapterCase()
+    case = harness.AdapterCase()
     tool = tmp_path / "tools/tlc_tools/.venv/bin"
     tool.mkdir(parents=True)
     (tool / "python").symlink_to(sys.executable)
@@ -1071,7 +1071,7 @@ def test_all_adapters_receive_tools_without_skill_changes(tmp_path: Path, phase:
     tasks.prepare_environment(env, tmp_path / "agent.log", tmp_path)
     env["COPILOT_HELP_TEXT"] = "--autopilot --additional-mcp-config"
     fake = {"claude-code": "claude", "copilot-cli": "copilot", "cursor-cli": "cursor-agent"}.get(agent, agent)
-    fixture = json.dumps(adapters.CLAUDE_JSON) if agent == "claude-code" else ""
+    fixture = json.dumps(harness.CLAUDE_JSON) if agent == "claude-code" else ""
     if agent == "opencode":
         fixture = json.dumps({"type": "step_finish", "part": {"reason": "stop", "tokens": {}, "cost": 0}})
     elif agent == "pi":

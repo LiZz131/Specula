@@ -4,7 +4,7 @@
 #
 # Thin shim → Python port (src/specular/adapters/claude_code.py). Forwards args
 # verbatim; exit code (incl. 75 on rate limit) propagates via exec. Behavior
-# pinned by tests/unit/test_adapters.py. Original bash impl is in git history.
+# pinned by tests/unit/adapters/test_claude_code.py. Original bash impl is in git history.
 #
 # Invoked by file path, NOT `python3 -m specular...`: -m would require exporting
 # PYTHONPATH=src, which the spawned claude session inherits (every python the
