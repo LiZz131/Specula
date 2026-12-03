@@ -4,7 +4,7 @@ from collections.abc import Callable
 
 from . import render
 from .render import diagnostic_event, diagnostic_message, line_event, text_event
-from .spec import AgentSpec, AgentStream, LogEvent, Record
+from .spec import AgentSpec, AgentStream, LogEvent, Record, StreamTracker
 
 
 def _failed_result(record: Record) -> bool:
@@ -74,6 +74,15 @@ def _events(record: object, concise: bool) -> list[LogEvent]:
     return []
 
 
+class _Tracker(StreamTracker):
+    def observe(self, record: object, new_error: bool, errors_pending: bool) -> bool:
+        if not isinstance(record, dict) or record.get("type") != "result":
+            return False
+        self.terminal_record = record
+        self.successful_terminal = record.get("exitCode") in (0, "0")
+        return self.successful_terminal
+
+
 SPEC = AgentSpec(
     name="copilot-cli",
     # Copilot versions before JSON output emit arbitrary agent text on stdout.
@@ -92,5 +101,10 @@ SPEC = AgentSpec(
         # channel: wording such as "tests failed before the fix" and literal
         # "API Error:" markers are shown without guessing their meaning.
         plain_lines_are_agent_text=True,
+        tracker=_Tracker,
+        # Copilot has no filtered tool-echo records. Writing each chunk
+        # immediately preserves liveness for pre-JSON CLIs, whose text mode
+        # emits token-by-token without newlines.
+        raw_activity_chunks=True,
     ),
 )

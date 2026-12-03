@@ -8,6 +8,10 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from ..utils.usage import PiSubagentResult
 
 Record = dict[str, object]
 
@@ -46,6 +50,35 @@ def _no_transient_text(payload: object) -> bool:
 
 def _no_session_id(record: Record) -> object | None:
     return None
+
+
+class StreamTracker:
+    """How one stream of an agent ends, kept by the agent's own rules.
+
+    Shared stream code creates one per stream (``AgentStream.tracker``) and
+    passes it every record. This base tracker finds no terminal record.
+    """
+
+    def __init__(self) -> None:
+        # The last record that ends a turn, and whether the stream completed.
+        self.terminal_record: object | None = None
+        self.successful_terminal = False
+        # The agent's own failure reason, besides the shared error classifiers.
+        self.structured_error: str | None = None
+        # The ``terminal_error`` hook's two flags (Pi's ``agent_end`` event and
+        # completed terminating tool after the terminal record).
+        self.agent_ended = False
+        self.terminating_tool_completed = False
+        self.subagent_results: list[PiSubagentResult] = []
+
+    def observe(self, record: object, new_error: bool, errors_pending: bool) -> bool:
+        """Read one record; return whether it clears the provider errors seen so far.
+
+        ``record`` is a parsed JSON value or a sentinel for a non-JSON line.
+        ``new_error``: the shared classifiers found a provider error in this
+        record. ``errors_pending``: some provider error is set after this record.
+        """
+        return False
 
 
 @dataclass(frozen=True)
@@ -94,6 +127,20 @@ class AgentStream:
     # Whether a non-JSON line is the agent's own text, shown as is, rather
     # than a CLI diagnostic whose wording decides how it is shown.
     plain_lines_are_agent_text: bool = False
+    # Creates the tracker of one stream.
+    tracker: Callable[[], StreamTracker] = StreamTracker
+    # Whether a message's streamed fragments stand in for its whole text: the
+    # message end then shows the whole text only when no fragment was shown.
+    fragments_replace_message: bool = False
+    # Whether the activity sidecar keeps each chunk as read, before it is split
+    # into lines, rather than the line ``activity_line`` gives for each record.
+    raw_activity_chunks: bool = False
+    # Whether the policy fallback reads the trailing block of non-JSON lines by
+    # Claude Code's rules (safeguard text, Request ID lines after it), rather
+    # than only the final non-JSON line.
+    plain_policy_block_tail: bool = False
+    # Whether the final non-JSON line of a failed stream may report a rate limit.
+    plain_rate_limit: bool = False
 
 
 @dataclass(frozen=True)

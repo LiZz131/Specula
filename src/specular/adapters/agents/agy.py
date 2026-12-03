@@ -4,7 +4,7 @@ import re
 
 from . import render
 from .render import diagnostic_event, diagnostic_message, line_event, text_event
-from .spec import AgentSpec, AgentStream, LogEvent, Record
+from .spec import AgentSpec, AgentStream, LogEvent, Record, StreamTracker
 
 # agy reports provider failures only in a failed result's ``error`` string,
 # after its own in-process retries are exhausted, e.g.
@@ -110,6 +110,21 @@ def _is_tool_echo(record: Record) -> bool:
     return False
 
 
+class _Tracker(StreamTracker):
+    def observe(self, record: object, new_error: bool, errors_pending: bool) -> bool:
+        if not isinstance(record, dict) or record.get("event") != "result":
+            return False
+        res = record.get("result")
+        if not isinstance(res, dict):
+            return False
+        self.terminal_record = record
+        self.successful_terminal = res.get("status") == "SUCCESS"
+        if not self.successful_terminal:
+            detail = res.get("error") or f"agy status={res.get('status')}"
+            self.structured_error = render.summary(str(detail), None)
+        return self.successful_terminal
+
+
 SPEC = AgentSpec(
     name="agy",
     model_env="AGY_MODEL",
@@ -121,5 +136,6 @@ SPEC = AgentSpec(
         terminal_error=_terminal_error,
         parser=_events,
         is_tool_echo=_is_tool_echo,
+        tracker=_Tracker,
     ),
 )

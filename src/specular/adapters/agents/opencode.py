@@ -2,7 +2,7 @@
 
 from . import render
 from .render import diagnostic_event, diagnostic_message, line_event, text_event
-from .spec import AgentSpec, AgentStream, LogEvent, Record
+from .spec import AgentSpec, AgentStream, LogEvent, Record, StreamTracker
 
 
 def _error_payload(record: Record) -> object | None:
@@ -58,11 +58,43 @@ def _events(record: object, concise: bool) -> list[LogEvent]:
     return events
 
 
+class _Tracker(StreamTracker):
+    def __init__(self) -> None:
+        super().__init__()
+        # Whether the stream went on after its latest provider error.
+        self.recovery_activity = False
+
+    def observe(self, record: object, new_error: bool, errors_pending: bool) -> bool:
+        if new_error:
+            self.recovery_activity = False
+        if not isinstance(record, dict):
+            return False
+        if errors_pending:
+            part = record.get("part")
+            # OpenCode may retry a failed provider request internally. A
+            # new step is sufficient recovery evidence even when the
+            # successful response is empty; text/tool activity is the
+            # equivalent evidence for older stream formats.
+            if record.get("type") == "step_start" or (isinstance(part, dict) and part.get("type") in {"text", "tool"}):
+                self.recovery_activity = True
+        if record.get("type") != "step_finish":
+            return False
+        self.terminal_record = record
+        part = record.get("part")
+        reason = part.get("reason") if isinstance(part, dict) else None
+        self.successful_terminal = isinstance(reason, str) and reason.casefold() == "stop"
+        return self.recovery_activity and self.successful_terminal
+
+
 SPEC = AgentSpec(
     name="opencode",
     model_env="OPENCODE_MODEL",
     effort_env="OPENCODE_EFFORT",
     stream=AgentStream(
-        error_payload=_error_payload, session_id=_session_id, terminal_error=_terminal_error, parser=_events
+        error_payload=_error_payload,
+        session_id=_session_id,
+        terminal_error=_terminal_error,
+        parser=_events,
+        tracker=_Tracker,
     ),
 )

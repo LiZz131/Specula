@@ -2,7 +2,7 @@
 
 from . import render
 from .render import diagnostic_event, diagnostic_message, line_event, text_event
-from .spec import AgentSpec, AgentStream, LogEvent, Record
+from .spec import AgentSpec, AgentStream, LogEvent, Record, StreamTracker
 
 
 def result_failed(record: Record) -> bool:
@@ -150,6 +150,17 @@ def _is_tool_echo(record: Record) -> bool:
     return tool is not None and _tool_failure(tool[1]) is None
 
 
+class _Tracker(StreamTracker):
+    def observe(self, record: object, new_error: bool, errors_pending: bool) -> bool:
+        if not isinstance(record, dict) or record.get("type") != "result":
+            return False
+        self.terminal_record = record
+        self.successful_terminal = not result_failed(record)
+        if not self.successful_terminal:
+            self.structured_error = render.summary(str(record.get("result") or record.get("subtype")), None)
+        return self.successful_terminal
+
+
 SPEC = AgentSpec(
     name="cursor-cli",
     model_env="CURSOR_MODEL",
@@ -160,5 +171,10 @@ SPEC = AgentSpec(
         terminal_error=_terminal_error,
         parser=_events,
         is_tool_echo=_is_tool_echo,
+        tracker=_Tracker,
+        fragments_replace_message=True,
+        # Cursor reports a rate/usage limit only as the CLI's own stderr text
+        # (no error event), which the stream sees as the final non-JSON line.
+        plain_rate_limit=True,
     ),
 )
