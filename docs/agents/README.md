@@ -234,7 +234,7 @@ Before a launch, and after a rate limit, Specular reads the account's remaining 
 [^sandbox-pending]: The adapter does not wrap the agent in the sandbox. The run proceeds without it after a warning (the default fallback).
 [^cp-setup]: Unlike the default, setup still installs the skills when the installed Copilot CLI is older than 1.0.21, and skips only the MCP registration, with an upgrade warning.
 [^oc-setup]: `specular setup` installs the skills but registers no MCP servers for OpenCode.
-[^pi-setup]: `specular setup` installs the skills but registers no MCP servers; Pi has no MCP client. Run-scoped tools reach Pi as extensions instead.
+[^pi-setup]: `specular setup` installs the skills but registers no MCP servers. Run-scoped tools reach Pi as extensions instead.
 [^ag-tools]: The adapter passes neither the TLC task tools nor the context-control tools to Antigravity CLI (the default fallback); `specular setup` registers only the three static MCP servers.
 [^cx-gate]: The hook is armed through `<git root>/.codex/hooks.json`. When that file already exists and was not written by Specular, the adapter leaves it in place, prints a warning, and runs without the gate (the default fallback then applies).
 [^gate-pending]: No agent-side hook is registered. After the agents exit, the launcher audits the deliverables (the default fallback).
