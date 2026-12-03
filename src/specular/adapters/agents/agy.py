@@ -39,9 +39,30 @@ def _session_id(record: Record) -> object | None:
     return value
 
 
+def _terminal_error(record: object | None, agent_ended: bool, terminating_tool_completed: bool) -> str | None:
+    # Imported here: the registry itself imports only the standard library.
+    try:
+        from ..utils.text import summary
+    except ImportError:  # Run by path: ``utils`` is a top-level package beside ``agents``.
+        from utils.text import summary  # type: ignore[import-not-found, no-redef]
+    if not isinstance(record, dict) or record.get("event") != "result":
+        return "stream ended without an agy result event"
+    res = record.get("result")
+    status = res.get("status") if isinstance(res, dict) else None
+    if status != "SUCCESS":
+        detail = summary(str(res.get("error") or status), 120) if isinstance(res, dict) else "missing"
+        return f"final agy status was {status!r}: {detail}"
+    return None
+
+
 SPEC = AgentSpec(
     name="agy",
     model_env="AGY_MODEL",
     effort_env="AGY_EFFORT",
-    stream=AgentStream(error_payload=_error_payload, transient_text=_transient_text, session_id=_session_id),
+    stream=AgentStream(
+        error_payload=_error_payload,
+        transient_text=_transient_text,
+        session_id=_session_id,
+        terminal_error=_terminal_error,
+    ),
 )

@@ -26,9 +26,23 @@ def _session_id(record: Record) -> object | None:
     return record.get("session_id")
 
 
+def _terminal_error(record: object | None, agent_ended: bool, terminating_tool_completed: bool) -> str | None:
+    # Imported here: the registry itself imports only the standard library.
+    try:
+        from ..utils.text import summary
+    except ImportError:  # Run by path: ``utils`` is a top-level package beside ``agents``.
+        from utils.text import summary  # type: ignore[import-not-found, no-redef]
+    if not isinstance(record, dict) or record.get("type") != "result":
+        return "stream ended without a Cursor result event"
+    if result_failed(record):
+        detail = summary(str(record.get("result") or record.get("subtype")), 120)
+        return f"final Cursor result was {record.get('subtype')!r} (is_error={record.get('is_error')!r}): {detail}"
+    return None
+
+
 SPEC = AgentSpec(
     name="cursor-cli",
     model_env="CURSOR_MODEL",
     effort_env="CURSOR_EFFORT",
-    stream=AgentStream(error_payload=_error_payload, session_id=_session_id),
+    stream=AgentStream(error_payload=_error_payload, session_id=_session_id, terminal_error=_terminal_error),
 )
