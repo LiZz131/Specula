@@ -1,6 +1,6 @@
 # Antigravity CLI
 
-Select Antigravity CLI with `--agent=agy`, or with `"agent": "agy"` in a profile of a [hybrid agent configuration](../Usage.md#hybrid-agent-configuration). Specular runs the executable `agy`. The adapter makes no version check. The support tier and the CLI version last tested are in the [support tiers](README.md#support-tiers).
+Select Antigravity CLI with `--agent=agy`, or with `"agent": "agy"` in an agent profile of a [hybrid agent configuration](../Usage.md#hybrid-agent-configuration). Specular runs the executable `agy`. The adapter makes no version check. The support tier and the CLI version last tested are in the [support tiers](README.md#support-tiers).
 
 Specular runs `agy --input-format stream-json --output-format stream-json --dangerously-skip-permissions --disable-slash-commands --settings '{"allowNonWorkspaceAccess":true}'` in the step's working directory, so the agent runs tools without asking and may work outside its workspace, and prompt text is never read as a slash command. The prompt reaches `agy` on standard input as a single JSON `user` event. The directories of the Specular checkout, the target repository and the work directory are added with `--add-dir` when they exist and differ from the working directory.
 
@@ -12,11 +12,11 @@ Install Antigravity CLI so that `agy` is on your `PATH`, then authenticate once 
 
 ### Model selection
 
-Set the model with `--model`, with `AGY_MODEL`, or with a profile's `model`; the adapter passes it to `agy` as `--model`. `agy models` lists the model slugs. When none is set, Antigravity CLI uses its own default model. [Matrix row](README.md#row-model-selection)
+Set the model with `--model`, with `AGY_MODEL`, or with an agent profile's `model`; the adapter passes it to `agy` as `--model`. `agy models` lists the model slugs. When none is set, Antigravity CLI uses its own default model. [Matrix row](README.md#row-model-selection)
 
 ### Reasoning effort
 
-Set the effort with `--effort`, with `AGY_EFFORT`, or with a profile's `effort`; the adapter passes it to `agy` as `--effort`. The value is interpreted by Antigravity CLI, and `run.json` records it. [Matrix row](README.md#row-reasoning-effort)
+Set the effort with `--effort`, with `AGY_EFFORT`, or with an agent profile's `effort`; the adapter passes it to `agy` as `--effort`. The value is interpreted by Antigravity CLI, and `run.json` records it. [Matrix row](README.md#row-reasoning-effort)
 
 ### Turn limit
 

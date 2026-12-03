@@ -1,6 +1,6 @@
 # Cursor CLI
 
-Select Cursor CLI with `--agent=cursor-cli`, or with `"agent": "cursor-cli"` in a profile of a [hybrid agent configuration](../Usage.md#hybrid-agent-configuration). Specular runs the Cursor CLI executable `cursor-agent`. On each launch the adapter runs `cursor-agent --version` and prints a warning when the CLI is older than 2026.11.22, the oldest build it has been tested with; older builds still run. The support tier and the CLI version last tested are in the [support tiers](README.md#support-tiers).
+Select Cursor CLI with `--agent=cursor-cli`, or with `"agent": "cursor-cli"` in an agent profile of a [hybrid agent configuration](../Usage.md#hybrid-agent-configuration). Specular runs the Cursor CLI executable `cursor-agent`. On each launch the adapter runs `cursor-agent --version` and prints a warning when the CLI is older than 2026.11.22, the oldest build it has been tested with; older builds still run. The support tier and the CLI version last tested are in the [support tiers](README.md#support-tiers).
 
 Specular runs `cursor-agent -p --output-format stream-json --stream-partial-output --trust --force` in the step's working directory, so the agent edits files and runs shell commands without prompting. Without `--force`, Cursor rejects shell commands silently and still exits 0. `--stream-partial-output` keeps the boundary between messages: without it, Cursor joins the text the agent writes after a background command finishes onto its previous message, which can hide a final verdict line. The directories of the Specular checkout, the target repository and the work directory are added with `--add-dir` when they exist and differ from the working directory.
 
@@ -12,7 +12,7 @@ Install the CLI with `curl https://cursor.com/install -fsS | bash`, then authent
 
 ### Model selection
 
-Set the model with `--model`, with `CURSOR_MODEL`, or with a profile's `model`; the adapter passes it to Cursor as `--model`. `cursor-agent models` lists the names. Avoid the `-fast` model variants unless you want Cursor's faster, higher-priced models.
+Set the model with `--model`, with `CURSOR_MODEL`, or with an agent profile's `model`; the adapter passes it to Cursor as `--model`. `cursor-agent models` lists the names. Avoid the `-fast` model variants unless you want Cursor's faster, higher-priced models.
 
 ```json
 "profiles": {
@@ -26,7 +26,7 @@ Set the model with `--model`, with `CURSOR_MODEL`, or with a profile's `model`; 
 
 Cursor CLI has no reasoning-effort option. The effort is part of the model name, so choose a model name that includes it, for example `grok-4.7-low` or `grok-4.7-high`. Names do not follow one pattern: some put the effort at the end, some in the middle (`claude-opus-5-thinking-high`), and some have no effort levels.
 
-`--effort`, `CURSOR_EFFORT`, and a profile's `effort` are accepted, but Cursor does not use them: each agent launch prints a warning that the effort is ignored and names the model to use instead. `run.json` still records the requested effort. [Matrix row](README.md#row-reasoning-effort)
+`--effort`, `CURSOR_EFFORT`, and an agent profile's `effort` are accepted, but Cursor does not use them: each agent launch prints a warning that the effort is ignored and names the model to use instead. `run.json` still records the requested effort. [Matrix row](README.md#row-reasoning-effort)
 
 ### Turn limit
 

@@ -1,6 +1,6 @@
 # OpenCode
 
-Select OpenCode with `--agent=opencode`, or with `"agent": "opencode"` in a profile of a [hybrid agent configuration](../Usage.md#hybrid-agent-configuration). Specular runs the executable `opencode`. The adapter checks no version; it reads `opencode run --help` only for the option described below. The support tier and the CLI version last tested are in the [support tiers](README.md#support-tiers).
+Select OpenCode with `--agent=opencode`, or with `"agent": "opencode"` in an agent profile of a [hybrid agent configuration](../Usage.md#hybrid-agent-configuration). Specular runs the executable `opencode`. The adapter checks no version; it reads `opencode run --help` only for the option described below. The support tier and the CLI version last tested are in the [support tiers](README.md#support-tiers).
 
 Specular runs `opencode run --format=json --thinking --dangerously-skip-permissions` in the step's working directory and passes the prompt on standard input. OpenCode rejects permission prompts in non-interactive runs unless `--dangerously-skip-permissions` is given. In single-session and incremental runs, the adapter reads `opencode run --help` and uses `--auto` instead when the CLI lists it, because newer OpenCode releases renamed the option. The adapter also sets `OPENCODE_FAKE_VCS=git`, and adds the Specular checkout, the target repository and the work directory to OpenCode's `external_directory` permission (through `OPENCODE_PERMISSION`), so the agent can read and write them without asking. Rules of your own in `OPENCODE_PERMISSION` are kept: a later rule for a specific path that asks or denies still applies.
 
@@ -12,11 +12,11 @@ Install the CLI with `curl -fsSL https://opencode.ai/v2/install | bash`, or with
 
 ### Model selection
 
-Set the model with `--model`, with `OPENCODE_MODEL`, or with a profile's `model`, in OpenCode's `provider/model` form; the adapter passes it to OpenCode as `--model`. [Matrix row](README.md#row-model-selection)
+Set the model with `--model`, with `OPENCODE_MODEL`, or with an agent profile's `model`, in OpenCode's `provider/model` form; the adapter passes it to OpenCode as `--model`. [Matrix row](README.md#row-model-selection)
 
 ### Reasoning effort
 
-`--effort`, `OPENCODE_EFFORT` or a profile's `effort` is passed to OpenCode as `--variant`, OpenCode's name for a model's reasoning level. Which values exist depends on the model. [Matrix row](README.md#row-reasoning-effort)
+`--effort`, `OPENCODE_EFFORT` or an agent profile's `effort` is passed to OpenCode as `--variant`, OpenCode's name for a model's reasoning level. Which values exist depends on the model. [Matrix row](README.md#row-reasoning-effort)
 
 ### Turn limit
 

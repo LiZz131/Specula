@@ -1,6 +1,6 @@
 # GitHub Copilot CLI
 
-Select GitHub Copilot CLI with `--agent=copilot-cli`, or with `"agent": "copilot-cli"` in a profile of a [hybrid agent configuration](../Usage.md#hybrid-agent-configuration). Specular runs the executable `copilot`. The adapter checks for options by reading `copilot --help` rather than by parsing the version: it fails before launching when the CLI does not list `--autopilot`. Every Specular launch passes a resume state, so the CLI must also list `--output-format`, `--resume` and `--session-id` (Copilot CLI 1.0.51 or newer); see [Exact resume](#exact-resume). The support tier and the CLI version last tested are in the [support tiers](README.md#support-tiers).
+Select GitHub Copilot CLI with `--agent=copilot-cli`, or with `"agent": "copilot-cli"` in an agent profile of a [hybrid agent configuration](../Usage.md#hybrid-agent-configuration). Specular runs the executable `copilot`. The adapter checks for options by reading `copilot --help` rather than by parsing the version: it fails before launching when the CLI does not list `--autopilot`. Every Specular launch passes a resume state, so the CLI must also list `--output-format`, `--resume` and `--session-id` (Copilot CLI 1.0.51 or newer); see [Exact resume](#exact-resume). The support tier and the CLI version last tested are in the [support tiers](README.md#support-tiers).
 
 Specular runs `copilot -p <prompt> --allow-all --autopilot --silent --output-format json --stream on` in the step's working directory. `--allow-all` lets the agent run tools without prompting, `--autopilot` lets it continue on its own until the task is done, and `--silent` keeps the version-specific statistics footer out of the output. `--stream on` is added only when the CLI lists it.
 
@@ -16,11 +16,11 @@ Specular uses the existing login or token and passes the environment through unc
 
 ### Model selection
 
-Set the model with `--model`, with `COPILOT_MODEL`, or with a profile's `model`; the adapter passes it to Copilot as `--model`. The adapter removes `COPILOT_MODEL` from the environment before starting Copilot, so `--model=` with an empty value returns to the model in Copilot's own settings. [Matrix row](README.md#row-model-selection)
+Set the model with `--model`, with `COPILOT_MODEL`, or with an agent profile's `model`; the adapter passes it to Copilot as `--model`. The adapter removes `COPILOT_MODEL` from the environment before starting Copilot, so `--model=` with an empty value returns to the model in Copilot's own settings. [Matrix row](README.md#row-model-selection)
 
 ### Reasoning effort
 
-`--effort`, `SPECULAR_EFFORT` or a profile's `effort` is passed to Copilot as `--reasoning-effort` (or as `--effort` on a build that lists only that alias). The installed CLI must list one of them, which Copilot CLI 1.0.4 and newer do; otherwise the launch fails with `--effort requires Copilot CLI 1.0.4+`. There is no `COPILOT_EFFORT` variable. Without an effort, Copilot uses its configured default. [Matrix row](README.md#row-reasoning-effort)
+`--effort`, `SPECULAR_EFFORT` or an agent profile's `effort` is passed to Copilot as `--reasoning-effort` (or as `--effort` on a build that lists only that alias). The installed CLI must list one of them, which Copilot CLI 1.0.4 and newer do; otherwise the launch fails with `--effort requires Copilot CLI 1.0.4+`. There is no `COPILOT_EFFORT` variable. Without an effort, Copilot uses its configured default. [Matrix row](README.md#row-reasoning-effort)
 
 ### Turn limit
 
@@ -146,7 +146,7 @@ Copilot has no documented query for the remaining quota, so Specular checks no q
 
 - **Prompt size.** Prompts over about 124,000 bytes, such as debate turns, cannot be sent to Copilot ([Prompt size](#prompt-size)).
 - **CLI version.** Specular launches need Copilot CLI 1.0.51 or newer with `--autopilot` and JSON output; `--effort` needs 1.0.4 or newer, and MCP registration in `specular setup` needs 1.0.21 or newer.
-- **Effort in the environment.** There is no `COPILOT_EFFORT`; set the effort with `--effort`, `SPECULAR_EFFORT` or a profile ([Reasoning effort](#reasoning-effort)).
+- **Effort in the environment.** There is no `COPILOT_EFFORT`; set the effort with `--effort`, `SPECULAR_EFFORT` or an agent profile ([Reasoning effort](#reasoning-effort)).
 - **No completion check or failure reason.** A zero exit counts as success even without a final result, and a failed launch shows only its exit status; read the phase log ([Completion check](#completion-check), [Failure reason](#failure-reason)).
 - **No agent-side stop gate.** Missing deliverables are reported only after the agent exits ([Stop gate](#stop-gate)).
 - **Sandboxed usage on Linux.** Sandboxed runs record no token usage until Copilot has run once outside the sandbox ([Agent sandbox](#agent-sandbox)).
