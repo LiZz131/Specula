@@ -532,7 +532,7 @@ def main(argv: list[str]) -> int:
                 state_dir = os.path.join(gate_work_dir, ".stop-gate")
                 os.makedirs(state_dir, exist_ok=True)
                 # Fresh fuse per agent run — via the gate's own CLI (like
-                # codex.sh) so the state-file list has exactly one owner.
+                # codex.py) so the state-file list has exactly one owner.
                 subprocess.run([sys.executable, gate, "reset", gate_work_dir], check=False)
                 hook = {"type": "command", "command": f"python3 {shlex.quote(gate)} claude", "timeout": 60}
                 settings_path = os.path.join(state_dir, "claude-settings.json")
