@@ -45,6 +45,22 @@ class AgentLookup(unittest.TestCase):
                 assert spec is not None
                 self.assertEqual(spec.structured_stream(name), name not in plain)
 
+    def test_model_and_effort_settings(self) -> None:
+        # agent: (model env, effort env, default effort, effort reset value)
+        expected = {
+            "agy": ("AGY_MODEL", "AGY_EFFORT", None, None),
+            "claude-code": ("CLAUDE_MODEL", "CLAUDE_EFFORT", "max", "default"),
+            "codex": ("CODEX_MODEL", "CODEX_EFFORT", None, None),
+            "copilot-cli": ("COPILOT_MODEL", None, None, None),
+            "cursor-cli": ("CURSOR_MODEL", "CURSOR_EFFORT", None, None),
+            "opencode": ("OPENCODE_MODEL", "OPENCODE_EFFORT", None, None),
+            "pi": ("PI_MODEL", "PI_EFFORT", None, None),
+        }
+        for name, settings in expected.items():
+            with self.subTest(agent=name):
+                spec = AGENTS[name]
+                self.assertEqual((spec.model_env, spec.effort_env, spec.default_effort, spec.effort_reset), settings)
+
     def test_unknown_name_has_no_spec(self) -> None:
         for name in ("", "gemini", "Claude-Code", "claude_code"):
             with self.subTest(name=name):

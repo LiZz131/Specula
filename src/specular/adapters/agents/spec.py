@@ -26,6 +26,14 @@ class AgentSpec:
     # Names (agent name or alternate names) whose stream may carry plain text
     # besides JSON records. Every other name reads a structured stream.
     plain_stream_names: frozenset[str] = frozenset()
+    # Environment variables the adapter reads when no model or effort is given.
+    model_env: str | None = None
+    effort_env: str | None = None
+    # The effort a phase launch passes when none was selected; it overrides
+    # ``effort_env``. ``None`` passes nothing and leaves the choice to the adapter.
+    default_effort: str | None = None
+    # An effort value the adapter treats as "pass no effort to the CLI".
+    effort_reset: str | None = None
     traits: AgentTraits = AgentTraits()
 
     def structured_stream(self, name: str) -> bool:
