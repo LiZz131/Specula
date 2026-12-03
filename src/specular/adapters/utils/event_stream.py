@@ -23,9 +23,7 @@ from .policy import (
     PLAIN_POLICY_DIAGNOSTIC_RC,
     POLICY_BLOCKED_RC,
     final_diagnostic_has_policy_block,
-    looks_claude_safeguard_block,
     looks_policy_blocked,
-    refusal_policy_block,
 )
 from .resume import ResumeStateError, capture_session_id
 from .text import SUMMARY_LIMIT, readable, readable_fragment, summary, tool_summary
@@ -38,9 +36,15 @@ from .transient import (
 from .usage import PiSubagentResult, UsageTotals, accumulate_usage, pi_subagent_results
 
 try:
-    from ..agents import AgentSpec, find_agent
+    from ..agents import AGENTS, AgentSpec, AgentStream, find_agent
+    from ..agents import claude_code as claude_code_agent
+    from ..agents import cursor_cli as cursor_cli_agent
+    from ..agents import pi as pi_agent
 except ImportError:  # Run by path: ``utils`` is a top-level package beside ``agents``.
-    from agents import AgentSpec, find_agent  # type: ignore[import-not-found, no-redef]
+    from agents import AGENTS, AgentSpec, AgentStream, find_agent  # type: ignore[import-not-found, no-redef]
+    from agents import claude_code as claude_code_agent  # type: ignore[no-redef]
+    from agents import cursor_cli as cursor_cli_agent  # type: ignore[no-redef]
+    from agents import pi as pi_agent  # type: ignore[no-redef]
 
 
 @dataclass(frozen=True)
@@ -243,14 +247,10 @@ def _pi_message_text(message: object) -> str:
 
 
 def _pi_terminal_error(record: object) -> str | None:
-    if not isinstance(record, dict) or record.get("type") != "message_end":
-        return None
-    message = record.get("message")
-    if not isinstance(message, dict) or message.get("role") != "assistant":
+    message = pi_agent.failed_message(record)
+    if message is None:
         return None
     reason = message.get("stopReason")
-    if not isinstance(reason, str) or reason.casefold() not in {"error", "aborted"}:
-        return None
     detail = message.get("errorMessage")
     if not isinstance(detail, str) or not detail.strip():
         detail = f"assistant stopped with stopReason {reason}"
@@ -337,135 +337,37 @@ def _policy_diagnostic(value: object, depth: int = 0) -> str:
     return ""
 
 
-def _claude_result_failed(record: dict[str, object]) -> bool:
-    if record.get("type") != "result":
-        return False
-    subtype = record.get("subtype")
-    api_status = record.get("api_error_status")
-    return (
-        record.get("is_error") is True
-        or (isinstance(subtype, str) and subtype.casefold().startswith("error"))
-        or record.get("terminal_reason") == "api_error"
-        or api_status not in (None, "", 0, "0")
-    )
+def _error_stream(adapter_name: str, record: object) -> AgentStream | None:
+    """The stream of a resolved agent name, when ``record`` is a JSON object."""
+    spec = AGENTS.get(adapter_name)
+    return spec.stream if spec is not None and isinstance(record, dict) else None
 
 
 def _structured_policy_block_error(adapter_name: str, record: object) -> str | None:
     """Classify policy blocks only inside explicit provider-error envelopes."""
-    if not isinstance(record, dict):
+    stream = _error_stream(adapter_name, record)
+    if stream is None:
         return None
-
-    payload: object | None = None
-    if adapter_name == "claude-code":
-        if not _claude_result_failed(record):
-            return None
-        # Claude commonly stores the provider diagnostic in the terminal
-        # result string, which is deliberately not a generic recursive field in
-        # looks_policy_blocked: successful reports may quote an old error.
-        result = record.get("result")
-        if refusal_policy_block(record):
-            # Real-time safeguard blocks: a failed envelope's refusal stop
-            # (without an API status) is authoritative even when the wording is
-            # not recognized.
-            return _policy_diagnostic(result) or "provider safeguards refused the request"
-        if looks_claude_safeguard_block(result):
-            return _policy_diagnostic(result)
-        if looks_policy_blocked(record):
-            payload = record
-        elif looks_policy_blocked(result):
-            payload = result
-    elif adapter_name == "codex":
-        if record.get("type") == "turn.failed":
-            payload = record.get("error")
-    elif adapter_name == "copilot-cli":
-        if record.get("type") == "session.error":
-            payload = record.get("data") if record.get("data") is not None else record
-        elif record.get("type") == "result" and record.get("exitCode") not in (None, 0, "0"):
-            result = record.get("result")
-            payload = result if looks_policy_blocked(result) else record
-    elif adapter_name == "opencode" and record.get("type") == "error":
-        payload = record.get("error") if record.get("error") is not None else record
-    elif adapter_name == "pi":
-        if _pi_terminal_error(record) is not None:
-            payload = record.get("message")
-        elif record.get("type") == "error":
-            payload = record
-    elif adapter_name == "agy":
-        payload = _agy_result_error(record)
-    elif adapter_name == "cursor-cli":
-        payload = _cursor_cli_result_error(record)
-
+    record = cast(dict[str, object], record)
+    if stream.refusal is not None:
+        refusal = stream.refusal(record)
+        if refusal is not None:
+            return _policy_diagnostic(refusal) or "provider safeguards refused the request"
+    if stream.policy_payload is not None:
+        payload = stream.policy_payload(record, looks_policy_blocked)
+    else:
+        payload = stream.error_payload(record)
     if payload is None or not looks_policy_blocked(payload):
         return None
     return _policy_diagnostic(payload) or "provider content policy blocked the request"
 
 
-# agy reports provider failures only in a failed result's ``error`` string,
-# after its own in-process retries are exhausted, e.g.
-# "API error (attempt 1): UNAVAILABLE (code 503): The service is currently unavailable."
-_AGY_TRANSIENT_ERROR_RE = re.compile(
-    r"\(code (?:500|502|503|504)\)|\bMODEL_CAPACITY_EXHAUSTED\b|"
-    r"^API error \(attempt \d+\): request failed: .*: (?:unexpected )?EOF$|"
-    r"^The stream was interrupted\. Please continue the task you were working on\.$"
-)
-
-
-def _agy_result_error(record: dict[str, object]) -> str | None:
-    """The CLI's own error text of a failed agy result, never the agent's response."""
-    if record.get("event") != "result":
-        return None
-    res = record.get("result")
-    if not isinstance(res, dict) or res.get("status") == "SUCCESS":
-        return None
-    error = res.get("error")
-    return error if isinstance(error, str) and error.strip() else None
-
-
-def _cursor_cli_result_error(record: dict[str, object]) -> str | None:
-    """The CLI's own error text of a failed Cursor result, never the agent's response.
-
-    Cursor reports provider/CLI failures on stderr and exits non-zero without an
-    error event, so a failed ``result`` record is rare; when one is present its
-    ``result`` string is the CLI's text.
-    """
-    if record.get("type") != "result" or not _cursor_cli_result_failed(record):
-        return None
-    text = record.get("result")
-    return text if isinstance(text, str) and text.strip() else None
-
-
-def _cursor_cli_result_failed(record: dict[str, object]) -> bool:
-    return record.get("is_error") is True or record.get("subtype") not in (None, "success")
-
-
 def _structured_rate_limit_error(adapter_name: str, record: object) -> str | None:
     """Return a diagnostic only for an explicit provider-error record."""
-    if not isinstance(record, dict):
+    stream = _error_stream(adapter_name, record)
+    if stream is None:
         return None
-
-    payload: object | None = None
-    if adapter_name == "claude-code" and _claude_result_failed(record):
-        payload = record
-    elif adapter_name == "codex" and record.get("type") == "turn.failed":
-        payload = record.get("error")
-    elif adapter_name == "copilot-cli":
-        if record.get("type") == "session.error":
-            payload = record.get("data") if record.get("data") is not None else record
-        elif record.get("type") == "result" and record.get("exitCode") not in (None, 0, "0"):
-            payload = record.get("result") if record.get("result") is not None else record
-    elif adapter_name == "opencode" and record.get("type") == "error":
-        payload = record.get("error") if record.get("error") is not None else record
-    elif adapter_name == "pi":
-        terminal_error = _pi_terminal_error(record)
-        if terminal_error is not None:
-            payload = record.get("message")
-        elif record.get("type") == "error":
-            payload = record
-    elif adapter_name == "agy":
-        payload = _agy_result_error(record)
-    elif adapter_name == "cursor-cli":
-        payload = _cursor_cli_result_error(record)
-
+    payload = stream.error_payload(cast(dict[str, object], record))
     if payload is None or not _looks_rate_limited(payload):
         return None
     return _policy_diagnostic(payload) or "provider rate limit"
@@ -473,37 +375,13 @@ def _structured_rate_limit_error(adapter_name: str, record: object) -> str | Non
 
 def _structured_transient_error(adapter_name: str, record: object) -> str | None:
     """Return a diagnostic only for an explicit failed provider envelope."""
-    if not isinstance(record, dict):
+    stream = _error_stream(adapter_name, record)
+    if stream is None:
         return None
-
-    payload: object | None = None
-    if adapter_name == "claude-code" and _claude_result_failed(record):
-        payload = record
-    elif adapter_name == "codex" and record.get("type") == "turn.failed":
-        payload = record.get("error")
-    elif adapter_name == "copilot-cli":
-        if record.get("type") == "session.error":
-            payload = record.get("data") if record.get("data") is not None else record
-        elif record.get("type") == "result" and record.get("exitCode") not in (None, 0, "0"):
-            payload = record.get("result") if record.get("result") is not None else record
-    elif adapter_name == "opencode" and record.get("type") == "error":
-        payload = record.get("error") if record.get("error") is not None else record
-    elif adapter_name == "pi":
-        if _pi_terminal_error(record) is not None:
-            payload = record.get("message")
-        elif record.get("type") == "error":
-            payload = record
-    elif adapter_name == "agy":
-        payload = _agy_result_error(record)
-    elif adapter_name == "cursor-cli":
-        payload = _cursor_cli_result_error(record)
-
+    payload = stream.error_payload(cast(dict[str, object], record))
     if payload is None:
         return None
-    agy_transient = (
-        adapter_name == "agy" and isinstance(payload, str) and _AGY_TRANSIENT_ERROR_RE.search(payload.strip())
-    )
-    if not agy_transient and not looks_transient(payload):
+    if not stream.transient_text(payload) and not looks_transient(payload):
         return None
     return _policy_diagnostic(payload) or "provider reported a transient failure"
 
@@ -582,7 +460,7 @@ def _terminal_error(
     elif adapter_name == "cursor-cli":
         if not isinstance(record, dict) or record.get("type") != "result":
             return "stream ended without a Cursor result event"
-        if _cursor_cli_result_failed(record):
+        if cursor_cli_agent.result_failed(record):
             detail = summary(str(record.get("result") or record.get("subtype")), 120)
             return f"final Cursor result was {record.get('subtype')!r} (is_error={record.get('is_error')!r}): {detail}"
     elif adapter_name == "agy":
@@ -785,7 +663,7 @@ def _cursor_cli_events(record: object, concise: bool) -> list[_LogEvent]:
             if failure:
                 return _diagnostic_event("tool error", f"{name}: {failure}", concise)
         return []
-    if event_type == "result" and _cursor_cli_result_failed(record):
+    if event_type == "result" and cursor_cli_agent.result_failed(record):
         message = _diagnostic_message(record.get("result")) or f"cursor-cli result {record.get('subtype')}"
         return _diagnostic_event("error", message, concise)
     return []
@@ -1051,7 +929,7 @@ def stream_events(
         if adapter_name == "claude-code":
             if isinstance(record, dict) and record.get("type") == "result":
                 terminal_record = record
-                successful_terminal = not _claude_result_failed(record)
+                successful_terminal = not claude_code_agent.result_failed(record)
                 if successful_terminal:
                     rate_limit_error = None
                     policy_block_error = None
@@ -1125,7 +1003,7 @@ def stream_events(
         elif adapter_name == "cursor-cli":
             if isinstance(record, dict) and record.get("type") == "result":
                 terminal_record = record
-                successful_terminal = not _cursor_cli_result_failed(record)
+                successful_terminal = not cursor_cli_agent.result_failed(record)
                 if successful_terminal:
                     rate_limit_error = None
                     policy_block_error = None
