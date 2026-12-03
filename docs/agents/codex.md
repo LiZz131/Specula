@@ -22,7 +22,7 @@ Set the effort with `--effort`, with `SPECULAR_EFFORT` or `CODEX_EFFORT`, or wit
 
 ### Turn limit
 
-`codex exec` has no option that bounds the number of turns ([openai/codex#12336](https://github.com/openai/codex/issues/12336)). The adapter nevertheless requires `--max-turns` and exits with `codex adapter: --max-turns is required` without it; Specular's launchers always pass it. The value is ignored, without a warning. [Matrix row](README.md#row-turn-limit)
+`codex exec` has no option that bounds the number of turns ([openai/codex#12336](https://github.com/openai/codex/issues/12336)). The adapter nevertheless requires `--max-turns` and exits with `codex adapter: --max-turns is required` without it; Specular's launchers always pass it. The value is ignored, without a warning; the reviews between steps pass a fixed value of 30, which is ignored as well. [Matrix row](README.md#row-turn-limit)
 
 ### Account selection
 
@@ -48,8 +48,8 @@ With `SPECULAR_SANDBOX=on`, Codex and every process it starts run in Specular's 
 
 For Codex, `specular setup` asks how to install Specular:
 
-- `y` installs the skills and registers the MCP servers separately. The skills go to `~/.agents/skills` (globally) or to `.agents/skills` in the Specular checkout (locally); the global/local choice applies only to them. The three MCP servers are registered with `codex mcp add` in the active Codex profile.
-- `plugin` bundles the skills and MCP tools as the plugin `specular-codex@specular`, with cleaner namespacing and easier removal. Codex installs plugins into the active Codex profile, so the plugin is available in every project that uses that profile; setup asks for confirmation before this profile-wide change. Codex does not support installing a plugin for one project. Rerun `specular setup` and choose `plugin` again to update the plugin; this also replaces the plugin installed when Specular was named Specula.
+- `y` installs the skills and registers the MCP servers separately. The skills go to `~/.agents/skills` (globally) or to `.agents/skills` in the Specular checkout (locally); the global/local choice applies only to them. The three MCP servers are registered with `codex mcp add` in Codex's configuration in `CODEX_HOME`.
+- `plugin` bundles the skills and MCP tools as the plugin `specular-codex@specular`, with cleaner namespacing and easier removal. Codex installs plugins into its configuration in `CODEX_HOME`, so the plugin is available in every project that uses that configuration; setup asks for confirmation before this profile-wide change. Codex does not support installing a plugin for one project. Rerun `specular setup` and choose `plugin` again to update the plugin; this also replaces the plugin installed when Specular was named Specula.
 
 Setup leaves an existing MCP server with the same name unchanged; it reports the conflict and prints the `codex mcp add` command to run by hand. [Matrix row](README.md#row-setup-time-skills-and-mcp)
 
@@ -77,7 +77,7 @@ The adapter reads the thread ID from Codex's `thread.started` event and records 
 
 ### Native compaction
 
-Specular compacts a Codex thread through `codex app-server`: it resumes the thread with the run's model and effort, starts a compaction, and waits until Codex reports a `contextCompaction` item and a completed turn. When the agent profile sets a `codex_profile`, compaction fails, because `codex app-server` takes no config profile and the base configuration could select another provider than the one that owns the thread. Policy recovery then skips its compaction step: after the same-session continuations it starts a fresh conversation. The tokens a compaction uses are neither counted nor priced, because Codex reports only the context size. [Matrix row](README.md#row-native-compaction)
+Specular compacts a Codex thread through `codex app-server`: it resumes the thread with the run's model and effort, starts a compaction, and waits until Codex reports a `contextCompaction` item and a completed turn. When the agent profile sets a `codex_profile`, compaction fails, because `codex app-server` takes no config profile and the base configuration could select another provider than the one that owns the thread. Policy recovery then skips its compaction step: after the same-session continuations it starts a fresh conversation. Specular records no separate usage or cost for a compaction, because Codex reports only the context size. [Matrix row](README.md#row-native-compaction)
 
 ### Context control
 
@@ -121,7 +121,7 @@ Each launch's log, event stream (`.activity.jsonl`, when recorded), final answer
 
 ### Usage across retries
 
-Each launch records the running totals of its thread. When every attempt of a retried or resumed turn recorded its thread ID, the resource summary counts each attempt's increase, so each token is counted once. [Matrix row](README.md#row-usage-across-retries)
+Each launch records the running totals of its thread. When every attempt of a retried or resumed turn recorded its thread ID, the resource summary counts each attempt's increase, so each token is counted once. When an attempt has no thread ID, only the last attempt is counted and the usage is marked as incomplete. [Matrix row](README.md#row-usage-across-retries)
 
 ### Cost
 
@@ -135,7 +135,7 @@ Specular does not read Codex's quota (`codex app-server` reports the ChatGPT pla
 
 - **Sandbox switch is case-sensitive.** Only `SPECULAR_SANDBOX=on` puts Codex in the sandbox; `ON` runs it unsandboxed without a warning ([Agent sandbox](#agent-sandbox)).
 - **`--max-turns` is required and ignored.** Calling the adapter directly without it fails; the value never bounds a run ([Turn limit](#turn-limit)).
-- **No completion check or failure reason.** A zero exit with a final-answer file counts as success, and a failure shows only the exit status; read the phase log ([Completion check](#completion-check), [Failure reason](#failure-reason)).
+- **A zero exit is success, and failures show no reason.** A launch that exits 0 and leaves a final-answer file counts as successful, and a failure shows only the exit status; read the phase log ([Completion check](#completion-check), [Failure reason](#failure-reason)).
 - **Config profiles disable compaction.** With `codex_profile`, compaction requests fail and policy recovery starts fresh conversations instead ([Native compaction](#native-compaction)).
 - **Usage and cost need `ccusage`.** Without `npx`, or when `ccusage` fails, token counts and cost are left empty ([Token usage](#token-usage)).
 - **A foreign `hooks.json` disarms the stop gate.** A `.codex/hooks.json` at the Git root that Specular did not write turns the gate off for every Codex launch there. Codex agents running at the same time under one Git root share the file Specular writes, and the first to finish removes it; agents already running are not affected, because Codex reads hooks when it starts ([Stop gate](#stop-gate)).
