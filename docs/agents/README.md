@@ -73,7 +73,7 @@ A footnote on a cell also records an agent whose fallback differs from the capab
 | <a id="row-token-usage"></a>[Token usage](#token-usage) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | <a id="row-usage-across-retries"></a>[Usage across retries](#usage-across-retries) | ✓ | ✓ | ✓ | ◐[^retry-partial] | ◐[^retry-partial] | ◐[^retry-partial] | ◐[^retry-partial] |
 | <a id="row-cost"></a>[Cost](#cost) | ✓ | ◐[^cx-cost] | ✓ | ✗ | ✓ | ✓ | …[^ag-cost] |
-| <a id="row-quota-check"></a>[Quota check](#quota-check) | ✓ | …[^cx-quota] | ✗ | ◐[^cu-quota] | ✗ | ✗ | …[^ag-quota] |
+| <a id="row-quota-check"></a>[Quota check](#quota-check) | ✓ | …[^cx-quota] | ✗ | ◐[^cu-quota] | …[^oc-quota] | ✗ | …[^ag-quota] |
 
 ## Capabilities
 
@@ -220,7 +220,7 @@ Before a launch, and after a rate limit, Specular reads the account's remaining 
 
 [^cp-effort]: Effort is passed as `--reasoning-effort`, which needs Copilot CLI 1.0.4 or newer. With an older CLI the launch fails instead of ignoring the effort. There is no `COPILOT_EFFORT` variable, so an effort set only in the environment is not used, and `run.json` records no effort unless it came from `--effort`, `SPECULAR_EFFORT` or a profile.
 [^cu-effort]: The effort is chosen through the model name, for example `grok-4.7-low`. `--effort`, `CURSOR_EFFORT` and a profile's `effort` are ignored with a warning on every launch, and `run.json` still records them.
-[^cc-turns]: `--max-turns` is accepted and ignored. The adapter also accepts `--max-budget`, passed to Claude Code as `--max-budget-usd`, but the pipeline never passes it.
+[^cc-turns]: The adapter has deprecated `--max-turns`: it is accepted and ignored. The adapter also accepts `--max-budget`, passed to Claude Code as `--max-budget-usd`, but the pipeline never passes it.
 [^cx-turns]: Unlike the default, the adapter requires `--max-turns` and exits when it is missing, then ignores it.
 [^turns-ignored]: `--max-turns` is accepted and ignored without a warning (the default fallback).
 [^cx-account]: The alias is ignored. A profile's `codex_profile` selects a Codex config profile (`$CODEX_HOME/<name>.config.toml`), which is a settings layer, not an account; the account is the one in `CODEX_HOME`, inherited from the environment.
@@ -248,4 +248,5 @@ Before a launch, and after a rate limit, Specular reads the account's remaining 
 [^ag-cost]: The adapter reads token counts from Antigravity CLI's stream and records no cost (the default fallback).
 [^cx-quota]: Specular does not query Codex's quota yet (`codex app-server` reports plan limits); the default fallback applies.
 [^cu-quota]: Off unless `SPECULAR_CURSOR_QUOTA=1` is set. The check reads an undocumented Cursor endpoint with the login from `cursor-agent login`, for the run's model; when the usage cannot be read, for example with `CURSOR_API_KEY`, the run proceeds without the check.
+[^oc-quota]: Specular does not query quota for OpenCode, because the quota depends on the provider OpenCode is configured with; the default fallback applies.
 [^ag-quota]: Specular does not query Antigravity CLI's quota yet (`agy -p /usage` reports it); the default fallback applies.

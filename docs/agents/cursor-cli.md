@@ -81,7 +81,7 @@ The adapter registers no stop hook with Cursor. After the agents of a phase exit
 
 ### Exact resume
 
-Specular records the chat ID from Cursor's stream (every event carries it as `session_id`) and resumes that exact chat with `--resume`, never with `--continue`. Cursor does not reject an unknown chat ID: it silently starts an empty chat under that ID. Before resuming, Specular therefore checks that Cursor still stores the chat (a `meta.json` or `store.db` under `$CURSOR_CONFIG_DIR/chats` or `~/.cursor/chats`), and refuses to resume one that has been removed. If that directory does not exist, the check is skipped. [Matrix row](README.md#row-exact-resume)
+Specular records the chat ID from Cursor's stream (every event carries it as `session_id`) and resumes that exact chat with `--resume`, never with `--continue`. Cursor does not reject an unknown chat ID: it silently starts an empty chat under that ID. Before resuming, Specular therefore checks that Cursor still stores the chat (a `meta.json` or `store.db` under `$CURSOR_CONFIG_DIR/chats`, `$XDG_CONFIG_HOME/cursor/chats` when that exists, or `~/.cursor/chats`), and refuses to resume one that has been removed. If that directory does not exist, the check is skipped. [Matrix row](README.md#row-exact-resume)
 
 ### Native compaction
 
@@ -99,7 +99,7 @@ The final answer is the end of the readable log that the adapter writes from Cur
 
 ### Completion check
 
-The launch succeeds only when Cursor's stream ends with a `result` event whose `subtype` is `success` and whose `is_error` is not set. A stream that ends without a `result` event, or with a failed one, fails the launch even when Cursor exits 0. [Matrix row](README.md#row-completion-check)
+The launch succeeds only when Cursor's stream ends with a `result` event whose `subtype` is `success` or absent and whose `is_error` is not set. A stream that ends without a `result` event, or with a failed one, fails the launch even when Cursor exits 0. [Matrix row](README.md#row-completion-check)
 
 ### Failure reason
 
