@@ -1,6 +1,6 @@
 # Codex
 
-Select Codex with `--agent=codex`, or with `"agent": "codex"` in a profile of a [hybrid agent configuration](../Usage.md#hybrid-agent-configuration). Specular runs the Codex executable `codex`. The adapter checks no CLI version. The support tier and the CLI version last tested are in the [support tiers](README.md#support-tiers).
+Select Codex with `--agent=codex`, or with `"agent": "codex"` in an agent profile of a [hybrid agent configuration](../Usage.md#hybrid-agent-configuration). Specular runs the Codex executable `codex`. The adapter checks no CLI version. The support tier and the CLI version last tested are in the [support tiers](README.md#support-tiers).
 
 Specular runs `codex exec --dangerously-bypass-approvals-and-sandbox --json -` in the step's working directory, with the prompt on standard input, so the agent edits files and runs shell commands without prompting and without Codex's own sandbox. `--output-last-message` writes the agent's final answer to a separate file (see [Final answer capture](#final-answer-capture)). `-c tool_output_token_limit=10000` keeps one large tool result from jumping past the point where Codex compacts its context automatically. The adapter turns Codex's JSON events into the readable log and the event stream.
 
@@ -12,13 +12,13 @@ Install the Codex CLI and log in with it before starting a pipeline. Specular la
 
 ### Model selection
 
-Set the model with `--model`, with `SPECULAR_MODEL` or `CODEX_MODEL`, or with a profile's `model`; the adapter passes it to Codex as `-m`. Without one, the model in Codex's `config.toml` is used. To run a profile on a model from another provider, select a Codex config profile (see [Account selection](#account-selection)) as described in [Use other model providers with Codex](../codex-model-providers.md).
+Set the model with `--model`, with `SPECULAR_MODEL` or `CODEX_MODEL`, or with an agent profile's `model`; the adapter passes it to Codex as `-m`. Without one, the model in Codex's `config.toml` is used. To run an agent profile on a model from another provider, select a Codex config profile (see [Account selection](#account-selection)) as described in [Use other model providers with Codex](../codex-model-providers.md).
 
 The Specular team's observations of Codex with different models are in [Models tested by the Specular team](../Usage.md#models-tested-by-the-specular-team): GPT-6-Astra and GPT-6.1-Sol reliably completed the full workflow. [Matrix row](README.md#row-model-selection)
 
 ### Reasoning effort
 
-Set the effort with `--effort`, with `SPECULAR_EFFORT` or `CODEX_EFFORT`, or with a profile's `effort` (for example `minimal`, `low`, `medium`, `high` or `ultra`); the adapter passes it as `-c model_reasoning_effort=LEVEL`, and `run.json` records it. Without one, the effort in Codex's `config.toml` is used. [Matrix row](README.md#row-reasoning-effort)
+Set the effort with `--effort`, with `SPECULAR_EFFORT` or `CODEX_EFFORT`, or with an agent profile's `effort` (for example `minimal`, `low`, `medium`, `high` or `ultra`); the adapter passes it as `-c model_reasoning_effort=LEVEL`, and `run.json` records it. Without one, the effort in Codex's `config.toml` is used. [Matrix row](README.md#row-reasoning-effort)
 
 ### Turn limit
 
@@ -28,7 +28,7 @@ Set the effort with `--effort`, with `SPECULAR_EFFORT` or `CODEX_EFFORT`, or wit
 
 `--claude-alias` and `CLAUDE_ALIAS` are accepted and ignored. Codex uses the login in `CODEX_HOME`, which the adapter inherits from the environment unchanged.
 
-A profile's `codex_profile` (or `--codex-profile=NAME` on an individual phase command) selects a **Codex config profile**, a settings layer rather than an account: the adapter passes it to Codex as `-p NAME`, and Codex layers `$CODEX_HOME/NAME.config.toml` over `config.toml`. The value must be a name, not a path, and the file must exist: Codex itself falls back to the base configuration when it is missing, which would run the wrong model or provider, so the adapter exits with `Codex profile file not found` instead. Only profiles with `"agent": "codex"` accept the field. A turn's resume state records the config profile, so a turn is resumed only with the same one. A config profile disables [native compaction](#native-compaction). [Matrix row](README.md#row-account-selection)
+An agent profile's `codex_profile` (or `--codex-profile=NAME` on an individual phase command) selects a **Codex config profile**, a settings layer rather than an account: the adapter passes it to Codex as `-p NAME`, and Codex layers `$CODEX_HOME/NAME.config.toml` over `config.toml`. The value must be a name, not a path, and the file must exist: Codex itself falls back to the base configuration when it is missing, which would run the wrong model or provider, so the adapter exits with `Codex profile file not found` instead. Only agent profiles with `"agent": "codex"` accept the field. A turn's resume state records the config profile, so a turn is resumed only with the same one. A config profile disables [native compaction](#native-compaction). [Matrix row](README.md#row-account-selection)
 
 ### System prompt delivery
 

@@ -85,12 +85,12 @@ Each definition ends with the **default fallback**: what Specular does when an a
 
 #### Model selection
 
-The run chooses the agent's model with `--model`, the agent's model environment variable, or a profile's `model` in the agent configuration.
+The run chooses the agent's model with `--model`, the agent's model environment variable, or an agent profile's `model` in the agent configuration.
 *Default fallback:* the agent's own default model is used.
 
 #### Reasoning effort
 
-The run chooses how much the model reasons with `--effort`, the agent's effort environment variable, or a profile's `effort`, and `run.json` records the choice.
+The run chooses how much the model reasons with `--effort`, the agent's effort environment variable, or an agent profile's `effort`, and `run.json` records the choice.
 *Default fallback:* the effort is ignored with a warning on every launch, and `run.json` still records the requested value.
 
 #### Turn limit
@@ -218,13 +218,13 @@ Each launch records its cost in US dollars.
 Before a launch, and after a rate limit, Specular reads the account's remaining quota, waits for the reset when the quota is nearly used, and otherwise proceeds.
 *Default fallback:* no check before launch; after a rate limit (exit 75), Specular prints "No quota reset endpoint for AGENT (reason)" and waits one hour before retrying.
 
-[^cp-effort]: Effort is passed as `--reasoning-effort`, which needs Copilot CLI 1.0.4 or newer. With an older CLI the launch fails instead of ignoring the effort. There is no `COPILOT_EFFORT` variable, so an effort set only in the environment is not used, and `run.json` records no effort unless it came from `--effort`, `SPECULAR_EFFORT` or a profile.
+[^cp-effort]: Effort is passed as `--reasoning-effort`, which needs Copilot CLI 1.0.4 or newer. With an older CLI the launch fails instead of ignoring the effort. There is no `COPILOT_EFFORT` variable, so an effort set only in the environment is not used, and `run.json` records no effort unless it came from `--effort`, `SPECULAR_EFFORT` or an agent profile.
 [^cp-compaction]: Specular records no usage for the compaction itself, so the usage of a launch that included one is marked incomplete. Compaction runs through the Copilot Python SDK, which needs Python 3.11 or newer; without it, the default fallback applies.
-[^cu-effort]: The effort is chosen through the model name, for example `grok-4.7-low`. `--effort`, `CURSOR_EFFORT` and a profile's `effort` are ignored with a warning on every launch, and `run.json` still records them.
+[^cu-effort]: The effort is chosen through the model name, for example `grok-4.7-low`. `--effort`, `CURSOR_EFFORT` and an agent profile's `effort` are ignored with a warning on every launch, and `run.json` still records them.
 [^cc-turns]: The adapter has deprecated `--max-turns`: it is accepted and ignored. The adapter also accepts `--max-budget`, passed to Claude Code as `--max-budget-usd`, but the pipeline never passes it.
 [^cx-turns]: Unlike the default, the adapter requires `--max-turns` and exits when it is missing, then ignores it.
 [^turns-ignored]: `--max-turns` is accepted and ignored without a warning (the default fallback).
-[^cx-account]: The alias is ignored. A profile's `codex_profile` selects a Codex config profile (`$CODEX_HOME/<name>.config.toml`), which is a settings layer, not an account; the account is the one in `CODEX_HOME`, inherited from the environment.
+[^cx-account]: The alias is ignored. An agent profile's `codex_profile` selects a Codex config profile (`$CODEX_HOME/<name>.config.toml`), which is a settings layer, not an account; the account is the one in `CODEX_HOME`, inherited from the environment.
 [^account-ambient]: The alias is ignored without a warning (the default fallback). The agent uses the login in its default configuration directory, or in the one its own environment variable points to.
 [^cx-system]: The rules are passed as Codex `developer_instructions`. When the user's `config.toml` sets its own `developer_instructions`, the adapter leaves it in place with a warning, and the rules reach Codex only through the task prompt.
 [^ag-system]: The rules are placed at the start of the task prompt (the default fallback).

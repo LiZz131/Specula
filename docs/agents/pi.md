@@ -1,6 +1,6 @@
 # Pi
 
-Select Pi with `--agent=pi`, or with `"agent": "pi"` in a profile of a [hybrid agent configuration](../Usage.md#hybrid-agent-configuration). Specular runs the executable `pi`. The adapter makes no version check. The support tier and the CLI version last tested are in the [support tiers](README.md#support-tiers).
+Select Pi with `--agent=pi`, or with `"agent": "pi"` in an agent profile of a [hybrid agent configuration](../Usage.md#hybrid-agent-configuration). Specular runs the executable `pi`. The adapter makes no version check. The support tier and the CLI version last tested are in the [support tiers](README.md#support-tiers).
 
 Specular runs `pi --print --mode json --approve` in the step's working directory, so Pi prints its events as JSON lines and runs tools without asking. The prompt is passed on standard input. For each launch the adapter creates a private temporary directory and sets `TMPDIR` to it for Pi and every process Pi starts; Pi subagents can write their session files there, and the adapter reads their token usage from it before deleting it (see [Token usage](#token-usage)).
 
@@ -12,11 +12,11 @@ Install the Pi CLI so that `pi` is on your `PATH`, and configure the authenticat
 
 ### Model selection
 
-Set the model with `--model`, with `PI_MODEL`, or with a profile's `model`; the adapter passes it to Pi as `--model`. Pi model names use `provider/model` syntax. When none is set, Pi uses its own default model. [Matrix row](README.md#row-model-selection)
+Set the model with `--model`, with `PI_MODEL`, or with an agent profile's `model`; the adapter passes it to Pi as `--model`. Pi model names use `provider/model` syntax. When none is set, Pi uses its own default model. [Matrix row](README.md#row-model-selection)
 
 ### Reasoning effort
 
-Set the effort with `--effort`, with `PI_EFFORT`, or with a profile's `effort`; the adapter passes it to Pi as a thinking level, `--thinking`. The value is interpreted by Pi, and `run.json` records it. [Matrix row](README.md#row-reasoning-effort)
+Set the effort with `--effort`, with `PI_EFFORT`, or with an agent profile's `effort`; the adapter passes it to Pi as a thinking level, `--thinking`. The value is interpreted by Pi, and `run.json` records it. [Matrix row](README.md#row-reasoning-effort)
 
 ### Turn limit
 

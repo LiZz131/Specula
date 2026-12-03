@@ -329,13 +329,13 @@ specular run --agent-config=/abs/path/hybrid-agents.json ...
 
 Unmapped phases use `default_profile`. `repair` inherits `validate`, and reviews inherit the phase they review unless either is mapped explicitly.
 
-Valid phase keys are `analyze`, `specgen`, `harness`, `validate`, `confirm`, `repair`, `classify`, and `review`. With `--orchestration=single-session`, `main` selects the profile of the single session that runs Phases 1-3; `analyze`, `specgen`, `harness`, `validate`, and `repair` must then all resolve to that profile.
+Valid phase keys are `analyze`, `specgen`, `harness`, `validate`, `confirm`, `repair`, `classify`, and `review`. With `--orchestration=single-session`, `main` selects the agent profile of the single session that runs Phases 1-3; `analyze`, `specgen`, `harness`, `validate`, and `repair` must then all resolve to that agent profile.
 
 With `--incremental`, `default_profile` selects the main Agent and `phases.confirm` optionally selects the confirmation Agent. Other phase overrides are not supported. Confirmation uses the one-shot workflow, with up to 4 concurrent tasks by default (`--max-parallel=N`); `--confirm-debate` enables debate, which is off by default. The main Agent waits for confirmation and then continues the same conversation.
 
 `--agent-config` cannot be combined with `--agent`, `--model`, or `--effort`; configured agents use their existing CLI authentication.
 
-To run a `codex` profile on a model from another provider, see [Use other model providers with Codex](codex-model-providers.md).
+To run a `codex` agent profile on a model from another provider, see [Use other model providers with Codex](codex-model-providers.md).
 
 ### Models tested by the Specular team
 
@@ -490,7 +490,7 @@ specular run [options] "name|owner/repository|language|reference"
 |---|---|
 | `--dry-run` | Print the step commands without starting agents |
 | `--agent=NAME` | Select `claude-code`, `codex`, `copilot-cli`, `cursor-cli`, `opencode`, `pi`, or `agy` |
-| `--agent-config=PATH` | Select agent/model profiles by pipeline phase from a JSON file |
+| `--agent-config=PATH` | Select agent profiles by pipeline phase from a JSON file |
 | `--model=NAME` | Override the configured model |
 | `--effort=LEVEL` | Override reasoning effort |
 | `--artifact=PATH` | Set the target source checkout |
@@ -511,7 +511,7 @@ specular run [options] "name|owner/repository|language|reference"
 | `--legacy-confirm` | Use one confirmation agent instead of per-finding agents |
 | `--confirm-first=MODE` | Confirm the code-analysis bug candidates before modeling; `only` stops there, `continue` then runs the full workflow; see [Confirm bugs during code analysis](#confirm-bugs-during-code-analysis) |
 | `--confirm-debate` | Add the adversarial confirmation debate in parallel Phase 4 mode |
-| `--orchestration=MODE` | `phased` (default) runs one agent session per step; `single-session` (experimental) runs analysis through validation and repairs in one agent session per target, with confirmation and classification still in separate sessions. With `--skip-analysis`, the main session starts at spec generation from existing Phase 1 outputs. Single-session runs also pin a short block of hard rules into every prompt and give agents a working-notes area, unless `SPECULAR_RULES` or `SPECULAR_NOTES` is set. `single-session` does not support `--byom`, `--ci-init`, `--confirm-first`, `--findings-from`, `--enable-reviews`, `--no-isolate`, `--skip-specgen`, `--skip-harness`, `--skip-validate`, or an `--agent-config` that routes `analyze`, `specgen`, `harness`, `validate`, or `repair` to a different profile than the main session |
+| `--orchestration=MODE` | `phased` (default) runs one agent session per step; `single-session` (experimental) runs analysis through validation and repairs in one agent session per target, with confirmation and classification still in separate sessions. With `--skip-analysis`, the main session starts at spec generation from existing Phase 1 outputs. Single-session runs also pin a short block of hard rules into every prompt and give agents a working-notes area, unless `SPECULAR_RULES` or `SPECULAR_NOTES` is set. `single-session` does not support `--byom`, `--ci-init`, `--confirm-first`, `--findings-from`, `--enable-reviews`, `--no-isolate`, `--skip-specgen`, `--skip-harness`, `--skip-validate`, or an `--agent-config` that routes `analyze`, `specgen`, `harness`, `validate`, or `repair` to a different agent profile than the main session |
 | `--skip-repair-loop` | Disable the confirmation back-edge repair loop |
 | `--max-repair-rounds=N` | Set the global repair-loop round cap (default `10`; `0` means unlimited) |
 | `--reconfirm-all` | After each repair, confirm every current violation again instead of keeping the verdicts the repair did not change |

@@ -1,6 +1,6 @@
 # Claude Code
 
-Select Claude Code with `--agent=claude-code`, or with `"agent": "claude-code"` in a profile of a [hybrid agent configuration](../Usage.md#hybrid-agent-configuration). It is the default agent when neither is given. Specular runs the Claude Code executable `claude`. The adapter checks no CLI version. The support tier and the CLI version last tested are in the [support tiers](README.md#support-tiers).
+Select Claude Code with `--agent=claude-code`, or with `"agent": "claude-code"` in an agent profile of a [hybrid agent configuration](../Usage.md#hybrid-agent-configuration). It is the default agent when neither is given. Specular runs the Claude Code executable `claude`. The adapter checks no CLI version. The support tier and the CLI version last tested are in the [support tiers](README.md#support-tiers).
 
 Specular runs `claude --print --dangerously-skip-permissions` in the step's working directory, so the agent edits files and runs shell commands without prompting. When Specular records the agent's event stream, or the turn can be resumed, the adapter asks for `--output-format stream-json --verbose` and writes the readable log from the stream; otherwise it asks for `--output-format json`. Before starting Claude Code, the adapter removes the variables that mark a nested Claude Code session (`CLAUDECODE`, `CLAUDE_CODE_SSE_PORT` and `CLAUDE_CODE_ENTRYPOINT`). It also sets `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` unless the variable is already set: headless Claude Code stops background subagents when the main turn ends, so subagents and shell commands are kept in the foreground. Parallel foreground subagents still run at the same time.
 
@@ -12,13 +12,13 @@ Install Claude Code and log in once by running `claude`. Specular launches the i
 
 ### Model selection
 
-Set the model with `--model`, with `SPECULAR_MODEL` or `CLAUDE_MODEL`, or with a profile's `model`; the adapter passes it to Claude Code as `--model`. Without one, Claude Code uses its own default model for the account.
+Set the model with `--model`, with `SPECULAR_MODEL` or `CLAUDE_MODEL`, or with an agent profile's `model`; the adapter passes it to Claude Code as `--model`. Without one, Claude Code uses its own default model for the account.
 
 The Specular team's observations of Claude Code with different models are in [Models tested by the Specular team](../Usage.md#models-tested-by-the-specular-team): Claude Opus 5.5 and Fable 5.2 reliably completed the full workflow; GLM-5.2 completed it with more hallucinations; Kimi 2.7 and DeepSeek V4 need `--confirm-debate` and careful review of the confirmation evidence. [Matrix row](README.md#row-model-selection)
 
 ### Reasoning effort
 
-Set the effort with `--effort`, with `SPECULAR_EFFORT`, or with a profile's `effort` (`low`, `medium`, `high`, `xhigh` or `max`); the adapter passes it to Claude Code as `--effort`, and `run.json` records it. Without one, Claude Code runs at `max`: pipeline runs pass `max` explicitly, so an ambient `CLAUDE_EFFORT` is not used there. The value `default` passes no `--effort`, so Claude Code's own default applies. [Matrix row](README.md#row-reasoning-effort)
+Set the effort with `--effort`, with `SPECULAR_EFFORT`, or with an agent profile's `effort` (`low`, `medium`, `high`, `xhigh` or `max`); the adapter passes it to Claude Code as `--effort`, and `run.json` records it. Without one, Claude Code runs at `max`: pipeline runs pass `max` explicitly, so an ambient `CLAUDE_EFFORT` is not used there. The value `default` passes no `--effort`, so Claude Code's own default applies. [Matrix row](README.md#row-reasoning-effort)
 
 ### Turn limit
 

@@ -16,7 +16,7 @@ Rules:
 
 # <Agent display name>
 
-Select <Agent display name> with `--agent=<agent name>`, or with `"agent": "<agent name>"` in a profile of a [hybrid agent configuration](../Usage.md#hybrid-agent-configuration). Specular runs the executable `<executable>`. <Oldest CLI version the adapter accepts, or the version checks it makes.> The support tier and the CLI version last tested are in the [support tiers](README.md#support-tiers).
+Select <Agent display name> with `--agent=<agent name>`, or with `"agent": "<agent name>"` in an agent profile of a [hybrid agent configuration](../Usage.md#hybrid-agent-configuration). Specular runs the executable `<executable>`. <Oldest CLI version the adapter accepts, or the version checks it makes.> The support tier and the CLI version last tested are in the [support tiers](README.md#support-tiers).
 
 <How Specular runs the agent: the base command line and what each fixed option is for.>
 
