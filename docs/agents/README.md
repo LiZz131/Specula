@@ -15,8 +15,8 @@ Each agent's page describes how its adapter provides each capability (flags, env
 | GitHub Copilot CLI | `copilot-cli` | [GitHub Copilot CLI](copilot-cli.md) |
 | Cursor CLI | `cursor-cli` | [Cursor CLI](cursor-cli.md) |
 | OpenCode | `opencode` | [OpenCode](opencode.md) |
-| Pi | `pi` | — |
-| Antigravity CLI | `agy` | — |
+| Pi | `pi` | [Pi](pi.md) |
+| Antigravity CLI | `agy` | [Antigravity CLI](agy.md) |
 
 ## Support tiers
 
