@@ -73,6 +73,11 @@ class AgentLookup(unittest.TestCase):
             with self.subTest(agent=name):
                 self.assertEqual(spec.traits.config_profile, name == "codex")
 
+    def test_only_codex_writes_a_last_message_file(self) -> None:
+        for name, spec in AGENTS.items():
+            with self.subTest(agent=name):
+                self.assertEqual(spec.traits.last_message_file, name == "codex")
+
     def test_compaction_clients_do_not_import_the_copilot_sdk(self) -> None:
         script = "import sys, specular.native_compaction; print('copilot' in sys.modules)"
         result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)

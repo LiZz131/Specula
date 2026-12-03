@@ -944,6 +944,19 @@ class TestMergeRR(ConfirmCase):
         self.assertIn("does not match finding", C._repair_draft_warning(cfg, f, draft) or "")
 
 
+class TestTurnResultFile(ConfirmCase):
+    def test_only_an_agent_with_a_last_message_file_reads_it(self) -> None:
+        ws = self.seed("T", [])
+        f = self.finding(ws, "T")
+        f.fdir.mkdir(parents=True)
+        (f.fdir / "turn01_worker.log").write_text("answer")
+        (f.fdir / "turn01_worker.last-message.txt").write_text("answer")
+        for adapter, expected in (("codex.sh", "turn01_worker.last-message.txt"), ("pi.sh", "turn01_worker.log")):
+            with self.subTest(adapter=adapter):
+                cfg = self.cfg(ws, "T", adapter=Path("/x") / adapter)
+                self.assertEqual(C._turn_result_file(cfg, f, 1, "worker", "answer").name, expected)
+
+
 class TestValidateCandidates(ConfirmCase):
     def test_valid(self) -> None:
         p = Path(self.tmp) / "c.json"

@@ -19,6 +19,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from specular import stop_gate
+from specular.adapters.agents import AGENTS
 from specular.adapters.utils.claude_usage import invocation_usage
 from specular.adapters.utils.usage import UsageTotals, accumulate_usage
 from specular.context_control import (
@@ -213,7 +214,9 @@ def run(adapter: Path, arguments: list[str]) -> int:
                 return rc
             yielded = request.is_file()
             if yielded:
-                response = log.with_suffix(".last-message.txt") if adapter.stem == "codex" else log
+                spec = AGENTS.get(adapter.stem)
+                writes_last_message = spec is not None and spec.traits.last_message_file
+                response = log.with_suffix(".last-message.txt") if writes_last_message else log
                 expected = f"{YIELD_PREFIX} {env[TOKEN_ENV]}"
                 yielded = response.read_text(errors="replace").strip().splitlines()[-1:] == [expected]
             if not yielded:

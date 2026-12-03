@@ -258,7 +258,9 @@ def _lease_atomic_write(path: Path, value: dict[str, Any]) -> None:
 
 def _turn_result_file(cfg: ConfirmConfig, f: Finding, turn_no: int, role: str, text: str) -> Path:
     log = f.fdir / f"turn{turn_no:02d}_{role}.log"
-    result = log.with_name(f"{log.stem}.last-message.txt") if cfg.adapter.stem == "codex" else log
+    spec = AGENTS.get(cfg.adapter.stem)
+    writes_last_message = spec is not None and spec.traits.last_message_file
+    result = log.with_name(f"{log.stem}.last-message.txt") if writes_last_message else log
     if result.is_file() and result.read_text(errors="replace") == text:
         return result
     # Unit embedders may replace the adapter primitive without creating its

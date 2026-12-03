@@ -54,6 +54,6 @@ SPEC = AgentSpec(
     name="codex",
     model_env="CODEX_MODEL",
     effort_env="CODEX_EFFORT",
-    traits=AgentTraits(native_compaction=True, config_profile=True),
+    traits=AgentTraits(native_compaction=True, config_profile=True, last_message_file=True),
     compact=compact,
 )

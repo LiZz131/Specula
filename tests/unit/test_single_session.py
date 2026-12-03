@@ -942,6 +942,28 @@ def test_incremental_ordinary_ending_is_still_not_a_handoff(monkeypatch: pytest.
     assert not (work / control.CONFIRMATION_REQUEST).exists()
 
 
+@pytest.mark.parametrize(("agent", "yields"), [("codex", True), ("pi", False)])
+def test_runner_reads_the_yield_from_the_last_message_file_only_where_the_agent_writes_one(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, agent: str, yields: bool
+) -> None:
+    work = configure_request(monkeypatch, tmp_path, phase="incremental")
+    monkeypatch.setattr(runner, "ROOT", tmp_path)
+    adapter = fake_adapter(
+        tmp_path,
+        agent,
+        "if resume.exists():\n"
+        " respond('SPECULAR_INCREMENTAL_COMPLETE run')\n"
+        "else:\n"
+        f" resume.write_text(json.dumps({{'adapter':{agent!r},'session_id':'native-1'}}))\n"
+        " (work/'handoff.md').write_text('next: harness')\n"
+        " request_compaction('handoff.md')\n"
+        " log.write_text('CLI transcript\\n')\n"
+        " log.with_suffix('.last-message.txt').write_text('SPECULAR_CONTEXT_YIELD '+os.environ['SPECULAR_CONTEXT_TOKEN']+'\\n')\n",
+    )
+    assert runner.run(adapter, runner_args(work)) == 0
+    assert bool(list(work.glob(".context-control/invocation-*/1/request.json"))) == yields
+
+
 def strip_rules(text: str) -> str:
     assert text.count(rules.RULES_TITLE) == 1, text[:200]
     assert text.startswith(rules.RULES_TITLE)
