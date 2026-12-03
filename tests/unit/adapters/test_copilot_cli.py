@@ -737,6 +737,28 @@ class CopilotAdapter(AdapterCase):
         )
         self.assertEqual(r["returncode"], 9, r["stderr"])
 
+    def test_auth_failure_is_an_ordinary_cli_failure(self) -> None:
+        # Copilot CLI has no distinct auth-failure status: a rejected login is
+        # neither retried nor resumed, and the CLI's own status is kept.
+        message = "Authentication failed. Run 'copilot login' to sign in again."
+        session_error = {
+            "type": "session.error",
+            "data": {"errorType": "authentication", "message": message, "statusCode": 401},
+        }
+        for streaming in (False, True):
+            with self.subTest(streaming=streaming):
+                base = self.sandbox()
+                env_extra = {"ADAPTER_EXIT_CODE": "1", "COPILOT_HELP_TEXT": self.DEFAULT_HELP}
+                fixture = f"Error: {message}\n"
+                if streaming:
+                    env_extra["SPECULAR_ACTIVITY_LOG"] = str(base / "out.activity.jsonl")
+                    env_extra["COPILOT_HELP_TEXT"] = "--autopilot\n--output-format\n--stream"
+                    fixture = json.dumps(session_error)
+                r = self.run_adapter(
+                    self.CMD, self.base_flags(base), fake_name="copilot", fixture_text=fixture, env_extra=env_extra
+                )
+                self.assertEqual(r["returncode"], 1, r["stderr"])
+
     def test_policy_session_error_overrides_native_failure(self) -> None:
         base = self.sandbox()
         activity = base / "out.activity.jsonl"

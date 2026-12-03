@@ -1328,6 +1328,26 @@ class CodexAdapter(AdapterCase):
         )
         self.assertEqual(r["returncode"], 9, r["stderr"])
 
+    def test_auth_failure_is_an_ordinary_cli_failure(self) -> None:
+        # Codex has no distinct auth-failure status: a rejected login is neither
+        # retried nor resumed, and the CLI's own status is kept.
+        fixture = json.dumps(
+            {
+                "type": "turn.failed",
+                "error": {"message": "unexpected status 401 Unauthorized: Missing bearer authentication in header"},
+            }
+        )
+        for streaming in (False, True):
+            with self.subTest(streaming=streaming):
+                base = self.sandbox()
+                env_extra = {"ADAPTER_EXIT_CODE": "1"}
+                if streaming:
+                    env_extra["SPECULAR_ACTIVITY_LOG"] = str(base / "out.activity.jsonl")
+                r = self.run_adapter(
+                    self.CMD, self.base_flags(base), fake_name="codex", fixture_text=fixture, env_extra=env_extra
+                )
+                self.assertEqual(r["returncode"], 1, r["stderr"])
+
     @unittest.skipUnless(Path("/proc").is_dir(), "requires procfs")
     def test_usage_write_failure_preserves_cli_status(self) -> None:
         for cli_rc, expected in (("0", 1), ("9", 9), ("75", 75)):
