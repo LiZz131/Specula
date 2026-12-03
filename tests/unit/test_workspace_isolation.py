@@ -1030,6 +1030,17 @@ class TestRunMetaAndAttach(EnvIsolatedCase):
                 self.assertIsNone(meta["model"])
                 self.assertIsNone(meta["effort"])
 
+    def test_meta_records_claude_default_effort_sentinel_as_null(self) -> None:
+        # Only Claude Code treats "default" as "pass no effort"; Codex records it as given.
+        for agent, expected in (("claude-code", None), ("codex", "default")):
+            with self.subTest(agent=agent):
+                os.environ.pop("SPECULAR_RUN_DIR", None)
+                argv = [f"--agent={agent}", "--effort=default", "foo|o/r|Go|ref"]
+                p = self._pipeline(argv, self.tmp())
+                assert p.run_dir is not None
+                meta = json.loads((p.run_dir / "run.json").read_text())
+                self.assertEqual(meta["effort"], expected)
+
     def test_meta_records_explicit_resets_as_null(self) -> None:
         root = self.tmp()
         os.environ["SPECULAR_MODEL"] = "env-model"
