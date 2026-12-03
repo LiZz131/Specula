@@ -1,6 +1,6 @@
 # GitHub Copilot CLI
 
-Select GitHub Copilot CLI with `--agent=copilot-cli`, or with `"agent": "copilot-cli"` in a profile of a [hybrid agent configuration](../Usage.md#hybrid-agent-configuration). Specular runs the executable `copilot`. The adapter checks for features by reading `copilot --help` rather than by parsing the version: it fails before launching when the CLI does not list `--autopilot`. Every Specular launch passes a resume state, so the CLI must also list `--output-format`, `--resume` and `--session-id` (Copilot CLI 1.0.51 or newer); see [Exact resume](#exact-resume). The support tier and the CLI version last tested are in the [support tiers](README.md#support-tiers).
+Select GitHub Copilot CLI with `--agent=copilot-cli`, or with `"agent": "copilot-cli"` in a profile of a [hybrid agent configuration](../Usage.md#hybrid-agent-configuration). Specular runs the executable `copilot`. The adapter checks for options by reading `copilot --help` rather than by parsing the version: it fails before launching when the CLI does not list `--autopilot`. Every Specular launch passes a resume state, so the CLI must also list `--output-format`, `--resume` and `--session-id` (Copilot CLI 1.0.51 or newer); see [Exact resume](#exact-resume). The support tier and the CLI version last tested are in the [support tiers](README.md#support-tiers).
 
 Specular runs `copilot -p <prompt> --allow-all --autopilot --silent --output-format json --stream on` in the step's working directory. `--allow-all` lets the agent run tools without prompting, `--autopilot` lets it continue on its own until the task is done, and `--silent` keeps the version-specific statistics footer out of the output. `--stream on` is added only when the CLI lists it.
 
@@ -80,7 +80,7 @@ Copilot CLI has no stop-hook mechanism, and the adapter registers none. After th
 
 ### Exact resume
 
-Specular records the session ID from Copilot's JSON stream: the `sessionId` of the `session.start` event, or the top-level `sessionId` of the final `result` event, because Copilot may start streaming after the session has been created. It resumes that exact session with `--resume <ID>`. The adapter refuses a saved ID that is not a full UUID, and never resumes with `--session-id`, which would create an empty session under a stale ID; `--resume` with a full UUID fails when no stored session matches. A saved session is not resumed from another directory or with another model or effort. [Matrix row](README.md#row-exact-resume)
+Specular records the session ID from Copilot's JSON stream: the `sessionId` of the `session.start` event, or the top-level `sessionId` of the final `result` event, because Copilot may start streaming after the session has been created. It resumes that exact session with `--resume <ID>`. The adapter refuses a saved ID that is not a full UUID, and never resumes with `--session-id`, which would create an empty session under a stale ID; `--resume` with a full UUID fails when no stored session matches. The launch fails instead of resuming when the saved session belongs to another directory, model or effort. [Matrix row](README.md#row-exact-resume)
 
 ### Native compaction
 

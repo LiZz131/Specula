@@ -1,6 +1,6 @@
 # OpenCode
 
-Select OpenCode with `--agent=opencode`, or with `"agent": "opencode"` in a profile of a [hybrid agent configuration](../Usage.md#hybrid-agent-configuration). Specular runs the executable `opencode`. The adapter makes no version check. The support tier and the CLI version last tested are in the [support tiers](README.md#support-tiers).
+Select OpenCode with `--agent=opencode`, or with `"agent": "opencode"` in a profile of a [hybrid agent configuration](../Usage.md#hybrid-agent-configuration). Specular runs the executable `opencode`. The adapter checks no version; it reads `opencode run --help` only for the option described below. The support tier and the CLI version last tested are in the [support tiers](README.md#support-tiers).
 
 Specular runs `opencode run --format=json --thinking --dangerously-skip-permissions` in the step's working directory and passes the prompt on standard input. OpenCode rejects permission prompts in non-interactive runs unless `--dangerously-skip-permissions` is given. In single-session and incremental runs, the adapter reads `opencode run --help` and uses `--auto` instead when the CLI lists it, because newer OpenCode releases renamed the option. The adapter also sets `OPENCODE_FAKE_VCS=git`, and adds the Specular checkout, the target repository and the work directory to OpenCode's `external_directory` permission (through `OPENCODE_PERMISSION`), so the agent can read and write them without asking. Rules of your own in `OPENCODE_PERMISSION` are kept: a later rule for a specific path that asks or denies still applies.
 
@@ -38,7 +38,7 @@ The prompt is passed on standard input, so its size is not limited by the comman
 
 ### Agent sandbox
 
-The adapter does not run OpenCode in Specular's sandbox. With `SPECULAR_SANDBOX=on`, the pipeline and each phase print a warning that OpenCode does not support the sandbox, and OpenCode runs without it. [Matrix row](README.md#row-agent-sandbox)
+The adapter does not run OpenCode in Specular's sandbox. With `SPECULAR_SANDBOX=on`, the pipeline and each phase print a warning, and OpenCode runs without the sandbox. [Matrix row](README.md#row-agent-sandbox)
 
 ### Setup-time skills and MCP
 
@@ -62,7 +62,7 @@ The adapter registers no stop hook with OpenCode. After the agents of a phase ex
 
 ### Exact resume
 
-Specular records the session ID from OpenCode's stream (the `sessionID` of its events) and resumes that exact session with `--session <ID>`, never with `--continue`, whose "latest session" is unsafe when runs share a directory. A saved session is not resumed from another directory or with another model or effort. The adapter does not check that OpenCode still stores the session. [Matrix row](README.md#row-exact-resume)
+Specular records the session ID from OpenCode's stream (the `sessionID` of its events) and resumes that exact session with `--session <ID>`, never with `--continue`, whose "latest session" is unsafe when runs share a directory. The launch fails instead of resuming when the saved session belongs to another directory, model or effort. The adapter does not check that OpenCode still stores the session. [Matrix row](README.md#row-exact-resume)
 
 ### Native compaction
 
@@ -84,7 +84,7 @@ The launch succeeds only when OpenCode's stream ends with a `step_finish` event 
 
 ### Failure reason
 
-When OpenCode exits with a non-zero status, the phase failure shows `opencode adapter: CLI exited with status N:` followed by OpenCode's error: the text of its `error` event, or else the last line OpenCode printed after its final JSON event. When the full text is longer, the line names the phase log that keeps it. [Matrix row](README.md#row-failure-reason)
+When OpenCode exits with a non-zero status, the phase failure shows `opencode adapter: CLI exited with status N:` followed by the last line OpenCode printed after its final JSON event, or else Specular's note on how the stream ended (for example `final OpenCode step_finish reason was ...; expected stop`). The text of OpenCode's `error` events is not used here; it is in the phase log. When the full text is longer, the line names the phase log that keeps it. [Matrix row](README.md#row-failure-reason)
 
 ### Rate-limit detection
 
@@ -100,7 +100,7 @@ Temporary provider failures, including an unreachable API, are read from OpenCod
 
 ### Credential refresh
 
-The adapter does not recognize a failed credential refresh. An exit status of 72 from OpenCode becomes 1, an ordinary failure. If the provider login has expired, authenticate again in OpenCode. [Matrix row](README.md#row-credential-refresh)
+The adapter does not recognize a failed credential refresh. An exit status of 72 (or 74) from OpenCode becomes 1, an ordinary failure. If the provider login has expired, authenticate again in OpenCode. [Matrix row](README.md#row-credential-refresh)
 
 ## Accounting
 
