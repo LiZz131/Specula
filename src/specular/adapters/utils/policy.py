@@ -7,16 +7,11 @@ import re
 from collections.abc import Mapping
 from pathlib import Path
 
+# Re-exported for existing importers.
+from .contract import PLAIN_POLICY_DIAGNOSTIC_RC as PLAIN_POLICY_DIAGNOSTIC_RC
+from .contract import POLICY_BLOCKED_RC as POLICY_BLOCKED_RC
 from .transient import looks_transient
 
-# Dedicated adapter outcome consumed by the common phase runner. Keep it
-# distinct from quota's EX_TEMPFAIL (75): a policy block needs a changed
-# request immediately, not backoff followed by a replay.
-POLICY_BLOCKED_RC = 76
-# Internal event-stream outcome: a final out-of-band diagnostic looks like a
-# policy block, but the wrapper must still confirm that the CLI itself failed.
-# Adapters normalize this to POLICY_BLOCKED_RC; the phase runner never sees it.
-PLAIN_POLICY_DIAGNOSTIC_RC = 77
 _FAILED_LOG_SCAN_BYTES = 256 * 1024
 
 _POLICY_CODES = {

@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, TextIO, cast
 
+from .contract import RATE_LIMIT_RC, RESUME_STATE_FAILURE_RC
 from .policy import (
     PLAIN_POLICY_DIAGNOSTIC_RC,
     POLICY_BLOCKED_RC,
@@ -26,7 +27,7 @@ from .policy import (
     looks_policy_blocked,
     refusal_policy_block,
 )
-from .resume import RESUME_STATE_FAILURE_RC, ResumeStateError, capture_session_id
+from .resume import ResumeStateError, capture_session_id
 from .text import SUMMARY_LIMIT, readable, readable_fragment, summary, tool_summary
 from .transient import (
     PLAIN_TRANSIENT_DIAGNOSTIC_RC,
@@ -1332,7 +1333,7 @@ def main(argv: list[str]) -> int:
             f"adapter event stream rate limited: {summary(status.rate_limit_error, None)}",
             file=sys.stderr,
         )
-        return 75
+        return RATE_LIMIT_RC
     if status.policy_block_error is not None:
         print(
             f"adapter event stream policy blocked: {summary(status.policy_block_error, None)}",

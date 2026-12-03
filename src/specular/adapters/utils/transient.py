@@ -12,15 +12,11 @@ import json
 import re
 from pathlib import Path
 
-TRANSIENT_FAILURE_RC = 74
-# A failed OAuth credential refresh. Sessions that share one login can race on
-# the rotating refresh token; the loser fails although the next attempt reads
-# the winner's fresh credentials. A login that is genuinely dead fails the same
-# way, so the phase runner resumes this status only a few times.
-AUTH_REFRESH_FAILURE_RC = 72
-# Like policy's plain-diagnostic code, this is private to an adapter wrapper.
-# The wrapper may normalize it only after confirming that the native CLI failed.
-PLAIN_TRANSIENT_DIAGNOSTIC_RC = 78
+# Re-exported for existing importers.
+from .contract import AUTH_REFRESH_FAILURE_RC as AUTH_REFRESH_FAILURE_RC
+from .contract import PLAIN_TRANSIENT_DIAGNOSTIC_RC as PLAIN_TRANSIENT_DIAGNOSTIC_RC
+from .contract import TRANSIENT_FAILURE_RC as TRANSIENT_FAILURE_RC
+
 _FAILED_LOG_SCAN_BYTES = 256 * 1024
 
 _TRANSIENT_CODES = {

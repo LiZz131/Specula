@@ -46,6 +46,7 @@ from typing import Any
 from specular import brief as modeling_brief
 from specular import confirm_first, persistent_findings, quota, resumelib
 from specular.adapters.agents import AGENTS
+from specular.adapters.utils.contract import RATE_LIMIT_RC
 from specular.notes import worker_notes_identity, worker_notes_section
 from specular.phaselib import (
     DEFAULT_POLICY_RETRIES,
@@ -964,7 +965,7 @@ def run_turn(
         manual_prompt_extra=cfg.resume_prompt_extra,
         resume_from=resume_from,
     )
-    if rc == 75:
+    if rc == RATE_LIMIT_RC:
         raise RateLimited(f"{f.id} turn {turn_no} {role}")
     if rc != 0:
         raise ConfirmationFailed(f"{f.id} turn {turn_no} {role}: adapter exited {rc}")
@@ -3966,7 +3967,7 @@ def _run_consolidate_agent(
     except BaseException:
         cfg.clear_policy_states(("consolidate",))
         raise
-    if rc == 75:
+    if rc == RATE_LIMIT_RC:
         raise RateLimited(f"{cfg.name} consolidate")
     cfg.clear_policy_states(("consolidate",))
     if rc != 0:
