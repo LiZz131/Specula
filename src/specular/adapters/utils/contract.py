@@ -1,7 +1,7 @@
 """Adapter exit codes: the contract between adapters and the phase runner.
 
-Each code is defined here once. ``scripts/launch/adapters/codex.sh`` and
-``copilot-cli.sh`` keep shell copies until they are ported to Python.
+Each code is defined here once. ``scripts/launch/adapters/copilot-cli.sh``
+keeps shell copies until it is ported to Python.
 """
 
 from __future__ import annotations
