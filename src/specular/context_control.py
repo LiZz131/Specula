@@ -131,7 +131,11 @@ def _request(action: str, handoff_path: str | None = None) -> dict[str, str]:
         raise ValueError("The CI context controller is no longer available.")
     write_json(request, document)
     yield_instruction = f"end this turn with exactly: {YIELD_PREFIX} {token}"
-    if os.environ.get("SPECULAR_CONTEXT_AGENT") == "copilot-cli":
+    # Imported here: the TLC task worker imports this module without the registry.
+    from specular.adapters.agents import AGENTS
+
+    spec = AGENTS.get(os.environ.get("SPECULAR_CONTEXT_AGENT", ""))
+    if spec is not None and spec.traits.task_complete_yield:
         yield_instruction = (
             f"call the native task_complete tool with summary exactly '{YIELD_PREFIX} {token}'. "
             "This completes only this internal invocation so autopilot stops; the controller will resume the CI task."

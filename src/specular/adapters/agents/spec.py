@@ -48,6 +48,17 @@ class AgentTraits:
     # The adapter installs Specular's Stop hook, which runs ``stop_gate.py``
     # when the agent tries to end its turn (``AgentSpec.stop_gate_subcommand``).
     stop_hook: bool = False
+    # The adapter runs the agent in Specular's sandbox when ``SPECULAR_SANDBOX=on``.
+    sandbox: bool = False
+    # The agent ends a context-control invocation by calling its native
+    # ``task_complete`` tool, not by ending its turn with the yield line.
+    task_complete_yield: bool = False
+    # The agent's MCP config takes the TLC server entry from
+    # ``SPECULAR_TLC_TOOL_JSON`` (which adds ``tools`` and ``timeout``) instead
+    # of the ``SPECULAR_TLC_TOOL_CONFIG`` file.
+    tlc_tool_json: bool = False
+    # The adapter runs under a Claude Code account alias (``--claude-alias``).
+    account_alias: bool = False
 
 
 @dataclass(frozen=True)

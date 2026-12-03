@@ -10,6 +10,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import cast
 
+from specular.adapters.agents import AGENTS
+
 PHASES = frozenset(
     {
         "analyze",
@@ -160,7 +162,7 @@ def load_agent_routing(path: Path) -> AgentRouting:
             raise AgentConfigError(f"profile '{name}' field 'agent' must be a non-empty string")
         codex_profile = _optional_string(profile, "codex_profile", name)
         if codex_profile is not None:
-            if agent != "codex":
+            if (spec := AGENTS.get(agent)) is None or not spec.traits.config_profile:
                 raise AgentConfigError(f"profile '{name}' field 'codex_profile' requires agent 'codex'")
             codex_profile_error = codex_profile_name_error(codex_profile)
             if codex_profile_error is not None:

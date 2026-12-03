@@ -59,9 +59,10 @@ def tool_environment(
     # Native MCP servers may be launched with a restricted inherited environment.
     config = mcp_config(python, ROOT / "tools/context_control/mcp_server.py", env)
     if env.get("SPECULAR_TLC_TOOL_CONFIG"):
+        spec = AGENTS.get(agent)
         tlc_config = (
             json.loads(env["SPECULAR_TLC_TOOL_JSON"])
-            if agent == "copilot-cli"
+            if spec is not None and spec.traits.tlc_tool_json
             else json.loads(Path(env["SPECULAR_TLC_TOOL_CONFIG"]).read_text())
         )
         config["mcpServers"].update(tlc_config["mcpServers"])
