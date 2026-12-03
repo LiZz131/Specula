@@ -1326,6 +1326,15 @@ def main(argv: list[str]) -> int:
             # must not turn an otherwise successful native agent run into a
             # failure; resume-state persistence remains fail-closed above.
             print(f"adapter event stream warning: session ID file {session_id_path}: {exc}", file=sys.stderr)
+    return stream_exit_status(status)
+
+
+def stream_exit_status(status: StreamStatus) -> int:
+    """The stream's own exit status, before a wrapper merges it with the CLI's.
+
+    The plain-diagnostic and resume-state statuses are private to the wrapper,
+    which normalizes them; see ``utils/contract.py``.
+    """
     if not status.resume_ok:
         return RESUME_STATE_FAILURE_RC
     if status.rate_limit_error is not None:

@@ -558,7 +558,7 @@ def main(argv: list[str]) -> int:
     if len(argv) == 3 and argv[0] == "accept":
         return _accept_main(argv[1], argv[2])
     if len(argv) == 2 and argv[0] == "reset":
-        # for adapters that are shell scripts (codex.sh) and cannot import this
+        # for adapters run by path (codex.py, claude_code.py) that cannot import this
         reset_state(Path(argv[1]))
         return 0
     print(

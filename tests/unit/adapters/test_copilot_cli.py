@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
+import signal
 import sqlite3
 import subprocess
 import sys
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
+from . import harness
 from .harness import (
     COPILOT_SH,
     REPO_ROOT,
@@ -1294,3 +1299,217 @@ class CopilotAdapter(AdapterCase):
         r = self.invoke(["--help"])
         self.assertEqual(r["returncode"], 0)
         self.assertIn("Adapter: copilot-cli", r["stdout"])
+
+    def test_help_text_is_the_header_block(self) -> None:
+        r = self.invoke(["--help"])
+        self.assertEqual(r["returncode"], 0)
+        self.assertTrue(r["stdout"].startswith("Adapter: copilot-cli\nCapabilities: model-select, effort-select,"))
+        self.assertIn("\nstop-gate: NOT supported", r["stdout"])
+        self.assertIn("\n\nUnified interface for invoking GitHub Copilot CLI.\n\nUsage:\n", r["stdout"])
+        self.assertIn('\nOptions:\n  --prompt "..."         Task prompt', r["stdout"])
+        self.assertTrue(r["stdout"].endswith("\n  --help                 Show this help\n\n"))
+
+    def test_options_are_read_in_order(self) -> None:
+        base = self.sandbox()
+        unknown_first = self.invoke(["--bogus", "--help"])
+        self.assertEqual(unknown_first["returncode"], 1)
+        self.assertIn("copilot-cli adapter: unknown option: --bogus", unknown_first["stderr"])
+        help_first = self.invoke(["--help", "--bogus"])
+        self.assertEqual(help_first["returncode"], 0)
+        last_wins = self.invoke([*self.base_flags(base), "--model=first", "--model=second"])
+        self.assertEqual(last_wins["argv"][last_wins["argv"].index("--model") + 1], "second")
+
+    def test_prompt_file_loses_trailing_newlines(self) -> None:
+        base = self.sandbox()
+        r = self.invoke([self.with_prompt_file(base, "the prompt\n\n\n"), f"--log={base}/out.log"])
+        self.assertEqual(r["returncode"], 0, r["stderr"])
+        self.assertEqual(r["argv"][:2], ["-p", "the prompt"])
+
+    def test_prompt_limit_counts_bytes(self) -> None:
+        base = self.sandbox()
+        accepted = self.invoke([self.with_prompt_file(base, "é" * 62000), f"--log={base}/out.log"])
+        self.assertEqual(accepted["returncode"], 0, accepted["stderr"])
+        rejected = self.invoke([self.with_prompt_file(base, "é" * 62001), f"--log={base}/out.log"])
+        self.assertEqual(rejected["returncode"], 1)
+        self.assertIn("copilot-cli adapter: prompt is 124002 bytes, over the ~124000-byte limit", rejected["stderr"])
+
+    def test_missing_cli_fails_the_autopilot_probe(self) -> None:
+        base = self.sandbox()
+        r = self.run_adapter(self.CMD, self.base_flags(base), fake_name="copilot", fixture_text="", with_fake=False)
+        self.assertEqual(r["returncode"], 1)
+        self.assertIn("autonomous execution requires --autopilot", r["stderr"])
+
+    def test_unwritable_plain_log_fails_before_copilot_runs(self) -> None:
+        base = self.sandbox()
+        r = self.invoke([self.with_prompt_file(base), f"--log={base}/missing/out.log"])
+        self.assertEqual(r["returncode"], 1)
+        self.assertEqual(r["argv"], [])
+
+    def test_resume_state_leaves_no_temporary_files(self) -> None:
+        for streaming in (False, True):
+            with self.subTest(streaming=streaming):
+                base = self.sandbox()
+                tmp = base / "tmp"
+                tmp.mkdir()
+                fixture = json.dumps({"type": "result", "sessionId": "12111111-1111-4111-8111-111111111111"})
+                env = {
+                    "COPILOT_HELP_TEXT": "--autopilot\n--output-format\n--stream\n--session-id\n--resume",
+                    "TMPDIR": str(tmp),
+                }
+                if streaming:
+                    env["SPECULAR_ACTIVITY_LOG"] = str(base / "out.activity.jsonl")
+                r = self.run_adapter(
+                    self.CMD,
+                    [*self.base_flags(base), f"--resume-state={base / 'resume.json'}"],
+                    fake_name="copilot",
+                    fixture_text=fixture,
+                    env_extra=env,
+                    run_dir=base,
+                )
+                self.assertEqual(r["returncode"], 0, r["stderr"])
+                self.assertEqual(list(tmp.iterdir()), [])
+
+    def test_resume_state_needs_a_temporary_activity_log(self) -> None:
+        base = self.sandbox()
+        r = self.invoke(
+            [*self.base_flags(base), f"--resume-state={base / 'resume.json'}"],
+            env_extra={
+                "COPILOT_HELP_TEXT": "--autopilot\n--output-format\n--stream\n--session-id\n--resume",
+                "TMPDIR": str(base / "missing"),
+            },
+        )
+        self.assertEqual(r["returncode"], 1)
+        self.assertIn("unable to create temporary activity log for session capture", r["stderr"])
+        self.assertEqual(r["argv"], [])
+
+    # ── Behavior kept on purpose, known bugs included ──
+    # Each known bug has its own issue; these tests change with its fix.
+
+    def test_effort_has_no_environment_fallback(self) -> None:
+        # Known bug #10: Copilot CLI has no effort variable, so only --effort sets the effort.
+        base = self.sandbox()
+        r = self.invoke(
+            self.base_flags(base),
+            env_extra={"COPILOT_HELP_TEXT": "--autopilot\n--reasoning-effort", "COPILOT_EFFORT": "high"},
+        )
+        self.assertEqual(r["returncode"], 0, r["stderr"])
+        self.assertNotIn("--reasoning-effort", r["argv"])
+
+    def test_zero_exit_without_successful_terminal_record_is_success(self) -> None:
+        # Known bug #11: a zero exit counts as success even when no result record arrived.
+        fixtures = {
+            "failed": json.dumps({"type": "session.error", "data": {"message": "fatal"}}),
+            "unfinished": json.dumps({"type": "assistant.message", "data": {"content": "half"}}),
+        }
+        for name, fixture in fixtures.items():
+            for streaming in (False, True):
+                with self.subTest(name=name, streaming=streaming):
+                    base = self.sandbox()
+                    env_extra = {"COPILOT_HELP_TEXT": "--autopilot\n--output-format\n--stream"}
+                    if streaming:
+                        env_extra["SPECULAR_ACTIVITY_LOG"] = str(base / "out.activity.jsonl")
+                    r = self.run_adapter(
+                        self.CMD, self.base_flags(base), fake_name="copilot", fixture_text=fixture, env_extra=env_extra
+                    )
+                    self.assertEqual(r["returncode"], 0, r["stderr"])
+
+    def test_failed_cli_reason_is_not_shown(self) -> None:
+        # Known bug #11: the CLI's own reason stays in the phase log only.
+        base = self.sandbox()
+        r = self.run_adapter(
+            self.CMD,
+            self.base_flags(base),
+            fake_name="copilot",
+            fixture_text=json.dumps({"type": "session.error", "data": {"message": "model not found"}}),
+            env_extra={
+                "SPECULAR_ACTIVITY_LOG": str(base / "out.activity.jsonl"),
+                "COPILOT_HELP_TEXT": "--autopilot\n--output-format\n--stream",
+                "ADAPTER_EXIT_CODE": "9",
+            },
+        )
+        self.assertEqual(r["returncode"], 9)
+        self.assertNotIn("model not found", r["stderr"])
+        self.assertIn("model not found", (base / "out.log").read_text())
+
+    def test_usage_is_the_session_running_total(self) -> None:
+        # Known bugs #22 and #23 build on this: the usage file holds the
+        # session's cumulative total, not this invocation's share.
+        base = self.sandbox()
+        session_id = "13111111-1111-4111-8111-111111111111"
+        self.seed_usage(base, session_id)
+        r = self.run_adapter(
+            self.CMD,
+            self.base_flags(base),
+            fake_name="copilot",
+            fixture_text=json.dumps({"type": "result", "sessionId": session_id, "exitCode": 0}),
+            env_extra={
+                "SPECULAR_ACTIVITY_LOG": str(base / "out.activity.jsonl"),
+                "COPILOT_HELP_TEXT": "--autopilot\n--output-format\n--stream",
+            },
+            run_dir=base,
+        )
+        self.assertEqual(r["returncode"], 0, r["stderr"])
+        self.assertEqual(json.loads((base / "out.usage.json").read_text())["usage_scope"], "session_cumulative")
+
+    def test_provider_keeps_run_lock_after_adapter_exits(self) -> None:
+        for streaming in (False, True):
+            with self.subTest(streaming=streaming):
+                base = self.sandbox()
+                env = {"COPILOT_HELP_TEXT": "--autopilot\n--output-format\n--stream"}
+                if streaming:
+                    env["SPECULAR_ACTIVITY_LOG"] = str(base / "out.activity.jsonl")
+                # The shared helper takes no environment; let these variables through.
+                volatile = tuple(name for name in harness._VOLATILE if name not in env)
+                with mock.patch.object(harness, "_VOLATILE", volatile), mock.patch.dict(os.environ, env):
+                    self.assert_provider_keeps_run_lock(
+                        base,
+                        self.CMD,
+                        self.base_flags(base),
+                        fake_name="copilot",
+                        fixture_text=json.dumps({"type": "result", "exitCode": 0}),
+                    )
+
+    def test_terminated_adapter_removes_its_temporary_files(self) -> None:
+        base = self.sandbox()
+        tmp = base / "tmp"
+        tmp.mkdir()
+        system = base / "rules.md"
+        system.write_text("rules\n")
+        fixture = base / "fixture.txt"
+        fixture.write_text(json.dumps({"type": "result", "exitCode": 0}) + "\n")
+        self._write_fake(base / "bin", "copilot", fixture, record_extra=False)
+        ready = base / "provider.ready"
+        env = {k: v for k, v in os.environ.items() if k not in harness._VOLATILE}
+        env.update(
+            {
+                "HOME": str(base),
+                "PATH": f"{base / 'bin'}:/usr/bin:/bin",
+                "TMPDIR": str(tmp),
+                "COPILOT_HELP_TEXT": "--autopilot\n--output-format\n--stream\n--session-id\n--resume",
+                "ADAPTER_READY_FILE": str(ready),
+                "ADAPTER_WAIT_SECONDS": "30",
+            }
+        )
+        flags = [*self.base_flags(base), f"--system-prompt-file={system}", f"--resume-state={base / 'resume.json'}"]
+        adapter = subprocess.Popen(
+            [*self.CMD, *flags],
+            cwd=base,
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        try:
+            deadline = time.monotonic() + 10
+            while not ready.is_file() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(ready.is_file(), "fake copilot did not become ready")
+            staged = {p.name.split("-")[2] for p in tmp.iterdir()}
+            self.assertLessEqual({"activity", "rules"}, staged)
+            os.kill(adapter.pid, signal.SIGTERM)
+            self.assertEqual(adapter.wait(timeout=10), -signal.SIGTERM)
+            self.assertEqual(list(tmp.iterdir()), [])
+        finally:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(adapter.pid, signal.SIGKILL)
+            adapter.wait(timeout=10)
