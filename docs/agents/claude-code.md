@@ -42,7 +42,7 @@ The prompt is passed on standard input, so its size is not limited by the comman
 
 ### Agent sandbox
 
-With `SPECULAR_SANDBOX=on` (in any letter case), Claude Code and every process it starts run in Specular's sandbox (see [Optional sandbox dependencies](../Usage.md#optional-sandbox-dependencies)). The adapter adds no writable path of its own, so under the default policy Claude Code's configuration directory is read-only. Its session transcripts (`$CLAUDE_CONFIG_DIR/projects`) are then not written, and the turn and tool-use counts in `.usage.json` are not refined from them (see [Token usage](#token-usage)); token counts and cost are unaffected. Add the directory to `SPECULAR_SANDBOX_EXTRA_WRITE` or to `write.allow` in `sandbox.json` to keep them. [Matrix row](README.md#row-agent-sandbox)
+With `SPECULAR_SANDBOX=on` (in any letter case), Claude Code and every process it starts run in Specular's sandbox (see [Optional sandbox dependencies](../Usage.md#optional-sandbox-dependencies)). The adapter adds no writable path of its own, so under the default policy Claude Code's configuration directory is read-only and Claude Code cannot write its session transcripts (`$CLAUDE_CONFIG_DIR/projects`). The launch itself succeeds, but resuming its session fails with `No conversation found with session ID`, so retries, recovery and context control that resume the session fail too. The turn and tool-use counts in `.usage.json` are also not refined (see [Token usage](#token-usage)); token counts and cost are unaffected. Add the directory to `SPECULAR_SANDBOX_EXTRA_WRITE`, for example `SPECULAR_SANDBOX_EXTRA_WRITE=$HOME/.claude/projects`, or to `write.allow` in `sandbox.json`. [Matrix row](README.md#row-agent-sandbox)
 
 ### Setup-time skills and MCP
 
@@ -133,5 +133,5 @@ Before each launch, and after a rate limit, Specular reads the selected account'
 
 - **A zero exit is success.** A launch that exits 0 counts as successful even when Claude Code's stream has no successful final result ([Completion check](#completion-check)).
 - **Turn limit.** `--max-turns` does not bound a Claude Code run ([Turn limit](#turn-limit)).
-- **Sandbox and transcripts.** Under the default sandbox policy, Claude Code cannot write its session transcripts, so turn and tool-use counts are not refined ([Agent sandbox](#agent-sandbox)).
+- **Sandboxed sessions cannot be resumed.** Under the default sandbox policy, Claude Code cannot write its session transcripts, so resuming a session fails; make `$CLAUDE_CONFIG_DIR/projects` writable ([Agent sandbox](#agent-sandbox)).
 - **The alias is Claude Code's only.** `--claude-alias` selects a Claude Code account; other agents in a hybrid configuration ignore it ([Account selection](#account-selection)).

@@ -51,7 +51,7 @@ A footnote on a cell also records an agent whose fallback differs from the capab
 | <a id="row-system-prompt-delivery"></a>[System prompt delivery](#system-prompt-delivery) | ✓ | ◐[^cx-system] | ✓ | ✗ | ✓ | ✓ | …[^ag-system] |
 | <a id="row-prompt-size"></a>[Prompt size](#prompt-size) | ✓ | ✓ | ✗ | ✓ | ✓ | ✓ | ✓ |
 | **[Environment](#environment)** | | | | | | | |
-| <a id="row-agent-sandbox"></a>[Agent sandbox](#agent-sandbox) | ✓ | ◐[^cx-sandbox] | ✓[^cp-sandbox] | ✓ | …[^sandbox-pending] | …[^sandbox-pending] | ✓ |
+| <a id="row-agent-sandbox"></a>[Agent sandbox](#agent-sandbox) | ◐[^cc-sandbox] | ◐[^cx-sandbox] | ✓[^cp-sandbox] | ✓ | …[^sandbox-pending] | …[^sandbox-pending] | ✓ |
 | <a id="row-setup-time-skills-and-mcp"></a>[Setup-time skills and MCP](#setup-time-skills-and-mcp) | ✓ | ✓ | ✓ | ✓ | ◐[^oc-setup] | ◐[^pi-setup] | ✓ |
 | <a id="row-run-scoped-tools"></a>[Run-scoped tools](#run-scoped-tools) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | …[^ag-tools] |
 | <a id="row-skill-references-in-prompts"></a>[Skill references in prompts](#skill-references-in-prompts) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
@@ -70,7 +70,7 @@ A footnote on a cell also records an agent whose fallback differs from the capab
 | <a id="row-transient-recovery"></a>[Transient recovery](#transient-recovery) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | <a id="row-credential-refresh"></a>[Credential refresh](#credential-refresh) | ✓ | …[^cred-pending] | …[^cred-pending] | …[^cred-pending] | …[^cred-pending] | …[^cred-pending] | …[^cred-pending] |
 | **[Accounting](#accounting)** | | | | | | | |
-| <a id="row-token-usage"></a>[Token usage](#token-usage) | ✓ | ◐[^cx-tokens] | ✓ | ✓ | ✓ | ✓ | ✓ |
+| <a id="row-token-usage"></a>[Token usage](#token-usage) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | <a id="row-usage-across-retries"></a>[Usage across retries](#usage-across-retries) | ✓ | ✓ | ✓ | ◐[^retry-partial] | ◐[^retry-partial] | ◐[^retry-partial] | ◐[^retry-partial] |
 | <a id="row-cost"></a>[Cost](#cost) | ✓ | ◐[^cx-cost] | ✓ | ✗ | ✓ | ✓ | …[^ag-cost] |
 | <a id="row-quota-check"></a>[Quota check](#quota-check) | ✓ | …[^cx-quota] | ✗ | ◐[^cu-quota] | …[^oc-quota] | ✗ | …[^ag-quota] |
@@ -227,7 +227,8 @@ Before a launch, and after a rate limit, Specular reads the account's remaining 
 [^account-ambient]: The alias is ignored without a warning (the default fallback). The agent uses the login in its default configuration directory, or in the one its own environment variable points to.
 [^cx-system]: The rules are passed as Codex `developer_instructions`. When the user's `config.toml` sets its own `developer_instructions`, the adapter leaves it in place with a warning, and the rules reach Codex only through the task prompt.
 [^ag-system]: The rules are placed at the start of the task prompt (the default fallback).
-[^cx-sandbox]: The adapter turns the sandbox on only when the value is exactly `on`. With any other spelling, such as `ON`, Codex runs without the sandbox and without the warning, although the rest of Specular reads the value in any letter case.
+[^cc-sandbox]: The adapter makes no part of Claude Code's configuration directory writable, so Claude Code cannot write its session transcripts in the sandbox: resuming a sandboxed session fails with "No conversation found". Add `$CLAUDE_CONFIG_DIR/projects` to `SPECULAR_SANDBOX_EXTRA_WRITE` to resume.
+[^cx-sandbox]: The adapter makes no part of `CODEX_HOME` writable, and under the default policy Codex fails at startup ("Read-only file system"); add `CODEX_HOME` to `SPECULAR_SANDBOX_EXTRA_WRITE`. The adapter also turns the sandbox on only when the value is exactly `on`. With any other spelling, such as `ON`, Codex runs without the sandbox and without the warning, although the rest of Specular reads the value in any letter case.
 [^cp-sandbox]: Unlike the default, the launch fails when the installed Copilot CLI has no `--session-id` (older than 1.0.51). On Linux, sandboxed runs record no token usage until Copilot has run once outside the sandbox.
 [^sandbox-pending]: The adapter does not wrap the agent in the sandbox. The run proceeds without it after a warning (the default fallback).
 [^oc-setup]: `specular setup` installs the skills but registers no MCP servers for OpenCode.
@@ -243,7 +244,6 @@ Before a launch, and after a rate limit, Specular reads the account's remaining 
 [^cp-complete]: A zero exit counts as success even when the stream has no successful `result` record (the default fallback).
 [^reason-pending]: When the CLI fails, the phase failure shows only the exit status; the reason is in the phase log (the default fallback).
 [^cred-pending]: The adapter does not recognize a failed credential refresh, and turns an exit status of 72 from the CLI into 1 (the default fallback).
-[^cx-tokens]: Codex reports no usage in its stream. The adapter reads the thread's token counts with `npx --yes ccusage@20.0.19 codex session`; without `npx`, or when it fails, no token counts are recorded and the resource summary marks the usage as incomplete.
 [^retry-partial]: Each launch records its own usage. When a turn was retried or resumed, only the last attempt is counted and the resource summary marks the usage as incomplete.
 [^cx-cost]: The cost comes from `npx --yes ccusage@20.0.19 codex session`; without `npx`, or when it fails, the cost is left empty. Compactions are not priced.
 [^ag-cost]: The adapter reads token counts from Antigravity CLI's stream and records no cost (the default fallback).

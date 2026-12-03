@@ -42,7 +42,7 @@ The prompt is passed on standard input (`-`), never as one command-line argument
 
 ### Agent sandbox
 
-With `SPECULAR_SANDBOX=on`, Codex and every process it starts run in Specular's sandbox (see [Optional sandbox dependencies](../Usage.md#optional-sandbox-dependencies)); Codex's own sandbox stays bypassed, so there is no second sandbox inside. The adapter checks for exactly `on`: any other spelling, such as `ON`, runs Codex without the sandbox and without a warning, although the rest of Specular reads the value in any letter case and treats the sandbox as on. The adapter adds no writable path of its own, so under the default policy Codex's state directory (`CODEX_HOME`, `~/.codex` by default) is read-only; add it to `SPECULAR_SANDBOX_EXTRA_WRITE` or to `write.allow` in `sandbox.json` to let Codex write there. [Matrix row](README.md#row-agent-sandbox)
+With `SPECULAR_SANDBOX=on`, Codex and every process it starts run in Specular's sandbox (see [Optional sandbox dependencies](../Usage.md#optional-sandbox-dependencies)); Codex's own sandbox stays bypassed, so there is no second sandbox inside. The adapter checks for exactly `on`: any other spelling, such as `ON`, runs Codex without the sandbox and without a warning, although the rest of Specular reads the value in any letter case and treats the sandbox as on. The adapter adds no writable path of its own, so under the default policy Codex's state directory (`CODEX_HOME`, `~/.codex` by default) is read-only, and Codex fails at startup with `failed to initialize in-process app-server client: Read-only file system`; the launch exits 1. Add the directory to `SPECULAR_SANDBOX_EXTRA_WRITE`, for example `SPECULAR_SANDBOX_EXTRA_WRITE=$HOME/.codex`, or to `write.allow` in `sandbox.json`. [Matrix row](README.md#row-agent-sandbox)
 
 ### Setup-time skills and MCP
 
@@ -133,6 +133,7 @@ Specular does not read Codex's quota (`codex app-server` reports the ChatGPT pla
 
 ## Limitations
 
+- **The sandbox needs `CODEX_HOME` writable.** Under the default sandbox policy Codex fails at startup; add `CODEX_HOME` to `SPECULAR_SANDBOX_EXTRA_WRITE` ([Agent sandbox](#agent-sandbox)).
 - **Sandbox switch is case-sensitive.** Only `SPECULAR_SANDBOX=on` puts Codex in the sandbox; `ON` runs it unsandboxed without a warning ([Agent sandbox](#agent-sandbox)).
 - **`--max-turns` is required and ignored.** Calling the adapter directly without it fails; the value never bounds a run ([Turn limit](#turn-limit)).
 - **A zero exit is success, and failures show no reason.** A launch that exits 0 and leaves a final-answer file counts as successful, and a failure shows only the exit status; read the phase log ([Completion check](#completion-check), [Failure reason](#failure-reason)).
