@@ -180,3 +180,29 @@ def test_pi_collects_subagent_results_from_its_records() -> None:
 )
 def test_stream_facts_hold_for_their_agents_only(field: str, agents: set[str]) -> None:
     assert {name for name, spec in AGENTS.items() if getattr(spec.stream, field)} == agents
+
+
+@pytest.mark.parametrize(
+    ("adapter", "lines"),
+    [
+        # Copilot CLI's adapter streams under these alternate names.
+        ("copilot", [b"plain answer\n"]),
+        (
+            "copilot-json",
+            [b'{"type":"session.start","data":{"sessionId":"s1"}}\n', b'{"type":"result","exitCode":0}\n'],
+        ),
+        ("claude", [b'{"type":"result","subtype":"success","result":"done","session_id":"s1"}\n']),
+    ],
+)
+def test_stream_events_reads_an_alternate_name_by_its_agents_rules(
+    adapter: str, lines: list[bytes], tmp_path: Path
+) -> None:
+    # The per-agent lookups in shared stream code accept agent names only, so
+    # stream_events must resolve an alternate name before it reads a line.
+    status = event_stream.stream_events(adapter, tmp_path / "activity.jsonl", tmp_path / "agent.log", iter(lines))
+    assert status.log_ok and status.activity_ok
+    if adapter == "copilot":
+        assert "plain answer" in (tmp_path / "agent.log").read_text(encoding="utf-8")
+    else:
+        assert status.successful_terminal
+        assert status.session_id == "s1"
