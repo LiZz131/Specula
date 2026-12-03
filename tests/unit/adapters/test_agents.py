@@ -158,20 +158,17 @@ class AgentLookup(unittest.TestCase):
 
 
 class NoAgentNameComparisons(unittest.TestCase):
-    """Shared usage code reads the registry instead of comparing agent names."""
+    """Shared code reads the registry instead of comparing agent names."""
 
-    MODULES = (
-        "context_runner.py",
-        "policy_recovery.py",
-        "resource_summary.py",
-        "adapters/utils/usage.py",
-        "adapters/utils/json_cli.py",
-    )
-
-    def test_usage_modules_compare_no_agent_name(self) -> None:
+    def test_only_the_agent_modules_compare_agent_names(self) -> None:
         names = {name for spec in AGENTS.values() for name in (spec.name, *spec.alternate_names)}
-        for module in self.MODULES:
-            tree = ast.parse((ADAPTERS_DIR.parent / module).read_text(encoding="utf-8"))
+        agent_modules = ADAPTERS_DIR / "agents"
+        found = []
+        for path in sorted(ADAPTERS_DIR.parent.rglob("*.py")):
+            if agent_modules in path.parents:
+                continue
+            module = path.relative_to(ADAPTERS_DIR.parent).as_posix()
+            tree = ast.parse(path.read_text(encoding="utf-8"))
             for node in ast.walk(tree):
                 if not isinstance(node, ast.Compare):
                     continue
@@ -181,8 +178,9 @@ class NoAgentNameComparisons(unittest.TestCase):
                     for inner in ast.walk(operand)
                     if isinstance(inner, ast.Constant) and isinstance(inner.value, str)
                 }
-                with self.subTest(module=module, line=node.lineno):
-                    self.assertFalse(literals & names)
+                if literals & names:
+                    found.append(f"{module}:{node.lineno}")
+        self.assertEqual(found, [])
 
 
 class RunByPath(unittest.TestCase):
