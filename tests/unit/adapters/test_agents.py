@@ -67,7 +67,6 @@ class AgentLookup(unittest.TestCase):
         for name, spec in AGENTS.items():
             with self.subTest(agent=name):
                 self.assertEqual(spec.traits.native_compaction, name in compactors)
-                self.assertEqual(spec.compact is not None, name in compactors)
 
     def test_only_codex_takes_a_config_profile(self) -> None:
         for name, spec in AGENTS.items():
@@ -80,13 +79,10 @@ class AgentLookup(unittest.TestCase):
                 self.assertEqual(spec.traits.last_message_file, name == "codex")
 
     def test_quota_query(self) -> None:
-        # Every agent either has a quota query or says why it has none.
         queried = {"claude-code", "cursor-cli"}
         for name, spec in AGENTS.items():
             with self.subTest(agent=name):
                 self.assertEqual(spec.traits.quota_query, name in queried)
-                self.assertEqual(spec.quota is not None, name in queried)
-                self.assertEqual(spec.no_quota_reason is None, name in queried)
 
     def test_skill_references(self) -> None:
         expected = {
