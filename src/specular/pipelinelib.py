@@ -1096,8 +1096,12 @@ class Pipeline:
         if effort is not None and not isinstance(effort, str):
             raise resumelib.ResumeError(f"invalid {label} effort")
         codex_profile = value.get("codex_profile")
+        spec = AGENTS.get(agent)
         if codex_profile is not None and (
-            not isinstance(codex_profile, str) or agent != "codex" or codex_profile_name_error(codex_profile)
+            not isinstance(codex_profile, str)
+            or spec is None
+            or not spec.traits.config_profile
+            or codex_profile_name_error(codex_profile)
         ):
             raise resumelib.ResumeError(f"invalid {label} codex_profile")
         return AgentSelection(agent=agent, model=model, effort=effort, codex_profile=codex_profile)
@@ -4299,7 +4303,8 @@ class Pipeline:
 
     def _selection_text(self, selection: AgentSelection) -> str:
         """An agent with the settings that apply to it; unknown values are left out."""
-        details = [f"claude-alias={self.claude_alias}"] if selection.agent == "claude-code" else []
+        spec = AGENTS.get(selection.agent)
+        details = [f"claude-alias={self.claude_alias}"] if spec is not None and spec.traits.account_alias else []
         for key, value in (
             ("model", selection.model),
             ("effort", selection.effort),

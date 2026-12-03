@@ -753,6 +753,8 @@ def test_incremental_compaction_and_tlc_tools_coexist(
     assert set(servers) == {"specular_context", "specular_tlc"}
     if agent == "copilot-cli":
         assert servers["specular_tlc"]["timeout"] == tasks.CLIENT_TIMEOUT_MS
+    else:
+        assert "timeout" not in servers["specular_tlc"]
 
 
 @pytest.mark.parametrize("retry", [False, True])

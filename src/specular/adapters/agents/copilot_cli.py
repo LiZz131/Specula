@@ -52,7 +52,7 @@ SPEC = AgentSpec(
     alternate_names=("copilot", "copilot-json"),
     plain_stream_names=frozenset({"copilot-cli", "copilot"}),
     model_env="COPILOT_MODEL",
-    traits=AgentTraits(native_compaction=True),
+    traits=AgentTraits(native_compaction=True, sandbox=True, task_complete_yield=True, tlc_tool_json=True),
     compact=compact,
     no_quota_reason="Copilot has no documented query for remaining quota",
 )

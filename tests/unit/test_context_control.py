@@ -210,6 +210,16 @@ def test_accounting_includes_compaction_and_does_not_invent_missing_cost(tmp_pat
     assert json.loads(target.read_text())["usage_complete"] is False
 
 
+@pytest.mark.parametrize("agent", ["", "claude-code", "codex", "copilot", "pi"])
+def test_other_agents_yield_by_ending_the_turn(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, agent: str) -> None:
+    work = configure(monkeypatch, tmp_path)
+    monkeypatch.setenv("SPECULAR_CONTEXT_AGENT", agent)
+    (work / "handoff.md").write_text("Pending")
+    instruction = control.request_compaction("handoff.md")["instruction"]
+    assert "end this turn with exactly: SPECULAR_CONTEXT_YIELD this-invocation" in instruction
+    assert "task_complete" not in instruction
+
+
 def test_copilot_autopilot_yield_uses_successful_native_completion(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

@@ -106,6 +106,27 @@ class AgentLookup(unittest.TestCase):
                 self.assertEqual(spec.traits.stop_hook, name in subcommands)
                 self.assertEqual(spec.stop_gate_subcommand, subcommands.get(name))
 
+    def test_sandbox(self) -> None:
+        sandboxed = {"agy", "claude-code", "codex", "copilot-cli", "cursor-cli"}
+        for name, spec in AGENTS.items():
+            with self.subTest(agent=name):
+                self.assertEqual(spec.traits.sandbox, name in sandboxed)
+
+    def test_only_copilot_yields_with_task_complete(self) -> None:
+        for name, spec in AGENTS.items():
+            with self.subTest(agent=name):
+                self.assertEqual(spec.traits.task_complete_yield, name == "copilot-cli")
+
+    def test_only_copilot_takes_the_tlc_tool_json(self) -> None:
+        for name, spec in AGENTS.items():
+            with self.subTest(agent=name):
+                self.assertEqual(spec.traits.tlc_tool_json, name == "copilot-cli")
+
+    def test_only_claude_code_takes_an_account_alias(self) -> None:
+        for name, spec in AGENTS.items():
+            with self.subTest(agent=name):
+                self.assertEqual(spec.traits.account_alias, name == "claude-code")
+
     def test_compaction_clients_do_not_import_the_copilot_sdk(self) -> None:
         script = "import sys, specular.native_compaction; print('copilot' in sys.modules)"
         result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)

@@ -18,7 +18,7 @@ SPEC = AgentSpec(
     name="cursor-cli",
     model_env="CURSOR_MODEL",
     effort_env="CURSOR_EFFORT",
-    traits=AgentTraits(quota_query=True),
+    traits=AgentTraits(quota_query=True, sandbox=True),
     quota=AgentQuota(
         check=quota_check,
         raw_output_file=".usage-cursor-cli.json",

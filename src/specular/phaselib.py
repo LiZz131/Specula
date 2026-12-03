@@ -2136,7 +2136,7 @@ def _codex_profile_option_error(agent: str, codex_profile: str | None) -> str | 
     """Reject a Codex profile that the selected adapter cannot honor."""
     if codex_profile is None:
         return None
-    if agent != "codex":
+    if (spec := AGENTS.get(agent)) is None or not spec.traits.config_profile:
         return f"--codex-profile requires --agent=codex (got --agent={agent})"
     name_error = codex_profile_name_error(codex_profile)
     if name_error is not None:

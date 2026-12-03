@@ -6,6 +6,11 @@ import os
 import sys
 from collections.abc import Iterable
 
+try:
+    from ..agents import AGENTS
+except ImportError:  # Run by path: ``utils`` is a top-level package beside ``agents``.
+    from agents import AGENTS  # type: ignore[import-not-found, no-redef]
+
 
 def wrap(cmd: list[str], work_dir: str, *, write: Iterable[str] = (), allow_pty: bool = False) -> list[str]:
     """Optionally wrap the agent command in the outer srt sandbox (M1.3).
@@ -46,7 +51,7 @@ def wrap(cmd: list[str], work_dir: str, *, write: Iterable[str] = (), allow_pty:
 
 
 # The agents whose adapter runs them in the sandbox.
-SUPPORTED_AGENTS = ("agy", "claude-code", "codex", "copilot-cli", "cursor-cli")
+SUPPORTED_AGENTS = tuple(sorted(name for name, spec in AGENTS.items() if spec.traits.sandbox))
 
 
 def warn_unsupported(agents: Iterable[str]) -> None:
