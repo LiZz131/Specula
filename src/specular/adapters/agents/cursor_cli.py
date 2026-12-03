@@ -21,9 +21,14 @@ def _error_payload(record: Record) -> object | None:
     return text if isinstance(text, str) and text.strip() else None
 
 
+def _session_id(record: Record) -> object | None:
+    # Every Cursor event carries the chat ID, and `init` is first.
+    return record.get("session_id")
+
+
 SPEC = AgentSpec(
     name="cursor-cli",
     model_env="CURSOR_MODEL",
     effort_env="CURSOR_EFFORT",
-    stream=AgentStream(error_payload=_error_payload),
+    stream=AgentStream(error_payload=_error_payload, session_id=_session_id),
 )

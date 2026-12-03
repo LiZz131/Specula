@@ -337,7 +337,7 @@ def _policy_diagnostic(value: object, depth: int = 0) -> str:
     return ""
 
 
-def _error_stream(adapter_name: str, record: object) -> AgentStream | None:
+def _agent_stream(adapter_name: str, record: object) -> AgentStream | None:
     """The stream of a resolved agent name, when ``record`` is a JSON object."""
     spec = AGENTS.get(adapter_name)
     return spec.stream if spec is not None and isinstance(record, dict) else None
@@ -345,7 +345,7 @@ def _error_stream(adapter_name: str, record: object) -> AgentStream | None:
 
 def _structured_policy_block_error(adapter_name: str, record: object) -> str | None:
     """Classify policy blocks only inside explicit provider-error envelopes."""
-    stream = _error_stream(adapter_name, record)
+    stream = _agent_stream(adapter_name, record)
     if stream is None:
         return None
     record = cast(dict[str, object], record)
@@ -364,7 +364,7 @@ def _structured_policy_block_error(adapter_name: str, record: object) -> str | N
 
 def _structured_rate_limit_error(adapter_name: str, record: object) -> str | None:
     """Return a diagnostic only for an explicit provider-error record."""
-    stream = _error_stream(adapter_name, record)
+    stream = _agent_stream(adapter_name, record)
     if stream is None:
         return None
     payload = stream.error_payload(cast(dict[str, object], record))
@@ -375,7 +375,7 @@ def _structured_rate_limit_error(adapter_name: str, record: object) -> str | Non
 
 def _structured_transient_error(adapter_name: str, record: object) -> str | None:
     """Return a diagnostic only for an explicit failed provider envelope."""
-    stream = _error_stream(adapter_name, record)
+    stream = _agent_stream(adapter_name, record)
     if stream is None:
         return None
     payload = stream.error_payload(cast(dict[str, object], record))
@@ -388,38 +388,10 @@ def _structured_transient_error(adapter_name: str, record: object) -> str | None
 
 def _session_id(adapter_name: str, record: object) -> str | None:
     """Extract only documented, unambiguous native session identifiers."""
-    if not isinstance(record, dict):
+    stream = _agent_stream(adapter_name, record)
+    if stream is None:
         return None
-    value: object | None = None
-    if adapter_name == "claude-code":
-        value = record.get("session_id")
-    elif adapter_name == "codex" and record.get("type") == "thread.started":
-        value = record.get("thread_id")
-    elif adapter_name == "copilot-cli":
-        if record.get("type") == "session.start":
-            data = record.get("data")
-            if isinstance(data, dict):
-                value = data.get("sessionId")
-        elif record.get("type") == "result":
-            # Copilot prompt mode may attach its JSON listener after creating
-            # the session, so session.start is not guaranteed to be observed.
-            # The terminal result always carries the same ID at top level.
-            value = record.get("sessionId")
-    elif adapter_name == "opencode":
-        value = record.get("sessionID")
-    elif adapter_name == "pi" and record.get("type") == "session":
-        value = record.get("id")
-    elif adapter_name == "cursor-cli":
-        # Every Cursor event carries the chat ID, and `init` is first.
-        value = record.get("session_id")
-    elif adapter_name == "agy":
-        value = record.get("conversation_id")
-        if not value:
-            for key in ("result", "step_update"):
-                nested = record.get(key)
-                if isinstance(nested, dict) and nested.get("conversation_id"):
-                    value = nested.get("conversation_id")
-                    break
+    value = stream.session_id(cast(dict[str, object], record))
     return value if isinstance(value, str) and value else None
 
 

@@ -23,9 +23,13 @@ def _error_payload(record: Record) -> object | None:
     return record if record.get("type") == "error" else None
 
 
+def _session_id(record: Record) -> object | None:
+    return record.get("id") if record.get("type") == "session" else None
+
+
 SPEC = AgentSpec(
     name="pi",
     model_env="PI_MODEL",
     effort_env="PI_EFFORT",
-    stream=AgentStream(error_payload=_error_payload),
+    stream=AgentStream(error_payload=_error_payload, session_id=_session_id),
 )

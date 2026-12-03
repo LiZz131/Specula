@@ -54,6 +54,10 @@ def _refusal(record: Record) -> object | None:
     return None
 
 
+def _session_id(record: Record) -> object | None:
+    return record.get("session_id")
+
+
 SPEC = AgentSpec(
     name="claude-code",
     alternate_names=("claude",),
@@ -63,5 +67,10 @@ SPEC = AgentSpec(
     # IDE injects) cannot silently downgrade a pipeline.
     default_effort="max",
     effort_reset="default",
-    stream=AgentStream(error_payload=_error_payload, policy_payload=_policy_payload, refusal=_refusal),
+    stream=AgentStream(
+        error_payload=_error_payload,
+        policy_payload=_policy_payload,
+        refusal=_refusal,
+        session_id=_session_id,
+    ),
 )
