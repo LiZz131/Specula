@@ -67,6 +67,27 @@ class CIOptions(unittest.TestCase):
         self.assertEqual(failures, [("project", 1)])
         self.assertIn("confirmation repair is unfinished", output.getvalue())
 
+    def test_only_an_agent_with_a_last_message_file_reports_completion_there(self) -> None:
+        ws = Workspace(["project"], run_dir=self.root)
+        work = ws.work_dir("project")
+        (work / "spec").mkdir(parents=True)
+        (work / "incremental.log").write_text("CLI transcript\n")
+        (work / "incremental.last-message.txt").write_text(f"SPECULAR_INCREMENTAL_COMPLETE {self.root.name}\n")
+        # The repair snapshot fails the target only after the completion check passed.
+        (work / "spec/.repair-phase3-snapshot.json").write_text("{}")
+        for adapter, reason in (
+            ("codex.sh", "confirmation repair is unfinished"),
+            ("pi.sh", "did not report completion"),
+        ):
+            with self.subTest(adapter=adapter):
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    failures = IncrementalPhase().finalize_outputs(
+                        ws, ["project"], adapter=Path(adapter), dry_run=False
+                    )
+                self.assertEqual(failures, [("project", 1)])
+                self.assertIn(reason, output.getvalue())
+
     def test_phase_options_are_rejected_only_for_incremental_runs(self) -> None:
         for flag in PHASE_FLAGS:
             with self.subTest(flag=flag):

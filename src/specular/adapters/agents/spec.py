@@ -27,6 +27,10 @@ class AgentTraits:
     native_compaction: bool = False
     # The adapter accepts a config profile (``codex_profile``).
     config_profile: bool = False
+    # The adapter writes the agent's final answer to a separate
+    # ``.last-message.txt`` file next to the log; the log holds the CLI
+    # transcript instead.
+    last_message_file: bool = False
 
 
 @dataclass(frozen=True)

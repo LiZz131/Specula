@@ -2241,6 +2241,8 @@ def run_agent_blocking(
     prompt = materialize_skill_refs(prompt, adapter)
     prompt_file.parent.mkdir(parents=True, exist_ok=True)
     last_message_file = _last_message_path(log_file)
+    spec = AGENTS.get(adapter.stem)
+    writes_last_message = spec is not None and spec.traits.last_message_file
     resume_state = _resume_state_path(log_file)
     activity_file = log_file.with_suffix(".activity.jsonl")
     attempt_files = (
@@ -2397,7 +2399,7 @@ def run_agent_blocking(
                 prompt_file.write_text(current_prompt)
                 with contextlib.suppress(OSError):
                     log_file.unlink()
-                if adapter.stem == "codex":
+                if writes_last_message:
                     with contextlib.suppress(OSError):
                         last_message_file.unlink()
 
@@ -2467,7 +2469,7 @@ def run_agent_blocking(
                 # separately. A missing Codex sidecar is an incomplete turn; never
                 # reinterpret the CLI transcript as an assistant answer. Other
                 # adapters' log contract remains result-only.
-                result_file = last_message_file if adapter.stem == "codex" else log_file
+                result_file = last_message_file if writes_last_message else log_file
                 text = result_file.read_text(errors="replace") if result_file.is_file() else ""
                 # Resource runtime is target-level wall time. A Phase 4a target can
                 # have sibling turns running, so only outer target schedulers pause it.

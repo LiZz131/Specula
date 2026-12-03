@@ -6,6 +6,7 @@ import shlex
 from pathlib import Path
 
 from specular import ci_init, ci_result, ci_verdict, stop_gate
+from specular.adapters.agents import AGENTS
 from specular.ci_store import CIError, read_json
 from specular.context_control import CONFIRMATION_REQUEST
 from specular.phaselib import AgentFiles, Phase, Workspace, _last_message_path
@@ -90,7 +91,8 @@ class IncrementalPhase(Phase):
         for name in names:
             work = ws.work_dir(name)
             log = self.agent_files(ws, name)["log"]
-            response = _last_message_path(log) if adapter.stem == "codex" else log
+            spec = AGENTS.get(adapter.stem)
+            response = _last_message_path(log) if spec is not None and spec.traits.last_message_file else log
             try:
                 if not ci_init._regular_file(work, response.name):
                     raise CIError("missing current Agent final response")
