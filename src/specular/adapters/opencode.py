@@ -114,6 +114,23 @@ def _allow_external_directories(env: dict[str, str]) -> None:
     env["OPENCODE_PERMISSION"] = json.dumps(permission, separators=(",", ":"))
 
 
+def _add_mcp_server(env: dict[str, str], name: str, server: dict[str, object]) -> None:
+    """Add ``server`` to the ``mcp`` map of OpenCode's ``OPENCODE_CONFIG_CONTENT``.
+
+    Native content that is not valid JSON, not an object, or whose ``mcp`` is
+    not an object is left untouched for OpenCode to report.
+    """
+    try:
+        config = json.loads(env.get("OPENCODE_CONFIG_CONTENT") or "{}")
+    except json.JSONDecodeError:
+        return
+    servers = config.setdefault("mcp", {}) if isinstance(config, dict) else None
+    if not isinstance(servers, dict):
+        return
+    servers[name] = server
+    env["OPENCODE_CONFIG_CONTENT"] = json.dumps(config)
+
+
 def _stage_system_prompt(env: dict[str, str], system_prompt_file: Path | None) -> Path | None:
     """Expose ``system_prompt_file`` through OpenCode's ``instructions`` config.
 
@@ -197,26 +214,24 @@ def main(argv: list[str]) -> int:
         except (OSError, subprocess.TimeoutExpired):
             pass  # Keep the existing adapter behavior if help is unavailable.
         entry = json.loads(context_config)["mcpServers"]["specular_context"]
-        config = json.loads(child_env.get("OPENCODE_CONFIG_CONTENT") or "{}")
-        config.setdefault("mcp", {})["specular_context"] = {
+        server = {
             "type": "local",
             "command": [entry["command"], *entry["args"]],
             "environment": entry["env"],
             "enabled": True,
         }
-        child_env["OPENCODE_CONFIG_CONTENT"] = json.dumps(config)
+        _add_mcp_server(child_env, "specular_context", server)
     child_env["OPENCODE_FAKE_VCS"] = "git"
     if child_env.get("SPECULAR_TLC_TOOL_JSON"):
         entry = json.loads(child_env["SPECULAR_TLC_TOOL_JSON"])["mcpServers"]["specular_tlc"]
-        config = json.loads(child_env.get("OPENCODE_CONFIG_CONTENT") or "{}")
-        config.setdefault("mcp", {})["specular_tlc"] = {
+        server = {
             "type": "local",
             "command": [entry["command"], *entry["args"]],
             "environment": entry["env"],
             "enabled": True,
             "timeout": entry["timeout"],
         }
-        child_env["OPENCODE_CONFIG_CONTENT"] = json.dumps(config)
+        _add_mcp_server(child_env, "specular_tlc", server)
     _allow_external_directories(child_env)
     staged: Path | None = None
     try:

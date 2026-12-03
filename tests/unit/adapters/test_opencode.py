@@ -299,6 +299,44 @@ class OpenCodeAdapter(AdapterCase):
         self.assertEqual(result["opencode_config"], config_text)
         self.assertIn("external_directory", json.loads(result["opencode_permission"]))
 
+    @staticmethod
+    def _mcp_env() -> dict[str, str]:
+        server = {"command": "python3", "args": ["-m", "server"], "env": {"K": "V"}}
+        return {
+            "SPECULAR_PHASE": "main",
+            "SPECULAR_CONTEXT_MCP_JSON": json.dumps({"mcpServers": {"specular_context": server}}),
+            "SPECULAR_TLC_TOOL_JSON": json.dumps({"mcpServers": {"specular_tlc": {**server, "timeout": 60000}}}),
+        }
+
+    def test_specular_mcp_servers_are_added_to_native_config_content(self) -> None:
+        mine = {"mine": {"type": "remote", "url": "https://example.test"}}
+        for native in ({"theme": "dark"}, {"theme": "dark", "mcp": mine}):
+            with self.subTest(native=native):
+                base = self.sandbox()
+                result = self.invoke(
+                    self.base_flags(base),
+                    env_extra={**self._mcp_env(), "OPENCODE_CONFIG_CONTENT": json.dumps(native)},
+                )
+
+                self.assertEqual(result["returncode"], 0, result["stderr"])
+                config = json.loads(result["opencode_config"])
+                self.assertEqual(config["theme"], "dark")
+                self.assertEqual(set(config["mcp"]), {*native.get("mcp", {}), "specular_context", "specular_tlc"})
+                self.assertEqual(config["mcp"]["specular_tlc"]["command"], ["python3", "-m", "server"])
+                self.assertEqual(config["mcp"]["specular_tlc"]["timeout"], 60000)
+
+    def test_unusable_native_config_content_is_left_for_opencode_to_report(self) -> None:
+        for content in ("{not json", "[]", '{"mcp": "none"}'):
+            with self.subTest(content=content):
+                base = self.sandbox()
+                result = self.invoke(
+                    self.base_flags(base),
+                    env_extra={**self._mcp_env(), "OPENCODE_CONFIG_CONTENT": content},
+                )
+
+                self.assertEqual(result["returncode"], 0, result["stderr"])
+                self.assertEqual(result["opencode_config"], content)
+
     def test_native_permission_override_is_preserved(self) -> None:
         base = self.sandbox()
         result = self.invoke(
