@@ -5,11 +5,13 @@ copy this file to ``<module>.py`` in this package, replace every ``<...>``
 placeholder, and add the module to ``AGENTS`` in ``__init__.py``.
 
 Every field of the agent spec is written out below; ``spec.py`` says what each
-one means. A field left at the value shown here is the default: the agent does
-not have that behavior, and shared code falls back as for an agent without it.
+one means. Apart from the ``<...>`` placeholders and the stream hooks
+``_error_payload``, ``_session_id``, ``_events`` and ``_Tracker``, every value
+is the field's default: the agent does not have that behavior, and shared code
+falls back as for an agent without it.
 
-The four stream hooks below read a made-up JSON stream; rewrite them for the
-CLI's own records:
+Those four stream hooks read a made-up JSON stream; rewrite them for the CLI's
+own records:
 
     {"type": "session", "id": "<native session id>"}
     {"type": "text", "text": "<agent text>"}
@@ -60,7 +62,7 @@ class _Tracker(StreamTracker):
         self.successful_terminal = record.get("status") == "success"
         if not self.successful_terminal:
             self.structured_error = render.summary(str(record.get("error") or "failed"), None)
-        # A successful result clears the provider errors seen before it.
+        # Returning True clears the provider errors seen before this record.
         return self.successful_terminal
 
 
