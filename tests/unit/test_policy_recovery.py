@@ -163,6 +163,12 @@ class TestLadder(unittest.TestCase):
             self.assertTrue(policy_recovery.can_compact(agent))
         self.assertFalse(policy_recovery.can_compact("agy"))
 
+    def test_a_codex_profile_blocks_compaction(self) -> None:
+        # `codex app-server` cannot select a Codex profile.
+        self.assertFalse(policy_recovery.can_compact("codex", "glm"))
+        self.assertTrue(policy_recovery.can_compact("codex", ""))
+        self.assertTrue(policy_recovery.can_compact("claude-code", "glm"))
+
 
 class TestWorkspaceSnapshot(unittest.TestCase):
     def setUp(self) -> None:

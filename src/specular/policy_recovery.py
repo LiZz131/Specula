@@ -35,6 +35,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from specular import progress
+from specular.adapters.agents import AGENTS
 from specular.adapters.utils.policy import POLICY_BLOCKED_RC
 from specular.prompts import render
 
@@ -43,8 +44,6 @@ SESSION_COMPACTIONS = 2
 RESEARCH_CONTEXT_FIRST_CONVERSATION = 2
 RESEARCH_CONTEXT_VARIANTS = 3
 STALLED_CONVERSATION_LIMIT = 2
-# Adapters with a native compactor (native_compaction.compact).
-COMPACTION_AGENTS = frozenset({"claude-code", "codex", "copilot-cli", "opencode", "pi"})
 # Workspace files Specular itself rewrites; they never show agent progress.
 SPECULAR_OWNED_FILES = ("index.md", "summary.md")
 COMPACTION_RECEIPT_SUFFIX = ".policy-compaction.json"
@@ -167,8 +166,13 @@ class Ladder:
         return (self.conversation - RESEARCH_CONTEXT_FIRST_CONVERSATION) % RESEARCH_CONTEXT_VARIANTS + 1
 
 
-def can_compact(adapter_name: str) -> bool:
-    return adapter_name in COMPACTION_AGENTS
+def can_compact(adapter_name: str, config_profile: str | None = None) -> bool:
+    """Whether the adapter has a native compactor (native_compaction.compact)."""
+    spec = AGENTS.get(adapter_name)
+    if spec is None or not spec.traits.native_compaction:
+        return False
+    # `codex app-server` cannot select a Codex profile (native_compaction).
+    return not (spec.traits.config_profile and config_profile)
 
 
 def step_label(step: Step, ladder: Ladder) -> str:

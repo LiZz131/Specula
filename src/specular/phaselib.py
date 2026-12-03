@@ -267,8 +267,7 @@ def _policy_plan(
         spent=spent,
         budget=budget,
         session=resume_state is not None and resume_state.is_file(),
-        # `codex app-server` cannot select a Codex profile (native_compaction).
-        can_compact=policy_recovery.can_compact(adapter_name) and not (adapter_name == "codex" and codex_profile),
+        can_compact=policy_recovery.can_compact(adapter_name, codex_profile),
         snapshot=snapshot,
     )
 
