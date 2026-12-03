@@ -1,9 +1,37 @@
 """Agent spec for Antigravity CLI."""
 
-from .spec import AgentSpec
+import re
+
+from .spec import AgentSpec, AgentStream, Record
+
+# agy reports provider failures only in a failed result's ``error`` string,
+# after its own in-process retries are exhausted, e.g.
+# "API error (attempt 1): UNAVAILABLE (code 503): The service is currently unavailable."
+_TRANSIENT_ERROR_RE = re.compile(
+    r"\(code (?:500|502|503|504)\)|\bMODEL_CAPACITY_EXHAUSTED\b|"
+    r"^API error \(attempt \d+\): request failed: .*: (?:unexpected )?EOF$|"
+    r"^The stream was interrupted\. Please continue the task you were working on\.$"
+)
+
+
+def _error_payload(record: Record) -> object | None:
+    """The CLI's own error text of a failed result, never the agent's response."""
+    if record.get("event") != "result":
+        return None
+    res = record.get("result")
+    if not isinstance(res, dict) or res.get("status") == "SUCCESS":
+        return None
+    error = res.get("error")
+    return error if isinstance(error, str) and error.strip() else None
+
+
+def _transient_text(payload: object) -> bool:
+    return isinstance(payload, str) and bool(_TRANSIENT_ERROR_RE.search(payload.strip()))
+
 
 SPEC = AgentSpec(
     name="agy",
     model_env="AGY_MODEL",
     effort_env="AGY_EFFORT",
+    stream=AgentStream(error_payload=_error_payload, transient_text=_transient_text),
 )

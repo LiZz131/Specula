@@ -1,6 +1,29 @@
 """Agent spec for Copilot CLI."""
 
-from .spec import AgentSpec
+from collections.abc import Callable
+
+from .spec import AgentSpec, AgentStream, Record
+
+
+def _failed_result(record: Record) -> bool:
+    return record.get("type") == "result" and record.get("exitCode") not in (None, 0, "0")
+
+
+def _error_payload(record: Record) -> object | None:
+    if record.get("type") == "session.error":
+        return record.get("data") if record.get("data") is not None else record
+    if _failed_result(record):
+        return record.get("result") if record.get("result") is not None else record
+    return None
+
+
+def _policy_payload(record: Record, blocked: Callable[[object], bool]) -> object | None:
+    # A failed result's text is read first, then the whole record.
+    if _failed_result(record):
+        result = record.get("result")
+        return result if blocked(result) else record
+    return _error_payload(record)
+
 
 SPEC = AgentSpec(
     name="copilot-cli",
@@ -10,4 +33,5 @@ SPEC = AgentSpec(
     alternate_names=("copilot", "copilot-json"),
     plain_stream_names=frozenset({"copilot-cli", "copilot"}),
     model_env="COPILOT_MODEL",
+    stream=AgentStream(error_payload=_error_payload, policy_payload=_policy_payload),
 )
