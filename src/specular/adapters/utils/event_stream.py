@@ -403,47 +403,10 @@ def _terminal_error(
     pi_terminating_tool_completed: bool = False,
 ) -> str | None:
     """Reject streams that end between agent turns instead of completing."""
-    if adapter_name == "opencode":
-        if not isinstance(record, dict):
-            return "stream ended without an OpenCode step_finish event"
-        part = record.get("part")
-        reason = part.get("reason") if isinstance(part, dict) else None
-        if not isinstance(reason, str) or reason.casefold() != "stop":
-            detail = summary(str(reason), 60) if reason is not None else "missing"
-            return f"final OpenCode step_finish reason was {detail}; expected stop"
-    elif adapter_name == "pi":
-        if not isinstance(record, dict):
-            return "stream ended without a Pi assistant message_end event"
-        message = record.get("message")
-        reason = message.get("stopReason") if isinstance(message, dict) else None
-        normalized_reason = reason.casefold() if isinstance(reason, str) else None
-        if normalized_reason == "tooluse":
-            if pi_agent_ended and pi_terminating_tool_completed:
-                return None
-            missing: list[str] = []
-            if not pi_terminating_tool_completed:
-                missing.append("a completed terminating tool")
-            if not pi_agent_ended:
-                missing.append("an agent_end event")
-            return f"final Pi assistant stopReason was toolUse without {' and '.join(missing)}"
-        if normalized_reason != "stop":
-            detail = summary(str(reason), 60) if reason is not None else "missing"
-            return f"final Pi assistant stopReason was {detail}; expected stop"
-    elif adapter_name == "cursor-cli":
-        if not isinstance(record, dict) or record.get("type") != "result":
-            return "stream ended without a Cursor result event"
-        if cursor_cli_agent.result_failed(record):
-            detail = summary(str(record.get("result") or record.get("subtype")), 120)
-            return f"final Cursor result was {record.get('subtype')!r} (is_error={record.get('is_error')!r}): {detail}"
-    elif adapter_name == "agy":
-        if not isinstance(record, dict) or record.get("event") != "result":
-            return "stream ended without an agy result event"
-        res = record.get("result")
-        status = res.get("status") if isinstance(res, dict) else None
-        if status != "SUCCESS":
-            detail = summary(str(res.get("error") or status), 120) if isinstance(res, dict) else "missing"
-            return f"final agy status was {status!r}: {detail}"
-    return None
+    spec = AGENTS.get(adapter_name)
+    if spec is None or spec.stream.terminal_error is None:
+        return None
+    return spec.stream.terminal_error(record, pi_agent_ended, pi_terminating_tool_completed)
 
 
 def _pi_events(record: object, concise: bool) -> list[_LogEvent]:

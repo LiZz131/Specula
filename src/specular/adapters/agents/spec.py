@@ -54,6 +54,11 @@ class AgentStream:
     # The native session id a record carries, if any. Shared code keeps it only
     # when it is a non-empty string.
     session_id: Callable[[Record], object | None] = _no_session_id
+    # Why the stream did not complete, judged from its last terminal record
+    # (``None`` when there was none), or ``None`` when it completed. The two
+    # flags are Pi's: whether an ``agent_end`` event and a completed terminating
+    # tool followed that record. ``None`` here: the agent has no completion check.
+    terminal_error: Callable[[object | None, bool, bool], str | None] | None = None
 
 
 @dataclass(frozen=True)
