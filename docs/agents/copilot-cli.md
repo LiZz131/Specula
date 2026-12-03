@@ -6,7 +6,9 @@ Specular runs `copilot -p <prompt> --allow-all --autopilot --silent --output-for
 
 ## Install and authenticate
 
-Install GitHub Copilot CLI and log in once interactively, or configure a token for it. Specular uses the existing login or token configuration and passes the environment through unchanged; `COPILOT_HOME`, when set, selects Copilot's configuration and state directory (`~/.copilot` by default).
+Install the CLI with `npm install -g @github/copilot` (Node.js 22 or newer), or on macOS and Linux with `curl -fsSL https://gh.io/copilot-install | bash`. Then run `copilot` once and log in with its `/login` command. For runs without an interactive login, set `COPILOT_GITHUB_TOKEN`, `GH_TOKEN` or `GITHUB_TOKEN` (in that order of precedence) to a fine-grained personal access token with the "Copilot Requests" permission. Other install methods are in GitHub's [Copilot CLI installation guide](https://docs.github.com/en/copilot/how-tos/set-up/install-copilot-cli).
+
+Specular uses the existing login or token and passes the environment through unchanged; `COPILOT_HOME`, when set, selects Copilot's configuration and state directory (`~/.copilot` by default).
 
 `specular setup` installs Specular's skills and registers its three MCP servers for Copilot CLI; see [Setup-time skills and MCP](#setup-time-skills-and-mcp). Native compaction also needs the Copilot Python SDK, which setup installs into the context-control environment only with Python 3.11 or newer; setup prints a warning when it is missing.
 

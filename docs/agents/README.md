@@ -59,7 +59,7 @@ A footnote on a cell also records an agent whose fallback differs from the capab
 | <a id="row-stop-gate"></a>[Stop gate](#stop-gate) | ✓ | ◐[^cx-gate] | …[^gate-pending] | …[^gate-pending] | …[^gate-pending] | …[^gate-pending] | …[^gate-pending] |
 | **[Continuity](#continuity)** | | | | | | | |
 | <a id="row-exact-resume"></a>[Exact resume](#exact-resume) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| <a id="row-native-compaction"></a>[Native compaction](#native-compaction) | ✓ | ◐[^cx-compaction] | ✓ | ✗ | ✓ | ✓ | …[^ag-compaction] |
+| <a id="row-native-compaction"></a>[Native compaction](#native-compaction) | ✓ | ◐[^cx-compaction] | ✓[^cp-compaction] | ✗ | ✓ | ✓ | …[^ag-compaction] |
 | <a id="row-context-control"></a>[Context control](#context-control) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ◐[^ag-context] |
 | <a id="row-final-answer-capture"></a>[Final answer capture](#final-answer-capture) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | **[Failure handling](#failure-handling)** | | | | | | | |
@@ -219,6 +219,7 @@ Before a launch, and after a rate limit, Specular reads the account's remaining 
 *Default fallback:* no check before launch; after a rate limit (exit 75), Specular prints "No quota reset endpoint for AGENT (reason)" and waits one hour before retrying.
 
 [^cp-effort]: Effort is passed as `--reasoning-effort`, which needs Copilot CLI 1.0.4 or newer. With an older CLI the launch fails instead of ignoring the effort. There is no `COPILOT_EFFORT` variable, so an effort set only in the environment is not used, and `run.json` records no effort unless it came from `--effort`, `SPECULAR_EFFORT` or a profile.
+[^cp-compaction]: Specular records no usage for the compaction itself, so the usage of a launch that included one is marked incomplete. Compaction runs through the Copilot Python SDK, which needs Python 3.11 or newer; without it, the default fallback applies.
 [^cu-effort]: The effort is chosen through the model name, for example `grok-4.7-low`. `--effort`, `CURSOR_EFFORT` and a profile's `effort` are ignored with a warning on every launch, and `run.json` still records them.
 [^cc-turns]: The adapter has deprecated `--max-turns`: it is accepted and ignored. The adapter also accepts `--max-budget`, passed to Claude Code as `--max-budget-usd`, but the pipeline never passes it.
 [^cx-turns]: Unlike the default, the adapter requires `--max-turns` and exits when it is missing, then ignores it.

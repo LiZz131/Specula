@@ -6,7 +6,7 @@ Specular runs `opencode run --format=json --thinking --dangerously-skip-permissi
 
 ## Install and authenticate
 
-Install OpenCode, then configure your model provider's authentication in OpenCode itself. Specular uses that existing configuration and passes the environment through unchanged. `specular setup` installs Specular's skills for OpenCode but registers no MCP servers; see [Setup-time skills and MCP](#setup-time-skills-and-mcp).
+Install the CLI with `curl -fsSL https://opencode.ai/v2/install | bash`, or with `npm install -g @opencode/cli`; other methods are in the [OpenCode documentation](https://opencode.ai/docs). Then start `opencode` once and connect your model provider with its `/connect` command. Specular uses that provider configuration and passes the environment through unchanged. `specular setup` installs Specular's skills for OpenCode but registers no MCP servers; see [Setup-time skills and MCP](#setup-time-skills-and-mcp).
 
 ## Launch
 
