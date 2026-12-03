@@ -51,30 +51,14 @@ from typing import IO, Any
 
 if __package__:
     from .agents.codex import SPEC
-    from .utils.contract import (
-        AUTH_REFRESH_FAILURE_RC,
-        PLAIN_POLICY_DIAGNOSTIC_RC,
-        PLAIN_TRANSIENT_DIAGNOSTIC_RC,
-        POLICY_BLOCKED_RC,
-        RATE_LIMIT_RC,
-        RESUME_STATE_FAILURE_RC,
-        TRANSIENT_FAILURE_RC,
-    )
+    from .utils.contract import merge_exit_status
     from .utils.event_stream import StreamStatus, stream_events, stream_exit_status
     from .utils.resume import ResumeStateError, capture_session_id, read_session_id
     from .utils.run_lock import RunLockError, inherited_run_lock_fds
     from .utils.sandbox import wrap as wrap_in_sandbox
 else:
     from agents.codex import SPEC  # type: ignore[import-not-found, no-redef]
-    from utils.contract import (  # type: ignore[import-not-found, no-redef]
-        AUTH_REFRESH_FAILURE_RC,
-        PLAIN_POLICY_DIAGNOSTIC_RC,
-        PLAIN_TRANSIENT_DIAGNOSTIC_RC,
-        POLICY_BLOCKED_RC,
-        RATE_LIMIT_RC,
-        RESUME_STATE_FAILURE_RC,
-        TRANSIENT_FAILURE_RC,
-    )
+    from utils.contract import merge_exit_status  # type: ignore[import-not-found, no-redef]
     from utils.event_stream import (  # type: ignore[import-not-found, no-redef]
         StreamStatus,
         stream_events,
@@ -127,45 +111,6 @@ def _shell_pwd() -> str:
 def _command_output(data: bytes) -> bytes:
     """Mirror bash ``$(...)``: NUL bytes are dropped, trailing newlines removed."""
     return data.replace(b"\0", b"").rstrip(b"\n")
-
-
-def merge_exit_status(codex_rc: int, stream_rc: int) -> int:
-    """Combine the Codex CLI's exit status with the event stream's."""
-    transient_classified = False
-    if stream_rc == RESUME_STATE_FAILURE_RC:
-        # Session-integrity failure is fail-closed even when the native CLI also
-        # reports a retryable status. Never resume a state whose exact ID changed.
-        rc = 1
-    elif RATE_LIMIT_RC in (codex_rc, stream_rc):
-        rc = RATE_LIMIT_RC  # Rate limiting remains the highest-priority retry outcome.
-    elif stream_rc == POLICY_BLOCKED_RC:
-        rc = POLICY_BLOCKED_RC
-    elif codex_rc == POLICY_BLOCKED_RC:
-        rc = codex_rc  # Preserve an already-normalized policy outcome over transient status.
-    elif codex_rc != 0 and stream_rc == PLAIN_POLICY_DIAGNOSTIC_RC:
-        rc = POLICY_BLOCKED_RC
-    elif stream_rc == TRANSIENT_FAILURE_RC:
-        # A structured provider envelope is authoritative over an ordinary CLI
-        # failure (and over an accidental zero exit), but not over 75/76 above.
-        rc = TRANSIENT_FAILURE_RC
-        transient_classified = True
-    elif codex_rc != 0 and stream_rc == PLAIN_TRANSIENT_DIAGNOSTIC_RC:
-        rc = TRANSIENT_FAILURE_RC
-        transient_classified = True
-    elif codex_rc == 0:
-        # A plain diagnostic is only actionable when the CLI itself failed.
-        # Structured policy failures use POLICY_BLOCKED_RC above and remain
-        # authoritative even if a provider CLI accidentally exits zero.
-        rc = 0 if stream_rc in (PLAIN_POLICY_DIAGNOSTIC_RC, PLAIN_TRANSIENT_DIAGNOSTIC_RC) else stream_rc
-    else:
-        rc = codex_rc
-    if rc == TRANSIENT_FAILURE_RC and not transient_classified:
-        # Native 74 is EX_IOERR; only a classified provider diagnostic may expose
-        # Specular's retry/resume contract to the phase runner.
-        return 1
-    if rc == AUTH_REFRESH_FAILURE_RC:
-        return 1  # Likewise never a native passthrough.
-    return rc
 
 
 # ── Usage ──
