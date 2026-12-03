@@ -240,6 +240,13 @@ class TestEventStreamSessionCapture(unittest.TestCase):
                 "opencode-1",
             ),
             ("pi", "pi", {"type": "session", "id": "pi-1"}, "pi-1"),
+            (
+                "cursor-cli",
+                "cursor-cli",
+                {"type": "system", "subtype": "init", "session_id": "cursor-1", "model": "auto"},
+                "cursor-1",
+            ),
+            ("agy", "agy", {"event": "init", "conversation_id": "agy-1", "init": {"cwd": "."}}, "agy-1"),
         )
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
