@@ -56,4 +56,5 @@ SPEC = AgentSpec(
     effort_env="CODEX_EFFORT",
     traits=AgentTraits(native_compaction=True, config_profile=True, last_message_file=True),
     compact=compact,
+    no_quota_reason="codex app-server reports ChatGPT-plan limits (account/rateLimits/read), not wired up yet",
 )

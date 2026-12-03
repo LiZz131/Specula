@@ -28,6 +28,7 @@ from typing import Any
 
 from specular import quota
 from specular import schedulerlib as sl
+from specular.adapters.agents import AGENTS
 
 
 class Sched(sl.Scheduler):
@@ -801,7 +802,7 @@ class TestMainLoop(Base):
         s.main_loop()
         notes = [line for line in s.lines if "no pre-run usage check" in line]
         self.assertEqual(len(notes), 2)
-        self.assertIn(f"for codex ({quota.NO_QUOTA_CHECK['codex']})", notes[0])
+        self.assertIn(f"for codex ({AGENTS['codex'].no_quota_reason})", notes[0])
         self.assertIn("for new-agent (no usage query is known for this agent)", notes[1])
 
 

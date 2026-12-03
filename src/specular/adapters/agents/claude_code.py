@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from .spec import AgentSpec, AgentTraits
+from .spec import AgentQuota, AgentSpec, AgentTraits
 
 
 async def compact(state: dict[str, Any], log: Path, alias: str) -> dict[str, Any]:
@@ -52,6 +52,13 @@ async def compact(state: dict[str, Any], log: Path, alias: str) -> dict[str, Any
                 }
 
 
+def quota_check(query: Any) -> Any:
+    """Subscription windows, read through usage.sh."""
+    from specular import quota
+
+    return quota.claude_quota(query)
+
+
 SPEC = AgentSpec(
     name="claude-code",
     alternate_names=("claude",),
@@ -61,6 +68,8 @@ SPEC = AgentSpec(
     # IDE injects) cannot silently downgrade a pipeline.
     default_effort="max",
     effort_reset="default",
-    traits=AgentTraits(native_compaction=True),
+    traits=AgentTraits(native_compaction=True, quota_query=True),
     compact=compact,
+    # The raw usage.sh answer keeps the name it had before other agents had checks.
+    quota=AgentQuota(check=quota_check, raw_output_file=".usage.json"),
 )

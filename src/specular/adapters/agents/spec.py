@@ -15,6 +15,10 @@ from typing import Any
 # account alias) -> receipt. See ``specular.native_compaction``.
 CompactClient = Callable[[dict[str, Any], Path, str], Awaitable[dict[str, Any]]]
 
+# Reads the agent's remaining quota: ``specular.quota.QuotaQuery`` ->
+# ``specular.quota.QuotaStatus``.
+QuotaCheck = Callable[[Any], Any]
+
 
 @dataclass(frozen=True)
 class AgentTraits:
@@ -31,6 +35,23 @@ class AgentTraits:
     # ``.last-message.txt`` file next to the log; the log holds the CLI
     # transcript instead.
     last_message_file: bool = False
+    # The pipeline can read the agent's remaining quota before work starts
+    # and after a rate limit (``AgentSpec.quota``).
+    quota_query: bool = False
+
+
+@dataclass(frozen=True)
+class AgentQuota:
+    """How the pipeline reads one agent's remaining quota. See ``specular.quota``."""
+
+    check: QuotaCheck
+    # File in the scheduler's log directory that keeps the provider's raw answer.
+    raw_output_file: str
+    # The check runs only when this environment variable is set to a true value.
+    opt_in_env: str | None = None
+    # The answer depends on the model about to run, so a task is checked once
+    # per model instead of once per agent.
+    model_dependent: bool = False
 
 
 @dataclass(frozen=True)
@@ -53,6 +74,11 @@ class AgentSpec:
     traits: AgentTraits = AgentTraits()
     # Set exactly when ``traits.native_compaction`` is true.
     compact: CompactClient | None = None
+    # Set exactly when ``traits.quota_query`` is true.
+    quota: AgentQuota | None = None
+    # Why the agent has no quota query, shown to users; set exactly when
+    # ``traits.quota_query`` is false.
+    no_quota_reason: str | None = None
 
     def structured_stream(self, name: str) -> bool:
         """Whether the stream read under ``name`` holds JSON records only."""
