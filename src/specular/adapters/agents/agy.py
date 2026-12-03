@@ -1,10 +1,17 @@
 """Agent spec for Antigravity CLI."""
 
+from __future__ import annotations
+
 import re
+from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 from . import render
 from .render import diagnostic_event, diagnostic_message, line_event, text_event
-from .spec import AgentSpec, AgentStream, AgentTraits, LogEvent, Record, StreamTracker
+from .spec import AgentSpec, AgentStream, AgentTraits, AgentUsage, LogEvent, Record, StreamTracker
+
+if TYPE_CHECKING:
+    from ..utils.usage import UsageTotals
 
 # agy reports provider failures only in a failed result's ``error`` string,
 # after its own in-process retries are exhausted, e.g.
@@ -125,6 +132,28 @@ class _Tracker(StreamTracker):
         return self.successful_terminal
 
 
+def _accumulate_usage(record: Record, totals: UsageTotals, token_count: Callable[[object], int]) -> None:
+    conversation_id = record.get("conversation_id")
+    if totals.session_id is None and isinstance(conversation_id, str) and conversation_id:
+        totals.session_id = conversation_id
+    if record.get("event") != "step_update":
+        return
+    update = record.get("step_update")
+    if not isinstance(update, dict):
+        return
+    if totals.session_id is None and isinstance(update.get("conversation_id"), str) and update["conversation_id"]:
+        totals.session_id = update["conversation_id"]
+    if update.get("state") != "DONE":
+        return
+    usage = update.get("usage")
+    if not isinstance(usage, dict):
+        return
+    totals.input_tokens += token_count(usage.get("input_tokens"))
+    totals.output_tokens += token_count(usage.get("output_tokens"))
+    totals.reasoning_output_tokens += token_count(usage.get("thinking_tokens"))
+    totals.cached_input_tokens += token_count(usage.get("cache_read_tokens"))
+
+
 SPEC = AgentSpec(
     name="agy",
     model_env="AGY_MODEL",
@@ -141,4 +170,5 @@ SPEC = AgentSpec(
         is_tool_echo=_is_tool_echo,
         tracker=_Tracker,
     ),
+    usage=AgentUsage(output_includes_reasoning=True, accumulate=_accumulate_usage),
 )

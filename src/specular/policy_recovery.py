@@ -278,9 +278,7 @@ def _merge_usage(agent: str, usage: Path, resume_state: Path, receipt: dict[str,
     except (OSError, ValueError, AttributeError):
         session_id = None
     record = _parse_usage_file(work, usage) if usage.is_file() else None
-    records: list[UsageRecord | None] = [record]
-    # Codex reports context size for a compaction, not billable usage.
-    records.append(None if agent == "codex" else compaction_usage(agent, receipt))
+    records: list[UsageRecord | None] = [record, compaction_usage(agent, receipt)]
     publish_usage(usage, agent, session_id if isinstance(session_id, str) else None, records)
 
 

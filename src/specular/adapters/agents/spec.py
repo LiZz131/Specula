@@ -6,13 +6,14 @@ Stdlib-only: an adapter run by path imports the registry without the
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
-    from ..utils.usage import PiSubagentResult
+    from ...resource_summary import UsageRecord
+    from ..utils.usage import PiSubagentResult, UsageTotals
 
 # Compacts a native session in place: (session state, log file, Claude Code
 # account alias) -> receipt. See ``specular.native_compaction``.
@@ -201,6 +202,48 @@ class AgentStream:
 
 
 @dataclass(frozen=True)
+class AgentUsage:
+    """How shared usage code reads one agent's token usage and cost.
+
+    See ``specular.adapters.utils.usage`` and ``specular.resource_summary``.
+    """
+
+    # What one usage file of the agent covers. ``"invocation"``: this run only,
+    # also when it resumed a session. ``"session"``: the native session's
+    # running total, so the summary counts the growth between snapshots of one
+    # session. ``None``: counted as this run's usage, but whether a retried
+    # run's snapshot repeats earlier usage is not known.
+    scope: Literal["invocation", "session"] | None = None
+    # Known bug #23: the context runner sums this agent's turn snapshots
+    # although each covers the whole session. Fixing #23 removes this field.
+    session_snapshots_summed: bool = False
+    # The agent's output token count already includes its reasoning tokens, so
+    # its ``UsageTotals`` do not add them to the total again.
+    output_includes_reasoning: bool = False
+    # Adds one stream record to the totals: (record, ``UsageTotals``, the
+    # shared ``token_count``).
+    accumulate: Callable[[Record, UsageTotals, Callable[[object], int]], None] | None = None
+    # The usage of one native compaction, from its receipt
+    # (``specular.resource_summary.UsageRecord``). ``None`` here, or from the
+    # hook: the compaction's usage is unknown, so the invocation that includes
+    # it is published as incomplete.
+    compaction: Callable[[dict[str, Any]], UsageRecord | None] | None = None
+    # The adapter runs the CLI with its own ``TMPDIR``, where the agent keeps
+    # its subagents' session files (passed to ``subagents``).
+    private_tmpdir: bool = False
+    # Adds the agent's subagent sessions to the stream's usage payload:
+    # (payload, the stream's subagent results, the CLI's environment, the
+    # private ``TMPDIR`` or ``None``) -> payload.
+    subagents: (
+        Callable[
+            [dict[str, object], Sequence[PiSubagentResult], Mapping[str, str], Path | None],
+            dict[str, object],
+        ]
+        | None
+    ) = None
+
+
+@dataclass(frozen=True)
 class AgentSpec:
     """Everything shared code needs to know about one agent."""
 
@@ -230,6 +273,7 @@ class AgentSpec:
     # when ``traits.stop_hook`` is true.
     stop_gate_subcommand: str | None = None
     stream: AgentStream = AgentStream()
+    usage: AgentUsage = AgentUsage()
 
     def structured_stream(self, name: str) -> bool:
         """Whether the stream read under ``name`` holds JSON records only."""

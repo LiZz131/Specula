@@ -14,6 +14,11 @@ from pathlib import Path
 
 from .text import summary
 
+try:
+    from ..agents import AGENTS
+except ImportError:  # Run by path: ``agents`` is a top-level package beside ``utils``.
+    from agents import AGENTS  # type: ignore[import-not-found, no-redef]
+
 
 @dataclass
 class UsageTotals:
@@ -70,9 +75,11 @@ class UsageTotals:
     @classmethod
     def from_payload(cls, payload: dict[str, object]) -> UsageTotals:
         session_id = payload.get("session_id")
+        agent = payload.get("agent")
+        spec = AGENTS.get(agent) if isinstance(agent, str) else None
         totals = cls(
             session_id=session_id if isinstance(session_id, str) else None,
-            output_includes_reasoning=payload.get("agent") in {"opencode", "agy", "cursor-cli"},
+            output_includes_reasoning=spec is not None and spec.usage.output_includes_reasoning,
         )
         totals.add_cost(payload.get("total_cost_usd"))
         usage = payload.get("usage")
@@ -98,93 +105,15 @@ def token_count(value: object) -> int:
 
 
 def accumulate_usage(adapter_name: str, record: object, totals: UsageTotals) -> None:
-    """Accumulate one provider event into normalized counters."""
+    """Accumulate one provider event into normalized counters, by the agent's own rules."""
     if not isinstance(record, dict):
         return
-    if adapter_name == "cursor-cli":
-        # Cursor's output token count already includes its reasoning tokens
-        # and it reports no cost, so total_cost_usd stays None (incomplete).
+    spec = AGENTS.get(adapter_name)
+    if spec is None or spec.usage.accumulate is None:
+        return
+    if spec.usage.output_includes_reasoning:
         totals.output_includes_reasoning = True
-        session_id = record.get("session_id")
-        if totals.session_id is None and isinstance(session_id, str) and session_id:
-            totals.session_id = session_id
-        if record.get("type") != "result":
-            return
-        usage = record.get("usage")
-        if not isinstance(usage, dict):
-            return
-        totals.input_tokens += token_count(usage.get("inputTokens"))
-        totals.output_tokens += token_count(usage.get("outputTokens"))
-        totals.reasoning_output_tokens += token_count(usage.get("reasoningTokens"))
-        totals.cached_input_tokens += token_count(usage.get("cacheReadTokens"))
-        totals.cache_write_input_tokens += token_count(usage.get("cacheWriteTokens"))
-        return
-    if adapter_name == "agy":
-        totals.output_includes_reasoning = True
-        conversation_id = record.get("conversation_id")
-        if totals.session_id is None and isinstance(conversation_id, str) and conversation_id:
-            totals.session_id = conversation_id
-        if record.get("event") != "step_update":
-            return
-        update = record.get("step_update")
-        if not isinstance(update, dict):
-            return
-        if totals.session_id is None and isinstance(update.get("conversation_id"), str) and update["conversation_id"]:
-            totals.session_id = update["conversation_id"]
-        if update.get("state") != "DONE":
-            return
-        usage = update.get("usage")
-        if not isinstance(usage, dict):
-            return
-        totals.input_tokens += token_count(usage.get("input_tokens"))
-        totals.output_tokens += token_count(usage.get("output_tokens"))
-        totals.reasoning_output_tokens += token_count(usage.get("thinking_tokens"))
-        totals.cached_input_tokens += token_count(usage.get("cache_read_tokens"))
-        return
-    if adapter_name == "opencode":
-        totals.output_includes_reasoning = True
-        session_id = record.get("sessionID")
-        if totals.session_id is None and isinstance(session_id, str):
-            totals.session_id = session_id
-        if record.get("type") != "step_finish":
-            return
-        part = record.get("part")
-        if not isinstance(part, dict):
-            return
-        totals.add_cost(part.get("cost"))
-        tokens = part.get("tokens")
-        if not isinstance(tokens, dict):
-            return
-        cache = tokens.get("cache")
-        totals.input_tokens += token_count(tokens.get("input"))
-        totals.output_tokens += token_count(tokens.get("output"))
-        totals.reasoning_output_tokens += token_count(tokens.get("reasoning"))
-        if isinstance(cache, dict):
-            totals.cached_input_tokens += token_count(cache.get("read"))
-            totals.cache_write_input_tokens += token_count(cache.get("write"))
-        return
-    if adapter_name != "pi":
-        return
-    if record.get("type") == "session":
-        session_id = record.get("id")
-        if totals.session_id is None and isinstance(session_id, str):
-            totals.session_id = session_id
-        return
-    if record.get("type") != "message_end":
-        return
-    message = record.get("message")
-    if not isinstance(message, dict) or message.get("role") != "assistant":
-        return
-    usage = message.get("usage")
-    if not isinstance(usage, dict):
-        return
-    totals.input_tokens += token_count(usage.get("input"))
-    totals.output_tokens += token_count(usage.get("output"))
-    totals.cached_input_tokens += token_count(usage.get("cacheRead"))
-    totals.cache_write_input_tokens += token_count(usage.get("cacheWrite"))
-    cost = usage.get("cost")
-    if isinstance(cost, dict):
-        totals.add_cost(cost.get("total"))
+    spec.usage.accumulate(record, totals, token_count)
 
 
 @dataclass(frozen=True)

@@ -19,7 +19,9 @@ from specular.resource_summary import (
     ResourceInvocationRecorder,
     ResourceSummaryTracker,
     RunDetails,
+    UsageRecord,
     _confirmation_finding_statuses,
+    _select_retry_usage,
     invalidate_summary,
 )
 
@@ -1861,6 +1863,39 @@ class TestSafety(ResourceSummaryCase):
             recorder.start_target("demo", linked)
 
         self.assertEqual(list(outside.iterdir()), [])
+
+
+class TestRetryUsageScope(unittest.TestCase):
+    """Which agents' retried snapshots are all kept: those whose usage scope is known."""
+
+    @staticmethod
+    def select(*records: tuple[str, str | None]) -> tuple[list[str], bool]:
+        paths = ("agent.usage.attempt-1.json", "agent.usage.json")
+        usage = [
+            (path, UsageRecord(agent, session, 10, 0, 1.0, True))
+            for path, (agent, session) in zip(paths, records, strict=True)
+        ]
+        selected, complete = _select_retry_usage("phase1", usage, set())
+        return [path for path, _record in selected], complete
+
+    def test_per_invocation_and_session_snapshots_are_all_kept(self) -> None:
+        both = ["agent.usage.attempt-1.json", "agent.usage.json"]
+        for agent, session in (("claude-code", None), ("codex", "s"), ("copilot-cli", "s")):
+            with self.subTest(agent=agent):
+                self.assertEqual(self.select((agent, session), (agent, session)), (both, True))
+
+    def test_snapshots_of_unknown_scope_keep_only_the_current_attempt(self) -> None:
+        cases = (
+            (("pi", "s"), ("pi", "s")),
+            (("opencode", "s"), ("opencode", "s")),
+            (("claude", "s"), ("claude", "s")),  # An alternate name has no known scope.
+            (("codex", "s"), ("codex", None)),  # Session snapshots need every session id.
+            (("codex", "s"), ("copilot-cli", "s")),
+            (("normalized", None), ("normalized", None)),
+        )
+        for records in cases:
+            with self.subTest(records=records):
+                self.assertEqual(self.select(*records), (["agent.usage.json"], False))
 
 
 if __name__ == "__main__":

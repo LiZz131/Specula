@@ -10,7 +10,7 @@ from typing import Any
 
 from . import render
 from .render import diagnostic_event, diagnostic_message, line_event, text_event
-from .spec import AgentSpec, AgentStream, AgentTraits, LogEvent, Record, StreamTracker
+from .spec import AgentSpec, AgentStream, AgentTraits, AgentUsage, LogEvent, Record, StreamTracker
 
 
 async def compact(state: dict[str, Any], log: Path, alias: str = "") -> dict[str, Any]:
@@ -150,4 +150,6 @@ SPEC = AgentSpec(
         # emits token-by-token without newlines.
         raw_activity_chunks=True,
     ),
+    # The compaction receipt carries no usage (#22): no compaction hook.
+    usage=AgentUsage(scope="session", session_snapshots_summed=True),
 )

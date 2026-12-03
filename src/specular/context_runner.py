@@ -20,8 +20,6 @@ if __package__ in (None, ""):
 
 from specular import stop_gate
 from specular.adapters.agents import AGENTS
-from specular.adapters.utils.claude_usage import invocation_usage
-from specular.adapters.utils.usage import UsageTotals, accumulate_usage
 from specular.context_control import (
     CONFIRMATION_REQUEST,
     CONFIRMATION_YIELD_RC,
@@ -34,7 +32,7 @@ from specular.context_control import (
     mcp_config,
     write_json,
 )
-from specular.resource_summary import UsageRecord, _claude_usage, _normalized_usage, _parse_usage_file
+from specular.resource_summary import UsageRecord, _parse_usage_file
 from specular.resumelib import inherited_run_lock_fds
 from specular.rules import with_rules
 
@@ -78,24 +76,11 @@ def tool_environment(
 
 
 def compaction_usage(agent: str, receipt: dict[str, Any]) -> UsageRecord | None:
-    if agent == "claude-code" and isinstance(receipt.get("usage_payload"), dict):
-        # The helper resumes the session, so its result carries the session's
-        # running totals; record only what the compaction itself added.
-        payload = receipt["usage_payload"]
-        restored = receipt.get("restored_usage")
-        usage = invocation_usage([payload], resumed=True, restored=restored if isinstance(restored, dict) else None)
-        return _claude_usage({"session_id": payload.get("session_id"), **usage})
-    totals = UsageTotals()
-    if agent == "pi" and isinstance(receipt.get("pi_usage"), dict):
-        accumulate_usage(
-            "pi", {"type": "message_end", "message": {"role": "assistant", "usage": receipt["pi_usage"]}}, totals
-        )
-    elif agent == "opencode" and isinstance(receipt.get("opencode_usage"), list):
-        for info in receipt["opencode_usage"]:
-            accumulate_usage("opencode", {"type": "step_finish", "part": info}, totals)
-    else:
+    """The usage of one native compaction, or ``None`` when it is unknown."""
+    spec = AGENTS.get(agent)
+    if spec is None or spec.usage.compaction is None:
         return None
-    return _normalized_usage(totals.as_payload(agent), dict(totals.as_usage()))
+    return spec.usage.compaction(receipt)
 
 
 def publish_usage(path: Path, agent: str, session_id: str | None, records: list[UsageRecord | None]) -> None:
@@ -196,7 +181,12 @@ def run(adapter: Path, arguments: list[str]) -> int:
     round_number = 0
     session_id: str | None = None
     compacted = False
-    codex_compaction_unpriced = False
+    compaction_usage_unknown = False
+    spec = AGENTS.get(adapter.stem)
+    # A usage file that covers the whole native session, prior turns
+    # included, replaces the earlier turns' records (Copilot CLI's does not
+    # yet, #23). Other usage files cover the current invocation.
+    latest_turn_only = spec is not None and spec.usage.scope == "session" and not spec.usage.session_snapshots_summed
     try:
         while True:
             request = Path(env[REQUEST_ENV])
@@ -205,9 +195,7 @@ def run(adapter: Path, arguments: list[str]) -> int:
             if usage.is_file():
                 shutil.copy2(usage, directory / f"turn-{round_number + 1}.usage.json")
             record = _parse_usage_file(work, usage)
-            # Codex's collector reads the whole native session, including prior
-            # turns. Other CLI adapters report the current invocation's usage.
-            if adapter.stem == "codex":
+            if latest_turn_only:
                 records = [record]
             else:
                 records.append(record)
@@ -215,7 +203,6 @@ def run(adapter: Path, arguments: list[str]) -> int:
                 return rc
             yielded = request.is_file()
             if yielded:
-                spec = AGENTS.get(adapter.stem)
                 writes_last_message = spec is not None and spec.traits.last_message_file
                 response = log.with_suffix(".last-message.txt") if writes_last_message else log
                 expected = f"{YIELD_PREFIX} {env[TOKEN_ENV]}"
@@ -281,10 +268,12 @@ def run(adapter: Path, arguments: list[str]) -> int:
                 receipt = json.loads(receipt_path.read_text())
             except (OSError, ValueError):
                 receipt = {"status": "failed", "error": "Native compactor returned no receipt"}
-            if adapter.stem != "codex":
-                records.append(compaction_usage(adapter.stem, receipt))
+            compaction_record = compaction_usage(adapter.stem, receipt)
+            if compaction_record is not None:
+                records.append(compaction_record)
             else:
-                codex_compaction_unpriced = True
+                # Kept apart from the turn records, which a later turn may replace.
+                compaction_usage_unknown = True
             compacted = True
             status = receipt.get("status", "failed")
             print(f"Context compaction {status}; continuing the same CI conversation.", flush=True)
@@ -296,7 +285,7 @@ def run(adapter: Path, arguments: list[str]) -> int:
             call_arguments.append(f"--prompt-file={prompt}")
     finally:
         if compacted:
-            publish_usage(usage, adapter.stem, session_id, records + ([None] if codex_compaction_unpriced else []))
+            publish_usage(usage, adapter.stem, session_id, records + ([None] if compaction_usage_unknown else []))
 
 
 def main() -> int:

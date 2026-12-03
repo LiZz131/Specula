@@ -10,7 +10,7 @@ import signal
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from types import FrameType
@@ -23,7 +23,11 @@ from .resume import capture_session_id
 from .run_lock import inherited_run_lock_fds
 from .text import failure_reason, summary
 from .transient import AUTH_REFRESH_FAILURE_RC, TRANSIENT_FAILURE_RC
-from .usage import augment_opencode_usage, augment_pi_usage
+
+try:
+    from ..agents import AGENTS, AgentUsage
+except ImportError:  # Run by path: ``utils`` is a top-level package beside ``agents``.
+    from agents import AGENTS, AgentUsage  # type: ignore[import-not-found, no-redef]
 
 
 class AdapterArgumentError(ValueError):
@@ -211,16 +215,6 @@ def _failure_reason(status: StreamStatus | None, log_path: Path) -> str:
     return failure_reason(reason, lines, log_path)
 
 
-def _opencode_database_path(env: Mapping[str, str]) -> Path | None:
-    data_home = env.get("XDG_DATA_HOME")
-    if data_home:
-        return Path(data_home) / "opencode" / "opencode.db"
-    home = env.get("HOME")
-    if home:
-        return Path(home) / ".local" / "share" / "opencode" / "opencode.db"
-    return None
-
-
 @contextlib.contextmanager
 def _cleanup_on_signal(
     process_ref: Callable[[], subprocess.Popen[bytes] | None],
@@ -261,19 +255,21 @@ def run_json_cli(
     for key in ("SPECULAR_RESUME_STATE", "SPECULAR_RESUME_MODEL", "SPECULAR_RESUME_EFFORT"):
         inherited_env.pop(key, None)
     effective_env = inherited_env
-    pi_session_root: Path | None = None
+    spec = AGENTS.get(adapter_name)
+    usage_spec = spec.usage if spec is not None else AgentUsage()
+    private_tmpdir: Path | None = None
     activity_path: Path | None = None
     temporary_activity = False
     process: subprocess.Popen[bytes] | None = None
     with _cleanup_on_signal(lambda: process):
         try:
-            if adapter_name == "pi":
+            if usage_spec.private_tmpdir:
                 try:
                     raw_root = tempfile.mkdtemp(
-                        prefix="specular-pi-sessions-",
+                        prefix=f"specular-{adapter_name}-sessions-",
                         dir=inherited_env.get("TMPDIR") or None,
                     )
-                    pi_session_root = Path(raw_root)
+                    private_tmpdir = Path(raw_root)
                     effective_env = dict(inherited_env)
                     effective_env["TMPDIR"] = raw_root
                 except OSError as exc:
@@ -351,11 +347,8 @@ def run_json_cli(
                 native_status = process.wait()
 
             usage = status.usage if status is not None else _empty_usage(adapter_name)
-            if status is not None:
-                if adapter_name == "pi":
-                    usage = augment_pi_usage(usage, status.subagent_results, pi_session_root)
-                elif adapter_name == "opencode":
-                    usage = augment_opencode_usage(usage, _opencode_database_path(inherited_env))
+            if status is not None and usage_spec.subagents is not None:
+                usage = usage_spec.subagents(usage, status.subagent_results, inherited_env, private_tmpdir)
             usage_ok = _write_usage(options.log_path.with_suffix(".usage.json"), usage)
             if status is not None and not status.resume_ok:
                 return 1
@@ -417,7 +410,7 @@ def run_json_cli(
             if temporary_activity and activity_path is not None:
                 with contextlib.suppress(OSError):
                     activity_path.unlink()
-            if pi_session_root is not None:
+            if private_tmpdir is not None:
                 with contextlib.suppress(OSError):
-                    shutil.rmtree(pi_session_root)
+                    shutil.rmtree(private_tmpdir)
             options.cleanup()
