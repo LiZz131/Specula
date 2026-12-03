@@ -12,9 +12,9 @@ Each agent's page describes how its adapter provides each capability (flags, env
 |---|---|---|
 | Claude Code | `claude-code` | — |
 | Codex | `codex` | — |
-| GitHub Copilot CLI | `copilot-cli` | — |
+| GitHub Copilot CLI | `copilot-cli` | [GitHub Copilot CLI](copilot-cli.md) |
 | Cursor CLI | `cursor-cli` | [Cursor CLI](cursor-cli.md) |
-| OpenCode | `opencode` | — |
+| OpenCode | `opencode` | [OpenCode](opencode.md) |
 | Pi | `pi` | — |
 | Antigravity CLI | `agy` | — |
 
@@ -52,7 +52,7 @@ A footnote on a cell also records an agent whose fallback differs from the capab
 | <a id="row-prompt-size"></a>[Prompt size](#prompt-size) | ✓ | ✓ | ✗ | ✓ | ✓ | ✓ | ✓ |
 | **[Environment](#environment)** | | | | | | | |
 | <a id="row-agent-sandbox"></a>[Agent sandbox](#agent-sandbox) | ✓ | ◐[^cx-sandbox] | ✓[^cp-sandbox] | ✓ | …[^sandbox-pending] | …[^sandbox-pending] | ✓ |
-| <a id="row-setup-time-skills-and-mcp"></a>[Setup-time skills and MCP](#setup-time-skills-and-mcp) | ✓ | ✓ | ✓ | ✓ | ◐[^oc-setup] | ◐[^pi-setup] | ✓ |
+| <a id="row-setup-time-skills-and-mcp"></a>[Setup-time skills and MCP](#setup-time-skills-and-mcp) | ✓ | ✓ | ✓[^cp-setup] | ✓ | ◐[^oc-setup] | ◐[^pi-setup] | ✓ |
 | <a id="row-run-scoped-tools"></a>[Run-scoped tools](#run-scoped-tools) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | …[^ag-tools] |
 | <a id="row-skill-references-in-prompts"></a>[Skill references in prompts](#skill-references-in-prompts) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | **[Quality gate](#quality-gate)** | | | | | | | |
@@ -230,6 +230,7 @@ Before a launch, and after a rate limit, Specular reads the account's remaining 
 [^cx-sandbox]: The adapter turns the sandbox on only when the value is exactly `on`. With any other spelling, such as `ON`, Codex runs without the sandbox and without the warning, although the rest of Specular reads the value in any letter case.
 [^cp-sandbox]: Unlike the default, the launch fails when the installed Copilot CLI has no `--session-id` (older than 1.0.51). On Linux, sandboxed runs record no token usage until Copilot has run once outside the sandbox.
 [^sandbox-pending]: The adapter does not wrap the agent in the sandbox. The run proceeds without it after a warning (the default fallback).
+[^cp-setup]: Unlike the default, setup still installs the skills when the installed Copilot CLI is older than 1.0.21, and skips only the MCP registration, with an upgrade warning.
 [^oc-setup]: `specular setup` installs the skills but registers no MCP servers for OpenCode.
 [^pi-setup]: `specular setup` installs the skills but registers no MCP servers; Pi has no MCP client. Run-scoped tools reach Pi as extensions instead.
 [^ag-tools]: The adapter passes neither the TLC task tools nor the context-control tools to Antigravity CLI (the default fallback); `specular setup` registers only the three static MCP servers.
