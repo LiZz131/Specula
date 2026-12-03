@@ -19,6 +19,7 @@ import pytest
 from specular import context_control as control
 from specular import context_runner as runner
 from specular import native_compaction as native
+from specular.adapters.agents import claude_code, codex, copilot_cli, opencode, pi
 from specular.adapters.utils import event_stream
 
 
@@ -270,7 +271,7 @@ async def test_codex_profile_session_is_not_compacted_under_the_base_config(
     commands, _ = mock_process(monkeypatch, lambda m: [])
     state = {"session_id": "original", "cwd": str(tmp_path), "model": "glm-5.3", "codex_profile": "glm"}
     with pytest.raises(RuntimeError, match="does not support Codex profiles"):
-        await native.codex(state, tmp_path / "log")
+        await codex.compact(state, tmp_path / "log")
     assert commands == []
 
 
@@ -302,11 +303,11 @@ async def test_codex_requires_actual_compaction_completion(
     _, inputs = mock_process(monkeypatch, handler)
     state = {"session_id": "original", "cwd": str(tmp_path), "model": "selected-model", "effort": "high"}
     if finished:
-        result = await native.codex(state, tmp_path / "log")
+        result = await codex.compact(state, tmp_path / "log")
         assert result["status"] == "completed"
     else:
         with pytest.raises(RuntimeError, match="did not complete"):
-            await native.codex(state, tmp_path / "log")
+            await codex.compact(state, tmp_path / "log")
     assert all(m.get("method") != "thread/start" for m in inputs[0].messages)
     resume = next(m for m in inputs[0].messages if m.get("method") == "thread/resume")
     assert resume["params"]["model"] == "selected-model"
@@ -324,7 +325,7 @@ async def test_claude_distinguishes_noop_from_completed_compaction(
         return records + [{"type": "result", "subtype": "success", "session_id": "original", "total_cost_usd": 0.1}]
 
     commands, inputs = mock_process(monkeypatch, handler)
-    result = await native.claude({"session_id": "original"}, tmp_path / "log", "alias")
+    result = await claude_code.compact({"session_id": "original"}, tmp_path / "log", "alias")
     assert result["status"] == ("completed" if boundary else "skipped")
     assert commands[0][commands[0].index("--resume") + 1] == "original"
     assert inputs[0].messages == ["/compact"]
@@ -361,7 +362,7 @@ async def test_claude_compaction_receipt_keeps_restored_session_totals(
         ]
 
     mock_process(monkeypatch, handler)
-    result = await native.claude({"session_id": "original"}, tmp_path / "log", "alias")
+    result = await claude_code.compact({"session_id": "original"}, tmp_path / "log", "alias")
     assert result["restored_usage"] == {"total_cost_usd": 1.25, "model_usage": saved}
     record = runner.compaction_usage("claude-code", result)
     assert record is not None and record.complete
@@ -386,7 +387,7 @@ async def test_pi_native_rpc_preserves_session_and_returns_compaction_usage(
         return [{"id": m["id"], "type": "response", "command": m["type"], "success": True, "data": data}]
 
     commands, inputs = mock_process(monkeypatch, handler)
-    result = await native.pi({"session_id": "original", "effort": "high"}, tmp_path / "log")
+    result = await pi.compact({"session_id": "original", "effort": "high"}, tmp_path / "log")
     assert result["status"] == "completed" and result["pi_usage"] == {"input": 12}
     assert [m["type"] for m in inputs[0].messages] == ["get_state", "compact"]
     assert "original" in commands[0]
@@ -412,7 +413,7 @@ async def test_copilot_obeys_native_success_not_just_rpc_return(
         CopilotClient=lambda **kwargs: client, RuntimeConnection=SimpleNamespace(for_stdio=lambda **kwargs: None)
     )
     monkeypatch.setattr(importlib, "import_module", lambda name: sdk)
-    result = await native.copilot({"session_id": "original", "cwd": str(tmp_path)}, tmp_path / "log")
+    result = await copilot_cli.compact({"session_id": "original", "cwd": str(tmp_path)}, tmp_path / "log")
     assert result["status"] == ("completed" if success else "failed")
     client.resume_session.assert_awaited_once_with(
         "original", model=None, reasoning_effort=None, working_directory=str(tmp_path)
@@ -462,14 +463,55 @@ async def test_opencode_checks_new_native_checkpoint(
 
     monkeypatch.setattr(urllib.request, "urlopen", urlopen)
     if checkpoint:
-        result = await native.opencode(
+        result = await opencode.compact(
             {"session_id": "original", "model": "provider/model", "cwd": str(tmp_path)}, tmp_path / "log"
         )
         assert result["status"] == "completed"
     else:
         with pytest.raises(RuntimeError, match="checkpoint"):
-            await native.opencode(
+            await opencode.compact(
                 {"session_id": "original", "model": "provider/model", "cwd": str(tmp_path)}, tmp_path / "log"
             )
     assert all("127.0.0.1" in c.full_url for c in calls)
     assert all(c.get_header("Authorization") for c in calls)
+
+
+@pytest.mark.asyncio
+async def test_compact_dispatches_to_the_agent_client(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    def handler(m: dict[str, Any]) -> list[dict[str, Any]]:
+        data = {"sessionId": "original"} if m["type"] == "get_state" else {"summary": "s", "firstKeptEntryId": "e"}
+        return [{"id": m["id"], "type": "response", "success": True, "data": data}]
+
+    commands, _ = mock_process(monkeypatch, handler)
+    state = {"adapter": "pi", "session_id": "original", "cwd": str(tmp_path)}
+    result = await native.compact(state, tmp_path / "log")
+    assert result["status"] == "completed"
+    assert commands[0][:3] == ["pi", "--mode", "rpc"]
+
+
+@pytest.mark.asyncio
+async def test_compact_passes_the_account_alias_to_claude_code(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    envs: list[Any] = []
+
+    @contextlib.asynccontextmanager
+    async def fake(argv: list[str], _log: Path, env: Any = None) -> Any:
+        envs.append(env)
+        output = asyncio.StreamReader()
+        output.feed_data(b'{"type": "result", "subtype": "success", "session_id": "original"}\n')
+        stdin = SimpleNamespace(write=lambda _: None, drain=AsyncMock(), close=lambda: None)
+        yield SimpleNamespace(stdin=stdin, stdout=output, returncode=None)
+
+    monkeypatch.setattr(native, "process", fake)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    state = {"adapter": "claude-code", "session_id": "original", "cwd": str(tmp_path)}
+    result = await native.compact(state, tmp_path / "log", "work")
+    assert result["status"] == "skipped"
+    assert envs[0]["CLAUDE_CONFIG_DIR"] == str(tmp_path / ".work")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("adapter", ["agy", "cursor-cli", "claude", "unknown"])
+async def test_compact_refuses_an_agent_without_native_compaction(adapter: str, tmp_path: Path) -> None:
+    state = {"adapter": adapter, "session_id": "original", "cwd": str(tmp_path)}
+    with pytest.raises(ValueError, match=f"not available for {adapter}"):
+        await native.compact(state, tmp_path / "log")

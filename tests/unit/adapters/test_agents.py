@@ -61,6 +61,23 @@ class AgentLookup(unittest.TestCase):
                 spec = AGENTS[name]
                 self.assertEqual((spec.model_env, spec.effort_env, spec.default_effort, spec.effort_reset), settings)
 
+    def test_native_compaction(self) -> None:
+        compactors = {"claude-code", "codex", "copilot-cli", "opencode", "pi"}
+        for name, spec in AGENTS.items():
+            with self.subTest(agent=name):
+                self.assertEqual(spec.traits.native_compaction, name in compactors)
+                self.assertEqual(spec.compact is not None, name in compactors)
+
+    def test_only_codex_takes_a_config_profile(self) -> None:
+        for name, spec in AGENTS.items():
+            with self.subTest(agent=name):
+                self.assertEqual(spec.traits.config_profile, name == "codex")
+
+    def test_compaction_clients_do_not_import_the_copilot_sdk(self) -> None:
+        script = "import sys, specular.native_compaction; print('copilot' in sys.modules)"
+        result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, "False"), result.stderr)
+
     def test_unknown_name_has_no_spec(self) -> None:
         for name in ("", "gemini", "Claude-Code", "claude_code"):
             with self.subTest(name=name):
