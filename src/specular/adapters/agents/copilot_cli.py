@@ -25,6 +25,18 @@ def _policy_payload(record: Record, blocked: Callable[[object], bool]) -> object
     return _error_payload(record)
 
 
+def _session_id(record: Record) -> object | None:
+    if record.get("type") == "session.start":
+        data = record.get("data")
+        return data.get("sessionId") if isinstance(data, dict) else None
+    if record.get("type") == "result":
+        # Copilot prompt mode may attach its JSON listener after creating
+        # the session, so session.start is not guaranteed to be observed.
+        # The terminal result always carries the same ID at top level.
+        return record.get("sessionId")
+    return None
+
+
 SPEC = AgentSpec(
     name="copilot-cli",
     # Copilot versions before JSON output emit arbitrary agent text on stdout.
@@ -33,5 +45,5 @@ SPEC = AgentSpec(
     alternate_names=("copilot", "copilot-json"),
     plain_stream_names=frozenset({"copilot-cli", "copilot"}),
     model_env="COPILOT_MODEL",
-    stream=AgentStream(error_payload=_error_payload, policy_payload=_policy_payload),
+    stream=AgentStream(error_payload=_error_payload, policy_payload=_policy_payload, session_id=_session_id),
 )

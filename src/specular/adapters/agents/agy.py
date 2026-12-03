@@ -29,9 +29,19 @@ def _transient_text(payload: object) -> bool:
     return isinstance(payload, str) and bool(_TRANSIENT_ERROR_RE.search(payload.strip()))
 
 
+def _session_id(record: Record) -> object | None:
+    value = record.get("conversation_id")
+    if not value:
+        for key in ("result", "step_update"):
+            nested = record.get(key)
+            if isinstance(nested, dict) and nested.get("conversation_id"):
+                return nested.get("conversation_id")
+    return value
+
+
 SPEC = AgentSpec(
     name="agy",
     model_env="AGY_MODEL",
     effort_env="AGY_EFFORT",
-    stream=AgentStream(error_payload=_error_payload, transient_text=_transient_text),
+    stream=AgentStream(error_payload=_error_payload, transient_text=_transient_text, session_id=_session_id),
 )

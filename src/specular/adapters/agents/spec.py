@@ -20,6 +20,10 @@ def _no_transient_text(payload: object) -> bool:
     return False
 
 
+def _no_session_id(record: Record) -> object | None:
+    return None
+
+
 @dataclass(frozen=True)
 class AgentTraits:
     """Facts about one agent that shared code branches on.
@@ -47,6 +51,9 @@ class AgentStream:
     # Whether a payload is one of the agent's own transient-failure texts,
     # besides those the shared transient test knows.
     transient_text: Callable[[object], bool] = _no_transient_text
+    # The native session id a record carries, if any. Shared code keeps it only
+    # when it is a non-empty string.
+    session_id: Callable[[Record], object | None] = _no_session_id
 
 
 @dataclass(frozen=True)
