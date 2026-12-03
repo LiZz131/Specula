@@ -68,8 +68,9 @@ SPEC = AgentSpec(
     # IDE injects) cannot silently downgrade a pipeline.
     default_effort="max",
     effort_reset="default",
-    traits=AgentTraits(native_compaction=True, quota_query=True),
+    traits=AgentTraits(native_compaction=True, quota_query=True, stop_hook=True),
     compact=compact,
     # The raw usage.sh answer keeps the name it had before other agents had checks.
     quota=AgentQuota(check=quota_check, raw_output_file=".usage.json"),
+    stop_gate_subcommand="claude",
 )

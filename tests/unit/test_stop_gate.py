@@ -667,6 +667,20 @@ class TestUsage(unittest.TestCase):
             rc = sg.main(["bogus"])
         self.assertEqual(rc, 2)
 
+    def test_hook_subcommands_are_claude_and_codex_only(self) -> None:
+        # By path, as the CLIs run it: other agent names are not hook entries.
+        for argv in (["claude-code"], ["copilot"], ["copilot-cli"], ["opencode"], [""], []):
+            with self.subTest(argv=argv):
+                r = subprocess.run(
+                    [sys.executable, str(GATE), *argv],
+                    input="{}",
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual((r.returncode, r.stdout), (2, ""))
+                self.assertIn("usage: stop_gate.py claude|codex", r.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
