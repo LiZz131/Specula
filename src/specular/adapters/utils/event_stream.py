@@ -23,24 +23,22 @@ from .policy import (
     PLAIN_POLICY_DIAGNOSTIC_RC,
     POLICY_BLOCKED_RC,
     final_diagnostic_has_policy_block,
-    looks_claude_safeguard_block,
     looks_policy_blocked,
-    refusal_policy_block,
 )
 from .resume import ResumeStateError, capture_session_id
-from .text import SUMMARY_LIMIT, readable, readable_fragment, summary, tool_summary
+from .text import SUMMARY_LIMIT, summary
 from .transient import (
     PLAIN_TRANSIENT_DIAGNOSTIC_RC,
     TRANSIENT_FAILURE_RC,
     final_diagnostic_has_transient_failure,
     looks_transient,
 )
-from .usage import PiSubagentResult, UsageTotals, accumulate_usage, pi_subagent_results
+from .usage import PiSubagentResult, UsageTotals, accumulate_usage
 
 try:
-    from ..agents import AgentSpec, find_agent
+    from ..agents import AGENTS, AgentSpec, AgentStream, LogEvent, find_agent
 except ImportError:  # Run by path: ``utils`` is a top-level package beside ``agents``.
-    from agents import AgentSpec, find_agent  # type: ignore[import-not-found, no-redef]
+    from agents import AGENTS, AgentSpec, AgentStream, LogEvent, find_agent  # type: ignore[import-not-found, no-redef]
 
 
 @dataclass(frozen=True)
@@ -67,219 +65,9 @@ class StreamStatus:
     usage: dict[str, object]
 
 
-@dataclass(frozen=True)
-class _LogEvent:
-    text: str = ""
-    fragment: bool = False
-    message_end: bool = False
-
-
 _INVALID_RECORD = object()
 # Enough trailing non-JSON lines to reach a diagnostic past its ID trailers.
 _PLAIN_DIAGNOSTIC_TAIL_LINES = 8
-
-
-def _line_event(text: str) -> _LogEvent:
-    return _LogEvent(text=text)
-
-
-def _text_event(text: str, concise: bool) -> _LogEvent:
-    return _line_event(summary(text) if concise else readable(text))
-
-
-def _diagnostic_message(value: object) -> str:
-    """Extract the human-readable part of a structured adapter error."""
-    if isinstance(value, str):
-        return value
-    if isinstance(value, dict):
-        message = value.get("message")
-        if isinstance(message, str):
-            return message
-    return ""
-
-
-def _diagnostic_event(kind: str, message: str, concise: bool) -> list[_LogEvent]:
-    text = _text_event(message, concise).text
-    return [_line_event(f"adapter {kind}: {text}")] if text else []
-
-
-def _claude_events(record: object, concise: bool) -> list[_LogEvent]:
-    if not isinstance(record, dict):
-        return []
-    if record.get("type") == "result":
-        result = record.get("result")
-        return [_text_event(result, concise)] if isinstance(result, str) else []
-    if record.get("type") != "assistant":
-        return []
-    message = record.get("message")
-    content = message.get("content") if isinstance(message, dict) else None
-    if not isinstance(content, list):
-        return []
-    events: list[_LogEvent] = []
-    for block in content:
-        if not isinstance(block, dict):
-            continue
-        text = block.get("text")
-        name = block.get("name")
-        if block.get("type") == "text" and isinstance(text, str):
-            events.append(_text_event(text, concise))
-        elif block.get("type") == "tool_use" and isinstance(name, str):
-            events.append(_line_event(tool_summary(name, block.get("input"))))
-    return events
-
-
-def _copilot_events(record: object, concise: bool) -> list[_LogEvent]:
-    if not isinstance(record, dict):
-        return []
-    if record.get("type") == "session.task_complete":
-        data = record.get("data")
-        if isinstance(data, dict) and data.get("success") is True and isinstance(data.get("summary"), str):
-            return [_text_event(data["summary"], concise)]
-    data = record.get("data")
-    if record.get("type") == "session.error":
-        if not isinstance(data, dict):
-            return _diagnostic_event("error", _diagnostic_message(record), concise)
-        message = _diagnostic_message(data)
-        error_type = data.get("errorType")
-        status_code = data.get("statusCode")
-        details: list[str] = []
-        if isinstance(error_type, str) and error_type:
-            details.append(summary(error_type, 60))
-        if isinstance(status_code, int):
-            details.append(f"HTTP {status_code}")
-        if details:
-            message = f"{' / '.join(details)}: {message}" if message else " / ".join(details)
-        return _diagnostic_event("error", message, concise)
-    if not isinstance(data, dict):
-        return []
-    content = data.get("content")
-    tool_name = data.get("toolName")
-    if record.get("type") == "assistant.message" and isinstance(content, str):
-        return [_text_event(content, concise)]
-    if record.get("type") == "tool.execution_start" and isinstance(tool_name, str):
-        if tool_name == "report_intent":
-            return []
-        return [_line_event(tool_summary(tool_name, data.get("arguments")))]
-    return []
-
-
-def _codex_events(record: object, concise: bool) -> list[_LogEvent]:
-    if not isinstance(record, dict):
-        return []
-    record_type = record.get("type")
-    if record_type == "error":
-        return _diagnostic_event("error", _diagnostic_message(record), concise)
-    if record_type == "turn.failed":
-        return _diagnostic_event("error", _diagnostic_message(record.get("error")), concise)
-    if record_type not in {"item.started", "item.updated", "item.completed"}:
-        return []
-    item = record.get("item")
-    if not isinstance(item, dict):
-        return []
-    item_type = item.get("type")
-    if item_type == "error":
-        # Codex explicitly defines error items as non-fatal notifications. They
-        # still belong in agent.log, but only a terminal turn.failed event should
-        # turn an otherwise successful CLI invocation into a failure.
-        return _diagnostic_event("warning", _diagnostic_message(item), concise)
-    if record_type == "item.completed" and item_type == "agent_message":
-        text = item.get("text")
-        return [_text_event(text, concise)] if isinstance(text, str) else []
-    if record_type != "item.started" or not isinstance(item_type, str):
-        return []
-    if item_type == "command_execution":
-        return [_line_event(tool_summary(item_type, {"command": item.get("command")}))]
-    if item_type in {"mcp_tool_call", "web_search"}:
-        name = item.get("tool") or item_type
-        return [_line_event(tool_summary(str(name), item.get("arguments")))]
-    return []
-
-
-def _opencode_events(record: object, concise: bool) -> list[_LogEvent]:
-    if not isinstance(record, dict):
-        return []
-    if record.get("type") == "error":
-        error = record.get("error")
-        message = _diagnostic_message(error)
-        if isinstance(error, dict):
-            message = _diagnostic_message(error.get("data")) or message
-            name = error.get("name")
-            if not message and isinstance(name, str):
-                message = name
-        return _diagnostic_event("error", message, concise)
-    part = record.get("part")
-    if not isinstance(part, dict):
-        return []
-    if part.get("type") == "text":
-        text = part.get("text")
-        return [_text_event(text, concise)] if isinstance(text, str) else []
-    if part.get("type") != "tool":
-        return []
-    name = part.get("tool")
-    state = part.get("state")
-    arguments = state.get("input") if isinstance(state, dict) else None
-    events = [_line_event(tool_summary(name, arguments))] if isinstance(name, str) else []
-    if isinstance(state, dict) and state.get("status") == "error":
-        error = _diagnostic_message(state.get("error"))
-        if error:
-            tool_name = summary(name, 60) if isinstance(name, str) else "tool"
-            events.extend(_diagnostic_event("tool error", f"{tool_name}: {error}", concise))
-    return events
-
-
-def _pi_message_text(message: object) -> str:
-    if not isinstance(message, dict) or message.get("role") != "assistant":
-        return ""
-    content = message.get("content")
-    if isinstance(content, str):
-        return content
-    if not isinstance(content, list):
-        return ""
-    return "".join(
-        text
-        for block in content
-        if isinstance(block, dict) and block.get("type") == "text" and isinstance((text := block.get("text")), str)
-    )
-
-
-def _pi_terminal_error(record: object) -> str | None:
-    if not isinstance(record, dict) or record.get("type") != "message_end":
-        return None
-    message = record.get("message")
-    if not isinstance(message, dict) or message.get("role") != "assistant":
-        return None
-    reason = message.get("stopReason")
-    if not isinstance(reason, str) or reason.casefold() not in {"error", "aborted"}:
-        return None
-    detail = message.get("errorMessage")
-    if not isinstance(detail, str) or not detail.strip():
-        detail = f"assistant stopped with stopReason {reason}"
-    return summary(detail, None)
-
-
-def _pi_successful_terminating_tool(record: object) -> bool:
-    """Whether Pi completed a tool that explicitly ends the agent loop."""
-    if not isinstance(record, dict) or record.get("type") != "tool_execution_end":
-        return False
-    if record.get("isError") is not False:
-        return False
-    result = record.get("result")
-    return isinstance(result, dict) and result.get("terminate") is True
-
-
-def _pi_tool_result_text(result: object) -> str:
-    if not isinstance(result, dict):
-        return ""
-    content = result.get("content")
-    if isinstance(content, str):
-        return content
-    if not isinstance(content, list):
-        return ""
-    return "".join(
-        text
-        for block in content
-        if isinstance(block, dict) and block.get("type") == "text" and isinstance((text := block.get("text")), str)
-    )
 
 
 # Plan usage limits that reset on their own count as rate limits: Codex's
@@ -337,135 +125,37 @@ def _policy_diagnostic(value: object, depth: int = 0) -> str:
     return ""
 
 
-def _claude_result_failed(record: dict[str, object]) -> bool:
-    if record.get("type") != "result":
-        return False
-    subtype = record.get("subtype")
-    api_status = record.get("api_error_status")
-    return (
-        record.get("is_error") is True
-        or (isinstance(subtype, str) and subtype.casefold().startswith("error"))
-        or record.get("terminal_reason") == "api_error"
-        or api_status not in (None, "", 0, "0")
-    )
+def _agent_stream(adapter_name: str, record: object) -> AgentStream | None:
+    """The stream of a resolved agent name, when ``record`` is a JSON object."""
+    spec = AGENTS.get(adapter_name)
+    return spec.stream if spec is not None and isinstance(record, dict) else None
 
 
 def _structured_policy_block_error(adapter_name: str, record: object) -> str | None:
     """Classify policy blocks only inside explicit provider-error envelopes."""
-    if not isinstance(record, dict):
+    stream = _agent_stream(adapter_name, record)
+    if stream is None:
         return None
-
-    payload: object | None = None
-    if adapter_name == "claude-code":
-        if not _claude_result_failed(record):
-            return None
-        # Claude commonly stores the provider diagnostic in the terminal
-        # result string, which is deliberately not a generic recursive field in
-        # looks_policy_blocked: successful reports may quote an old error.
-        result = record.get("result")
-        if refusal_policy_block(record):
-            # Real-time safeguard blocks: a failed envelope's refusal stop
-            # (without an API status) is authoritative even when the wording is
-            # not recognized.
-            return _policy_diagnostic(result) or "provider safeguards refused the request"
-        if looks_claude_safeguard_block(result):
-            return _policy_diagnostic(result)
-        if looks_policy_blocked(record):
-            payload = record
-        elif looks_policy_blocked(result):
-            payload = result
-    elif adapter_name == "codex":
-        if record.get("type") == "turn.failed":
-            payload = record.get("error")
-    elif adapter_name == "copilot-cli":
-        if record.get("type") == "session.error":
-            payload = record.get("data") if record.get("data") is not None else record
-        elif record.get("type") == "result" and record.get("exitCode") not in (None, 0, "0"):
-            result = record.get("result")
-            payload = result if looks_policy_blocked(result) else record
-    elif adapter_name == "opencode" and record.get("type") == "error":
-        payload = record.get("error") if record.get("error") is not None else record
-    elif adapter_name == "pi":
-        if _pi_terminal_error(record) is not None:
-            payload = record.get("message")
-        elif record.get("type") == "error":
-            payload = record
-    elif adapter_name == "agy":
-        payload = _agy_result_error(record)
-    elif adapter_name == "cursor-cli":
-        payload = _cursor_cli_result_error(record)
-
+    record = cast(dict[str, object], record)
+    if stream.refusal is not None:
+        refusal = stream.refusal(record)
+        if refusal is not None:
+            return _policy_diagnostic(refusal) or "provider safeguards refused the request"
+    if stream.policy_payload is not None:
+        payload = stream.policy_payload(record, looks_policy_blocked)
+    else:
+        payload = stream.error_payload(record)
     if payload is None or not looks_policy_blocked(payload):
         return None
     return _policy_diagnostic(payload) or "provider content policy blocked the request"
 
 
-# agy reports provider failures only in a failed result's ``error`` string,
-# after its own in-process retries are exhausted, e.g.
-# "API error (attempt 1): UNAVAILABLE (code 503): The service is currently unavailable."
-_AGY_TRANSIENT_ERROR_RE = re.compile(
-    r"\(code (?:500|502|503|504)\)|\bMODEL_CAPACITY_EXHAUSTED\b|"
-    r"^API error \(attempt \d+\): request failed: .*: (?:unexpected )?EOF$|"
-    r"^The stream was interrupted\. Please continue the task you were working on\.$"
-)
-
-
-def _agy_result_error(record: dict[str, object]) -> str | None:
-    """The CLI's own error text of a failed agy result, never the agent's response."""
-    if record.get("event") != "result":
-        return None
-    res = record.get("result")
-    if not isinstance(res, dict) or res.get("status") == "SUCCESS":
-        return None
-    error = res.get("error")
-    return error if isinstance(error, str) and error.strip() else None
-
-
-def _cursor_cli_result_error(record: dict[str, object]) -> str | None:
-    """The CLI's own error text of a failed Cursor result, never the agent's response.
-
-    Cursor reports provider/CLI failures on stderr and exits non-zero without an
-    error event, so a failed ``result`` record is rare; when one is present its
-    ``result`` string is the CLI's text.
-    """
-    if record.get("type") != "result" or not _cursor_cli_result_failed(record):
-        return None
-    text = record.get("result")
-    return text if isinstance(text, str) and text.strip() else None
-
-
-def _cursor_cli_result_failed(record: dict[str, object]) -> bool:
-    return record.get("is_error") is True or record.get("subtype") not in (None, "success")
-
-
 def _structured_rate_limit_error(adapter_name: str, record: object) -> str | None:
     """Return a diagnostic only for an explicit provider-error record."""
-    if not isinstance(record, dict):
+    stream = _agent_stream(adapter_name, record)
+    if stream is None:
         return None
-
-    payload: object | None = None
-    if adapter_name == "claude-code" and _claude_result_failed(record):
-        payload = record
-    elif adapter_name == "codex" and record.get("type") == "turn.failed":
-        payload = record.get("error")
-    elif adapter_name == "copilot-cli":
-        if record.get("type") == "session.error":
-            payload = record.get("data") if record.get("data") is not None else record
-        elif record.get("type") == "result" and record.get("exitCode") not in (None, 0, "0"):
-            payload = record.get("result") if record.get("result") is not None else record
-    elif adapter_name == "opencode" and record.get("type") == "error":
-        payload = record.get("error") if record.get("error") is not None else record
-    elif adapter_name == "pi":
-        terminal_error = _pi_terminal_error(record)
-        if terminal_error is not None:
-            payload = record.get("message")
-        elif record.get("type") == "error":
-            payload = record
-    elif adapter_name == "agy":
-        payload = _agy_result_error(record)
-    elif adapter_name == "cursor-cli":
-        payload = _cursor_cli_result_error(record)
-
+    payload = stream.error_payload(cast(dict[str, object], record))
     if payload is None or not _looks_rate_limited(payload):
         return None
     return _policy_diagnostic(payload) or "provider rate limit"
@@ -473,75 +163,23 @@ def _structured_rate_limit_error(adapter_name: str, record: object) -> str | Non
 
 def _structured_transient_error(adapter_name: str, record: object) -> str | None:
     """Return a diagnostic only for an explicit failed provider envelope."""
-    if not isinstance(record, dict):
+    stream = _agent_stream(adapter_name, record)
+    if stream is None:
         return None
-
-    payload: object | None = None
-    if adapter_name == "claude-code" and _claude_result_failed(record):
-        payload = record
-    elif adapter_name == "codex" and record.get("type") == "turn.failed":
-        payload = record.get("error")
-    elif adapter_name == "copilot-cli":
-        if record.get("type") == "session.error":
-            payload = record.get("data") if record.get("data") is not None else record
-        elif record.get("type") == "result" and record.get("exitCode") not in (None, 0, "0"):
-            payload = record.get("result") if record.get("result") is not None else record
-    elif adapter_name == "opencode" and record.get("type") == "error":
-        payload = record.get("error") if record.get("error") is not None else record
-    elif adapter_name == "pi":
-        if _pi_terminal_error(record) is not None:
-            payload = record.get("message")
-        elif record.get("type") == "error":
-            payload = record
-    elif adapter_name == "agy":
-        payload = _agy_result_error(record)
-    elif adapter_name == "cursor-cli":
-        payload = _cursor_cli_result_error(record)
-
+    payload = stream.error_payload(cast(dict[str, object], record))
     if payload is None:
         return None
-    agy_transient = (
-        adapter_name == "agy" and isinstance(payload, str) and _AGY_TRANSIENT_ERROR_RE.search(payload.strip())
-    )
-    if not agy_transient and not looks_transient(payload):
+    if not stream.transient_text(payload) and not looks_transient(payload):
         return None
     return _policy_diagnostic(payload) or "provider reported a transient failure"
 
 
 def _session_id(adapter_name: str, record: object) -> str | None:
     """Extract only documented, unambiguous native session identifiers."""
-    if not isinstance(record, dict):
+    stream = _agent_stream(adapter_name, record)
+    if stream is None:
         return None
-    value: object | None = None
-    if adapter_name == "claude-code":
-        value = record.get("session_id")
-    elif adapter_name == "codex" and record.get("type") == "thread.started":
-        value = record.get("thread_id")
-    elif adapter_name == "copilot-cli":
-        if record.get("type") == "session.start":
-            data = record.get("data")
-            if isinstance(data, dict):
-                value = data.get("sessionId")
-        elif record.get("type") == "result":
-            # Copilot prompt mode may attach its JSON listener after creating
-            # the session, so session.start is not guaranteed to be observed.
-            # The terminal result always carries the same ID at top level.
-            value = record.get("sessionId")
-    elif adapter_name == "opencode":
-        value = record.get("sessionID")
-    elif adapter_name == "pi" and record.get("type") == "session":
-        value = record.get("id")
-    elif adapter_name == "cursor-cli":
-        # Every Cursor event carries the chat ID, and `init` is first.
-        value = record.get("session_id")
-    elif adapter_name == "agy":
-        value = record.get("conversation_id")
-        if not value:
-            for key in ("result", "step_update"):
-                nested = record.get(key)
-                if isinstance(nested, dict) and nested.get("conversation_id"):
-                    value = nested.get("conversation_id")
-                    break
+    value = stream.session_id(cast(dict[str, object], record))
     return value if isinstance(value, str) and value else None
 
 
@@ -553,339 +191,55 @@ def _terminal_error(
     pi_terminating_tool_completed: bool = False,
 ) -> str | None:
     """Reject streams that end between agent turns instead of completing."""
-    if adapter_name == "opencode":
-        if not isinstance(record, dict):
-            return "stream ended without an OpenCode step_finish event"
-        part = record.get("part")
-        reason = part.get("reason") if isinstance(part, dict) else None
-        if not isinstance(reason, str) or reason.casefold() != "stop":
-            detail = summary(str(reason), 60) if reason is not None else "missing"
-            return f"final OpenCode step_finish reason was {detail}; expected stop"
-    elif adapter_name == "pi":
-        if not isinstance(record, dict):
-            return "stream ended without a Pi assistant message_end event"
-        message = record.get("message")
-        reason = message.get("stopReason") if isinstance(message, dict) else None
-        normalized_reason = reason.casefold() if isinstance(reason, str) else None
-        if normalized_reason == "tooluse":
-            if pi_agent_ended and pi_terminating_tool_completed:
-                return None
-            missing: list[str] = []
-            if not pi_terminating_tool_completed:
-                missing.append("a completed terminating tool")
-            if not pi_agent_ended:
-                missing.append("an agent_end event")
-            return f"final Pi assistant stopReason was toolUse without {' and '.join(missing)}"
-        if normalized_reason != "stop":
-            detail = summary(str(reason), 60) if reason is not None else "missing"
-            return f"final Pi assistant stopReason was {detail}; expected stop"
-    elif adapter_name == "cursor-cli":
-        if not isinstance(record, dict) or record.get("type") != "result":
-            return "stream ended without a Cursor result event"
-        if _cursor_cli_result_failed(record):
-            detail = summary(str(record.get("result") or record.get("subtype")), 120)
-            return f"final Cursor result was {record.get('subtype')!r} (is_error={record.get('is_error')!r}): {detail}"
-    elif adapter_name == "agy":
-        if not isinstance(record, dict) or record.get("event") != "result":
-            return "stream ended without an agy result event"
-        res = record.get("result")
-        status = res.get("status") if isinstance(res, dict) else None
-        if status != "SUCCESS":
-            detail = summary(str(res.get("error") or status), 120) if isinstance(res, dict) else "missing"
-            return f"final agy status was {status!r}: {detail}"
-    return None
-
-
-def _pi_events(record: object, concise: bool) -> list[_LogEvent]:
-    if not isinstance(record, dict):
-        return []
-    record_type = record.get("type")
-    if record_type == "error" or record_type == "warning":
-        nested = record.get(record_type)
-        diagnostic = _diagnostic_message(nested) or _diagnostic_message(record)
-        return _diagnostic_event(record_type, diagnostic, concise)
-    if record_type == "message_update":
-        update = record.get("assistantMessageEvent")
-        if isinstance(update, dict) and update.get("type") == "text_delta":
-            delta = update.get("delta")
-            if not isinstance(delta, str) or concise:
-                return []
-            return [_LogEvent(text=readable_fragment(delta), fragment=True)]
-        return []
-    if record_type == "message_end":
-        message = record.get("message")
-        if not isinstance(message, dict) or message.get("role") != "assistant":
-            return []
-        terminal_error = _pi_terminal_error(record)
-        if terminal_error:
-            events = _diagnostic_event("error", terminal_error, concise)
-            if not concise:
-                events.append(_LogEvent(message_end=True))
-            return events
-        if not concise:
-            # Pi usually streams text_delta records first, but some providers
-            # populate only the terminal message. The stream handler uses this
-            # full text strictly as a fallback when it saw no deltas.
-            text = _pi_message_text(message)
-            return [_LogEvent(text=readable(text) if text else "", message_end=True)]
-        text = _pi_message_text(message)
-        return [_text_event(text, concise=True)] if text else []
-    if record_type == "tool_execution_start":
-        name = record.get("toolName")
-        return [_line_event(tool_summary(name, record.get("args")))] if isinstance(name, str) else []
-    if _pi_successful_terminating_tool(record):
-        text = _pi_tool_result_text(record.get("result"))
-        return [_text_event(text, concise)] if text else []
-    return []
-
-
-def _agy_events(record: object, concise: bool) -> list[_LogEvent]:
-    if not isinstance(record, dict):
-        return []
-    event_type = record.get("event")
-    if event_type == "step_update":
-        update = record.get("step_update")
-        if not isinstance(update, dict):
-            return []
-        step_type = update.get("step_type")
-        state = update.get("state")
-        if step_type == "agent_response":
-            delta = update.get("text_delta")
-            if concise:
-                return [_text_event(delta, concise=True)] if isinstance(delta, str) and delta else []
-            events: list[_LogEvent] = []
-            if isinstance(delta, str) and delta:
-                events.append(_LogEvent(text=readable_fragment(delta), fragment=True))
-            if state == "DONE":
-                events.append(_LogEvent(message_end=True))
-            return events
-        if step_type == "tool":
-            tool_name = update.get("tool_name")
-            tool_info = update.get("tool_info")
-            if not isinstance(tool_name, str) and isinstance(tool_info, dict):
-                tool_name = tool_info.get("name")
-            if state == "ACTIVE" and isinstance(tool_name, str):
-                params = tool_info.get("parameters") if isinstance(tool_info, dict) else None
-                return [_line_event(tool_summary(tool_name, params))]
-            if state == "DONE" and isinstance(tool_info, dict) and tool_info.get("error"):
-                error = _diagnostic_message(tool_info.get("error"))
-                if error:
-                    label = summary(tool_name, 60) if isinstance(tool_name, str) else "tool"
-                    return _diagnostic_event("tool error", f"{label}: {error}", concise)
-        return []
-    if event_type == "result":
-        res = record.get("result")
-        if not isinstance(res, dict):
-            return []
-        status = res.get("status")
-        if status != "SUCCESS":
-            message = _diagnostic_message(res.get("error")) or f"agy status={status}"
-            return _diagnostic_event("error", message, concise)
-        if concise:
-            response = res.get("response")
-            return [_text_event(response, concise=True)] if isinstance(response, str) and response else []
-    return []
-
-
-def _cursor_cli_tool(record: dict[str, object]) -> tuple[str, dict[str, object]] | None:
-    """Return Cursor's ``(tool, call body)``; the call's key is ``<tool>ToolCall``."""
-    call = record.get("tool_call")
-    if not isinstance(call, dict):
+    spec = AGENTS.get(adapter_name)
+    if spec is None or spec.stream.terminal_error is None:
         return None
-    for key, body in call.items():
-        if key.endswith("ToolCall") and len(key) > len("ToolCall") and isinstance(body, dict):
-            return key[: -len("ToolCall")], body
-    return None
-
-
-def _cursor_cli_tool_failure(body: dict[str, object]) -> str | None:
-    """Why a completed Cursor tool call failed, from the CLI's own result.
-
-    ``rejected``: Cursor's permissions refused it; ``error``: the tool failed;
-    ``failure``: it ran unsuccessfully (a shell command's non-zero exit).
-    """
-    result = body.get("result")
-    if not isinstance(result, dict):
-        return None
-    for key in ("rejected", "error", "failure"):
-        detail = result.get(key)
-        if detail is None:
-            continue
-        if isinstance(detail, dict):
-            if key == "failure" and isinstance(detail.get("exitCode"), int):
-                return f"exit code {detail['exitCode']}"
-            reason = detail.get("reason") or detail.get("message") or detail.get("error")
-        else:
-            reason = detail
-        if key == "rejected":
-            return f"{key} by Cursor permissions" + (f": {reason}" if isinstance(reason, str) and reason else "")
-        return f"{key}: {reason}" if isinstance(reason, str) and reason else key
-    return None
-
-
-def _cursor_cli_tool_line(name: str, args: object) -> str | None:
-    """One log line for a started Cursor tool call, in the shared tool_summary style."""
-    args = args if isinstance(args, dict) else {}
-    if name == "getMcpTools":
-        return None  # Cursor's own tool-schema lookup before a deferred tool; not agent work
-    if name == "mcp":
-        server, tool_name = args.get("providerIdentifier"), args.get("toolName")
-        if isinstance(server, str) and isinstance(tool_name, str):
-            return tool_summary(f"{server}.{tool_name}", args)
-    if name == "glob":
-        return tool_summary("glob", {"pattern": args.get("globPattern")})
-    if name == "delete" and isinstance(args.get("path"), str):
-        return f"deleting {summary(args['path'])}"
-    if name == "await":
-        return "waiting for a background shell command"
-    if name == "webFetch":
-        return tool_summary(name, {"description": args.get("url")})
-    return tool_summary(name, args)
-
-
-def _cursor_cli_events(record: object, concise: bool) -> list[_LogEvent]:
-    if not isinstance(record, dict):
-        return []
-    event_type = record.get("type")
-    if event_type == "assistant":
-        message = record.get("message")
-        content = message.get("content") if isinstance(message, dict) else None
-        if not isinstance(content, list):
-            return []
-        text = "".join(
-            block["text"]
-            for block in content
-            if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str)
-        )
-        # With --stream-partial-output, a streamed delta carries timestamp_ms but no
-        # model_call_id; every other assistant event repeats a whole message.
-        if "timestamp_ms" in record and "model_call_id" not in record:
-            return [] if concise or not text else [_LogEvent(text=readable_fragment(text), fragment=True)]
-        if concise:
-            return [_text_event(text, concise=True)] if text else []
-        # The full text is only a fallback for a message that streamed no deltas.
-        return [_LogEvent(text=readable(text) if text else "", message_end=True)]
-    if event_type == "system" and record.get("subtype") == "task_notification":
-        # A background command finished. Cursor resumes the agent and appends
-        # to the same message without a separator, so end the line here: a
-        # final "VERDICT: ..." must stay on its own line. Cursor repeats that
-        # message afterwards, so this only breaks the line (a newline fragment)
-        # and does not end the message whose repeat must stay suppressed.
-        return [] if concise else [_LogEvent(text="\n", fragment=True)]
-    if event_type == "tool_call":
-        tool = _cursor_cli_tool(record)
-        if tool is None:
-            return []
-        name, body = tool
-        if record.get("subtype") == "started":
-            line = _cursor_cli_tool_line(name, body.get("args"))
-            return [_line_event(line)] if line else []
-        if record.get("subtype") == "completed":
-            failure = _cursor_cli_tool_failure(body)
-            if failure:
-                return _diagnostic_event("tool error", f"{name}: {failure}", concise)
-        return []
-    if event_type == "result" and _cursor_cli_result_failed(record):
-        message = _diagnostic_message(record.get("result")) or f"cursor-cli result {record.get('subtype')}"
-        return _diagnostic_event("error", message, concise)
-    return []
-
-
-_PARSERS: dict[str, Callable[[object, bool], list[_LogEvent]]] = {
-    "agy": _agy_events,
-    "cursor-cli": _cursor_cli_events,
-    "claude-code": _claude_events,
-    "codex": _codex_events,
-    "copilot-cli": _copilot_events,
-    "opencode": _opencode_events,
-    "pi": _pi_events,
-}
+    return spec.stream.terminal_error(record, pi_agent_ended, pi_terminating_tool_completed)
 
 
 def _is_tool_echo(adapter_name: str, record: object) -> bool:
     """True for records that only replay a tool's output back to the model.
 
-    Nothing downstream reads them — not the parsers above, not the adapter's
-    result lookup — yet they carry the full text of every file the agent opened,
-    which is the bulk of a long phase's stream. Claude keeps its own complete
-    session JSONL under `CLAUDE_CONFIG_DIR/projects/`, so dropping them from our
-    sidecar costs no information that cannot be recovered."""
-    if not isinstance(record, dict):
-        return False
-    if adapter_name == "claude-code":
-        return record.get("type") == "user"
-    if adapter_name == "codex":
-        item = record.get("item")
-        return (
-            record.get("type") == "item.completed"
-            and isinstance(item, dict)
-            and item.get("type") == "command_execution"
-        )
-    if adapter_name == "cursor-cli" and record.get("type") == "tool_call" and record.get("subtype") == "completed":
-        # Completed calls replay whole files and command output; keep only
-        # the ones that did not run (rejected/error), which the log reports.
-        tool = _cursor_cli_tool(record)
-        return tool is not None and _cursor_cli_tool_failure(tool[1]) is None
-    if adapter_name == "agy" and record.get("event") == "step_update":
-        update = record.get("step_update")
-        if isinstance(update, dict) and update.get("step_type") == "tool" and update.get("state") == "DONE":
-            tool_info = update.get("tool_info")
-            return isinstance(tool_info, dict) and not tool_info.get("error")
-    return False  # copilot-cli: no pinned event for command output, keep it whole
-
-
-def _compact_activity_line(adapter_name: str, record: object, raw_line: bytes) -> bytes:
-    """Drop Pi's repeated cumulative message while retaining live deltas."""
-    if not isinstance(record, dict) or adapter_name != "pi" or record.get("type") != "message_update":
-        return raw_line
-    compact: dict[str, object] = {"type": "message_update"}
-    update = record.get("assistantMessageEvent")
-    if isinstance(update, dict):
-        compact_update = {
-            key: value
-            for key in ("type", "contentIndex", "delta")
-            if (value := update.get(key)) is not None and isinstance(value, (str, int, float, bool))
-        }
-        if compact_update:
-            compact["assistantMessageEvent"] = compact_update
-    newline = b"\n" if raw_line.endswith(b"\n") else b""
-    return json.dumps(compact, ensure_ascii=False, separators=(",", ":")).encode() + newline
+    Nothing downstream reads them — not the parsers, not the adapter's result
+    lookup — yet they carry the full text of every file the agent opened, which
+    is the bulk of a long phase's stream. Each agent's stream says which of its
+    records are echoes (see ``AgentStream.is_tool_echo``)."""
+    stream = _agent_stream(adapter_name, record)
+    return stream is not None and stream.is_tool_echo(cast(dict[str, object], record))
 
 
 def _read_line(
     adapter_name: str, line: str, concise: bool, *, structured: bool = True
-) -> tuple[bool, list[_LogEvent], object]:
+) -> tuple[bool, list[LogEvent], object]:
     """One line -> (persist raw?, readable events, parsed record or sentinel).
 
     Never raises on malformed input: a line that is not JSON is the CLI's own
     diagnostic, and losing it is worse than showing it."""
-    if adapter_name == "copilot-cli" and not structured:
-        # Pre-JSON Copilot output is arbitrary agent text. Even a line that
-        # happens to be valid JSON must remain text rather than masquerading as
-        # a provider event envelope.
+    stream = AGENTS[adapter_name].stream
+    if not structured:
+        # A plain stream is arbitrary agent text. Even a line that happens to
+        # be valid JSON must remain text rather than masquerading as a
+        # provider event envelope.
         text = summary(line, SUMMARY_LIMIT if concise else None)
-        return True, [_line_event(text)] if text else [], _INVALID_RECORD
+        return True, [LogEvent(text=text)] if text else [], _INVALID_RECORD
     try:
         record = json.loads(line)
     except (TypeError, ValueError):
         text = summary(line, SUMMARY_LIMIT if concise else None)
-        if adapter_name == "copilot-cli":
-            # Pre-JSON Copilot output is the agent's response, not a diagnostic
-            # channel. Preserve wording such as "tests failed before the fix"
-            # and literal "API Error:" markers without guessing their meaning.
-            return True, [_line_event(text)] if text else [], _INVALID_RECORD
+        if stream.plain_lines_are_agent_text:
+            return True, [LogEvent(text=text)] if text else [], _INVALID_RECORD
         is_error = any(term in text.casefold() for term in ("error", "failed", "require", "invalid", "unknown"))
         if text and (is_error or not concise):
-            return True, [_line_event(f"adapter error: {text}" if is_error else text)], _INVALID_RECORD
+            return True, [LogEvent(text=f"adapter error: {text}" if is_error else text)], _INVALID_RECORD
         return True, [], _INVALID_RECORD
     if _is_tool_echo(adapter_name, record):
         return False, [], record
-    return True, _PARSERS[adapter_name](record, concise), record
+    return True, stream.parser(record, concise), record
 
 
 def parse_events(adapter_name: str, lines: list[str], *, concise: bool = True) -> list[str]:
     """Convert raw JSONL records into readable activity without raising on malformed input."""
-    if adapter_name not in _PARSERS:
+    if adapter_name not in AGENTS:
         return []
     events: list[str] = []
     for line in lines:
@@ -920,21 +274,17 @@ def stream_events(
     source = source if source is not None else sys.stdin.buffer
     spec = _agent_spec(adapter)
     adapter_name = spec.name
+    agent_stream = spec.stream
     structured_stream = spec.structured_stream(adapter)
     usage_totals = UsageTotals()
     last_event = ""
     fragment_active = False
-    pi_message_had_fragments = False
+    message_had_fragments = False
     line_open = False
-    terminal_record: object | None = None
-    pi_agent_ended = False
-    pi_terminating_tool_completed = False
-    opencode_recovery_activity = False
-    structured_error: str | None = None
+    tracker = agent_stream.tracker()
     rate_limit_error: str | None = None
     policy_block_error: str | None = None
     transient_error: str | None = None
-    successful_terminal = False
     captured_session_id: str | None = None
     seen_session_ids: set[str] = set()
     final_plain_diagnostic = ""
@@ -943,7 +293,6 @@ def stream_events(
     final_plain_block: deque[str] = deque(maxlen=_PLAIN_DIAGNOSTIC_TAIL_LINES)
     final_plain_line_count = 0
     plain_diagnostics: list[str] = []
-    subagent_results: list[PiSubagentResult] = []
     raw_failures: list[str] = []
     readable_failures: list[str] = []
     resume_failures: list[str] = []
@@ -988,13 +337,10 @@ def stream_events(
             log = None
 
     def handle_line(raw_line: bytes, *, raw_already_written: bool) -> None:
-        nonlocal fragment_active, last_event, line_open, pi_message_had_fragments
-        nonlocal pi_agent_ended, pi_terminating_tool_completed
-        nonlocal opencode_recovery_activity
+        nonlocal fragment_active, last_event, line_open, message_had_fragments
         nonlocal captured_session_id, final_plain_diagnostic, final_plain_line_count
         nonlocal policy_block_error, rate_limit_error
         nonlocal transient_error
-        nonlocal structured_error, successful_terminal, terminal_record
         decoded = raw_line.decode(errors="replace")
         keep, events, record = _read_line(adapter_name, decoded, concise=False, structured=structured_stream)
         if structured_stream and decoded.strip():
@@ -1037,126 +383,29 @@ def stream_events(
         if detected_rate_limit is not None:
             rate_limit_error = detected_rate_limit
             transient_error = None
-            if adapter_name == "opencode":
-                opencode_recovery_activity = False
         elif detected_policy_block is not None:
             policy_block_error = detected_policy_block
             transient_error = None
-            if adapter_name == "opencode":
-                opencode_recovery_activity = False
         elif detected_transient is not None:
             transient_error = detected_transient
-            if adapter_name == "opencode":
-                opencode_recovery_activity = False
-        if adapter_name == "claude-code":
-            if isinstance(record, dict) and record.get("type") == "result":
-                terminal_record = record
-                successful_terminal = not _claude_result_failed(record)
-                if successful_terminal:
-                    rate_limit_error = None
-                    policy_block_error = None
-                    transient_error = None
-        elif adapter_name == "codex":
-            if isinstance(record, dict) and record.get("type") in {"turn.completed", "turn.failed"}:
-                terminal_record = record
-                successful_terminal = record.get("type") == "turn.completed"
-                if successful_terminal:
-                    rate_limit_error = None
-                    policy_block_error = None
-                    transient_error = None
-        elif adapter_name == "copilot-cli":
-            if isinstance(record, dict) and record.get("type") == "result":
-                terminal_record = record
-                successful_terminal = record.get("exitCode") in (0, "0")
-                if successful_terminal:
-                    rate_limit_error = None
-                    policy_block_error = None
-                    transient_error = None
-        elif adapter_name == "opencode":
-            if any(
-                error is not None for error in (rate_limit_error, policy_block_error, transient_error)
-            ) and isinstance(record, dict):
-                part = record.get("part")
-                # OpenCode may retry a failed provider request internally. A
-                # new step is sufficient recovery evidence even when the
-                # successful response is empty; text/tool activity is the
-                # equivalent evidence for older stream formats.
-                if record.get("type") == "step_start" or (
-                    isinstance(part, dict) and part.get("type") in {"text", "tool"}
-                ):
-                    opencode_recovery_activity = True
-            if isinstance(record, dict) and record.get("type") == "step_finish":
-                terminal_record = record
-                part = record.get("part")
-                reason = part.get("reason") if isinstance(part, dict) else None
-                successful_terminal = isinstance(reason, str) and reason.casefold() == "stop"
-                if opencode_recovery_activity and isinstance(reason, str) and reason.casefold() == "stop":
-                    rate_limit_error = None
-                    policy_block_error = None
-                    transient_error = None
-        elif adapter_name == "pi":
-            if (
-                isinstance(record, dict)
-                and record.get("type") == "message_end"
-                and isinstance(record.get("message"), dict)
-                and record["message"].get("role") == "assistant"
-            ):
-                terminal_record = record
-                pi_agent_ended = False
-                pi_terminating_tool_completed = False
-                structured_error = _pi_terminal_error(record)
-                reason = record["message"].get("stopReason")
-                successful_terminal = isinstance(reason, str) and reason.casefold() == "stop"
-                if successful_terminal:
-                    rate_limit_error = None
-                    policy_block_error = None
-                    transient_error = None
-            elif _pi_successful_terminating_tool(record):
-                pi_terminating_tool_completed = True
-            elif isinstance(record, dict) and record.get("type") == "agent_end":
-                pi_agent_ended = True
-                if pi_terminating_tool_completed:
-                    successful_terminal = True
-                    rate_limit_error = None
-                    policy_block_error = None
-                    transient_error = None
-            child_results = pi_subagent_results(record)
-            subagent_results.extend(child_results)
-        elif adapter_name == "cursor-cli":
-            if isinstance(record, dict) and record.get("type") == "result":
-                terminal_record = record
-                successful_terminal = not _cursor_cli_result_failed(record)
-                if successful_terminal:
-                    rate_limit_error = None
-                    policy_block_error = None
-                    transient_error = None
-                else:
-                    structured_error = summary(str(record.get("result") or record.get("subtype")), None)
-        elif adapter_name == "agy":
-            if isinstance(record, dict) and record.get("event") == "result":
-                res = record.get("result")
-                if isinstance(res, dict):
-                    terminal_record = record
-                    successful_terminal = res.get("status") == "SUCCESS"
-                    if successful_terminal:
-                        rate_limit_error = None
-                        policy_block_error = None
-                        transient_error = None
-                    else:
-                        detail = res.get("error") or f"agy status={res.get('status')}"
-                        structured_error = summary(str(detail), None)
+        new_error = any(error is not None for error in (detected_rate_limit, detected_policy_block, detected_transient))
+        errors_pending = any(error is not None for error in (rate_limit_error, policy_block_error, transient_error))
+        if tracker.observe(record, new_error, errors_pending):
+            rate_limit_error = None
+            policy_block_error = None
+            transient_error = None
         if keep and not raw_already_written:
-            write_raw(_compact_activity_line(adapter_name, record, raw_line))
+            write_raw(agent_stream.activity_line(record, raw_line) if isinstance(record, dict) else raw_line)
         for event in events:
             if event.message_end:
                 if fragment_active:
                     if line_open:
                         write_readable("\n")
-                if not pi_message_had_fragments and event.text:
+                if not message_had_fragments and event.text:
                     last_event = event.text
                     write_readable(event.text.rstrip("\n") + "\n")
                 fragment_active = False
-                pi_message_had_fragments = False
+                message_had_fragments = False
                 line_open = False
                 continue
             if event.fragment:
@@ -1164,8 +413,8 @@ def stream_events(
                     continue
                 last_event = ""
                 fragment_active = True
-                if adapter_name in {"pi", "cursor-cli"}:
-                    pi_message_had_fragments = True
+                if agent_stream.fragments_replace_message:
+                    message_had_fragments = True
                 write_readable(event.text)
                 line_open = not event.text.endswith("\n")
                 continue
@@ -1180,15 +429,12 @@ def stream_events(
 
     try:
         read1 = getattr(source, "read1", None)
+        raw_already_written = agent_stream.raw_activity_chunks
         if callable(read1):
             read_chunk = cast(Callable[[int], bytes], read1)
             pending = bytearray()
             while chunk := read_chunk(1 << 16):
-                raw_already_written = adapter_name == "copilot-cli"
                 if raw_already_written:
-                    # Copilot has no filtered tool-echo records. Writing each
-                    # chunk immediately preserves liveness for pre-JSON CLIs,
-                    # whose text mode emits token-by-token without newlines.
                     write_raw(chunk)
                 parts = chunk.split(b"\n")
                 pending.extend(parts[0])
@@ -1196,12 +442,11 @@ def stream_events(
                     handle_line(bytes(pending) + b"\n", raw_already_written=raw_already_written)
                     pending = bytearray(part)
             if pending:
-                handle_line(bytes(pending), raw_already_written=adapter_name == "copilot-cli")
+                handle_line(bytes(pending), raw_already_written=raw_already_written)
         else:
             # Tests and library callers historically pass an iterable of complete
             # lines. Preserve that contract while real pipe readers use chunks.
             for raw_line in source:
-                raw_already_written = adapter_name == "copilot-cli"
                 if raw_already_written:
                     write_raw(raw_line)
                 handle_line(raw_line, raw_already_written=raw_already_written)
@@ -1225,32 +470,37 @@ def stream_events(
     for failure in resume_failures:
         print(f"adapter resume state failed: {failure}", file=sys.stderr)
     plain_policy_block_error = None
-    claude = adapter_name == "claude-code"
+    policy_tail = agent_stream.plain_policy_block_tail
+    successful_terminal = tracker.successful_terminal
     # Library callers may pass lines without terminators; never merge two
     # physical lines into one diagnostic. Other adapters keep the final line.
-    plain_policy = "\n".join(line.rstrip("\r\n") for line in final_plain_block) if claude else final_plain_diagnostic
-    if structured_stream and not successful_terminal and final_diagnostic_has_policy_block(plain_policy, claude=claude):
+    plain_policy = (
+        "\n".join(line.rstrip("\r\n") for line in final_plain_block) if policy_tail else final_plain_diagnostic
+    )
+    if (
+        structured_stream
+        and not successful_terminal
+        and final_diagnostic_has_policy_block(plain_policy, claude=policy_tail)
+    ):
         plain_policy_block_error = summary(plain_policy, None)
     plain_transient_error = None
     if structured_stream and not successful_terminal and final_diagnostic_has_transient_failure(final_plain_diagnostic):
         plain_transient_error = summary(final_plain_diagnostic, None)
     if (
-        adapter_name == "cursor-cli"
+        agent_stream.plain_rate_limit
         and structured_stream
         and not successful_terminal
         and rate_limit_error is None
         and final_plain_diagnostic
         and _looks_rate_limited(final_plain_diagnostic)
     ):
-        # Cursor reports a rate/usage limit only as the CLI's own stderr text
-        # (no error event), which stream_events sees as the final non-JSON line.
         rate_limit_error = summary(final_plain_diagnostic, None)
     return StreamStatus(
         activity_ok=not raw_failures,
         log_ok=not readable_failures and not resume_failures,
         resume_ok=not resume_failures,
-        terminal_record=terminal_record,
-        structured_error=structured_error,
+        terminal_record=tracker.terminal_record,
+        structured_error=tracker.structured_error,
         rate_limit_error=rate_limit_error,
         policy_block_error=policy_block_error,
         plain_policy_block_error=plain_policy_block_error,
@@ -1260,14 +510,14 @@ def stream_events(
         successful_terminal=successful_terminal,
         terminal_error=_terminal_error(
             adapter_name,
-            terminal_record,
-            pi_agent_ended=pi_agent_ended,
-            pi_terminating_tool_completed=pi_terminating_tool_completed,
+            tracker.terminal_record,
+            pi_agent_ended=tracker.agent_ended,
+            pi_terminating_tool_completed=tracker.terminating_tool_completed,
         ),
         plain_diagnostics=tuple(plain_diagnostics),
         final_plain_diagnostic=final_plain_diagnostic,
         final_plain_line_count=final_plain_line_count,
-        subagent_results=tuple(subagent_results),
+        subagent_results=tuple(tracker.subagent_results),
         usage=usage_totals.as_payload(adapter_name),
     )
 
