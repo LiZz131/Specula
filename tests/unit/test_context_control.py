@@ -194,6 +194,19 @@ def test_internal_yield_compacts_and_continues_original_session(
     else:
         assert usage["usage_complete"] is False  # The fixture did not provide compaction usage.
         assert usage["total_cost_usd"] is None
+    # Codex keeps its latest session snapshot; every other agent's turns are
+    # summed, Copilot CLI's cumulative snapshots included (#23, kept as is).
+    latest = agent == "codex"
+    assert usage == {
+        "agent": agent,
+        "session_id": "original-session",
+        "total_cost_usd": None,
+        "usage": {"total_tokens": None, "cached_input_tokens": None},
+        "usage_complete": False,
+        "observed_cost_usd": 2.0 if latest else 3.0,
+        "observed_usage": {"total_tokens": 200 if latest else 300, "cached_input_tokens": 20 if latest else 30},
+        "usage_scope": "partial; inspect context compaction receipts",
+    }
 
 
 def test_accounting_includes_compaction_and_does_not_invent_missing_cost(tmp_path: Path) -> None:
@@ -207,6 +220,18 @@ def test_accounting_includes_compaction_and_does_not_invent_missing_cost(tmp_pat
     assert json.loads(target.read_text())["total_cost_usd"] is None
     assert json.loads(target.read_text())["observed_cost_usd"] == 0.2
     assert json.loads(target.read_text())["usage_complete"] is False
+
+
+@pytest.mark.parametrize("agent", ["codex", "copilot-cli", "cursor-cli", "agy", "claude", "unknown"])
+def test_compaction_usage_is_unknown_without_the_agents_hook(agent: str) -> None:
+    # Codex reports context size, Copilot CLI no usage (#22); the receipt's
+    # other agents' fields are not read for them.
+    receipt = {
+        "usage_payload": {"session_id": "s", "total_cost_usd": 1.0, "usage": {"input_tokens": 1}},
+        "pi_usage": {"input": 10, "output": 4, "cost": {"total": 0.2}},
+        "opencode_usage": [{"tokens": {"input": 1, "output": 1}, "cost": 0.1}],
+    }
+    assert runner.compaction_usage(agent, receipt) is None
 
 
 @pytest.mark.parametrize("agent", ["", "claude-code", "codex", "copilot", "pi"])
