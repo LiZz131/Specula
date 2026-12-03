@@ -1,5 +1,6 @@
 """Agent spec for Pi."""
 
+from . import render
 from .spec import AgentSpec, AgentStream, Record
 
 
@@ -28,11 +29,6 @@ def _session_id(record: Record) -> object | None:
 
 
 def _terminal_error(record: object | None, agent_ended: bool, terminating_tool_completed: bool) -> str | None:
-    # Imported here: the registry itself imports only the standard library.
-    try:
-        from ..utils.text import summary
-    except ImportError:  # Run by path: ``utils`` is a top-level package beside ``agents``.
-        from utils.text import summary  # type: ignore[import-not-found, no-redef]
     if not isinstance(record, dict):
         return "stream ended without a Pi assistant message_end event"
     message = record.get("message")
@@ -48,7 +44,7 @@ def _terminal_error(record: object | None, agent_ended: bool, terminating_tool_c
             missing.append("an agent_end event")
         return f"final Pi assistant stopReason was toolUse without {' and '.join(missing)}"
     if normalized_reason != "stop":
-        detail = summary(str(reason), 60) if reason is not None else "missing"
+        detail = render.summary(str(reason), 60) if reason is not None else "missing"
         return f"final Pi assistant stopReason was {detail}; expected stop"
     return None
 

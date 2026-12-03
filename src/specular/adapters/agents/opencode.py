@@ -1,5 +1,6 @@
 """Agent spec for OpenCode."""
 
+from . import render
 from .spec import AgentSpec, AgentStream, Record
 
 
@@ -14,17 +15,12 @@ def _session_id(record: Record) -> object | None:
 
 
 def _terminal_error(record: object | None, agent_ended: bool, terminating_tool_completed: bool) -> str | None:
-    # Imported here: the registry itself imports only the standard library.
-    try:
-        from ..utils.text import summary
-    except ImportError:  # Run by path: ``utils`` is a top-level package beside ``agents``.
-        from utils.text import summary  # type: ignore[import-not-found, no-redef]
     if not isinstance(record, dict):
         return "stream ended without an OpenCode step_finish event"
     part = record.get("part")
     reason = part.get("reason") if isinstance(part, dict) else None
     if not isinstance(reason, str) or reason.casefold() != "stop":
-        detail = summary(str(reason), 60) if reason is not None else "missing"
+        detail = render.summary(str(reason), 60) if reason is not None else "missing"
         return f"final OpenCode step_finish reason was {detail}; expected stop"
     return None
 
