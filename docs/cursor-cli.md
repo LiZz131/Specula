@@ -52,8 +52,15 @@ Specular checks your Cursor plan usage only when `SPECULAR_CURSOR_QUOTA=1` is se
 
 With `--orchestration=single-session` and `--incremental`, Cursor CLI has no command that compacts a conversation from a script. When the controller requests compaction, Specular continues the same chat without compacting it, as with Antigravity CLI; Cursor summarizes the conversation itself when the context window fills. Policy recovery likewise skips its compaction step for Cursor CLI: after the same-session continuations it starts a fresh conversation.
 
-## Limitations
+## Sandbox
 
-- The optional agent sandbox (`SPECULAR_SANDBOX=on`) is not available for Cursor CLI.
+With `SPECULAR_SANDBOX=on`, Cursor runs in the same sandbox as Claude Code and Codex (see [Optional sandbox dependencies](Usage.md#optional-sandbox-dependencies)). Cursor exits unless it can write its own state, so the sandbox also allows writes to this workspace's entries in Cursor's state directories, following the names Cursor CLI uses:
+
+- `chats/<MD5 of the directory>` in Cursor's configuration directory (`~/.cursor`, or `CURSOR_CONFIG_DIR`);
+- in `projects` under Cursor's data directory (`~/.cursor`, or `CURSOR_DATA_DIR`): the entries named after the directory, after its Git root, and after each directory Specular adds with `--add-dir` (Cursor trusts each one), and the directory of the workspace's worker socket.
+
+On every launch, even with `--sandbox disabled`, Cursor checks that its own sandbox can run on this host: it writes a temporary policy file to `CURSOR_SANDBOX_POLICY_DIR` (`~/.cursor/sandbox-policies` by default), runs its sandbox helper with it, and deletes it. The adapter points `CURSOR_SANDBOX_POLICY_DIR` to a directory private to the launch, removed afterwards, so `~/.cursor/sandbox-policies`, which also holds the walk cache of Cursor's own sandbox, stays read-only. Everything else, including `mcp.json`, skills, rules, hooks, plugins, and other workspaces' chats and project data, stays read-only. If a Cursor CLI release names these entries differently, Cursor fails to start in the sandbox (for example `EROFS` or `Failed to trust workspace`); the adapter follows Cursor CLI 2026.12.01.
+
+## Limitations
 - Cursor does not provide Specular's agent-side stop gate.
 - `--max-turns` is accepted but not enforced.

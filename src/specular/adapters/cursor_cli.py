@@ -22,6 +22,7 @@ Authenticate first with `cursor-agent login` or set CURSOR_API_KEY.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -35,6 +36,7 @@ from pathlib import Path
 if __package__:
     from .utils.json_cli import AdapterArgumentError, AdapterOptions, parse_options, run_json_cli
     from .utils.resume import ResumeStateError, read_session_id
+    from .utils.sandbox import wrap as wrap_in_sandbox
 else:
     from utils.json_cli import (  # type: ignore[import-not-found, no-redef]
         AdapterArgumentError,
@@ -43,6 +45,7 @@ else:
         run_json_cli,
     )
     from utils.resume import ResumeStateError, read_session_id  # type: ignore[import-not-found, no-redef]
+    from utils.sandbox import wrap as wrap_in_sandbox  # type: ignore[import-not-found, no-redef]
 
 HELP = __doc__
 SPECULAR_ROOT = Path(__file__).resolve().parents[3]
@@ -98,6 +101,59 @@ def _chat_exists(env: dict[str, str], session_id: str) -> bool | None:
         return any((workspace / session_id / name).is_file() for workspace in root.iterdir() for name in _CHAT_FILES)
     except OSError:
         return None
+
+
+def _cursor_slug(path: str) -> str:
+    """Cursor's name for a directory under projects: every run of other characters becomes one '-'."""
+    return re.sub(r"[^a-zA-Z0-9]+", "-", path).strip("-")
+
+
+def _cursor_project_root(cwd: Path) -> Path:
+    """The directory Cursor keeps per-project data for: the nearest one up from cwd holding .git, else cwd."""
+    return next((directory for directory in (cwd, *cwd.parents[:-1]) if (directory / ".git").exists()), cwd)
+
+
+def _cursor_worker_dir(env: dict[str, str], data: Path, root: Path) -> Path:
+    """Where Cursor puts the project's worker socket: under projects, shortened to fit a socket path."""
+    base = str(data / "projects")
+    if len(base) > 83:
+        base = str(data)
+        if len(base) > 83:
+            tmp = (env.get("TMPDIR") or env.get("TMP") or env.get("TEMP") or "/tmp").rstrip("/") or "/"
+            base = os.path.join(tmp, ".cursor") if len(os.path.join(tmp, ".cursor")) <= 83 else "/tmp/.cursor"
+    path = os.path.join(base, _cursor_slug(str(root)))
+    if len(path) > 91:
+        path = f"{path[:83]}-{hashlib.sha256(path.encode()).hexdigest()[:7]}"
+    return Path(path)
+
+
+def _sandbox_state_dirs(env: dict[str, str], cwd: Path, extra_dirs: list[str]) -> list[str]:
+    """This workspace's Cursor state directories, which a launch may write under SPECULAR_SANDBOX=on.
+
+    Cursor exits unless it can write them. They follow the naming of Cursor CLI
+    2026.12.01: its chats, ``chats/<MD5 of cwd>`` in the configuration directory
+    (the layout _chat_exists reads), and in ``projects`` under CURSOR_DATA_DIR
+    (not the configuration directory) the entries named after cwd (workspace
+    trust, transcripts), after its Git root (worker log, MCP approvals), after
+    each --add-dir directory (workspace trust), and the worker socket
+    directory. Other workspaces' entries stay read-only. The
+    directories are created first because srt ignores a write path that does
+    not exist.
+    """
+    data = Path(env.get("CURSOR_DATA_DIR", "").strip() or Path(env.get("HOME") or Path.home()) / ".cursor")
+    root = _cursor_project_root(cwd)
+    paths = dict.fromkeys(
+        [
+            _chats_root(env) / hashlib.md5(str(cwd).encode()).hexdigest(),
+            data / "projects" / _cursor_slug(str(cwd)),
+            data / "projects" / _cursor_slug(str(root)),
+            _cursor_worker_dir(env, data, root),
+            *(data / "projects" / _cursor_slug(directory) for directory in extra_dirs),
+        ]
+    )
+    for path in paths:
+        path.mkdir(parents=True, exist_ok=True)
+    return [str(path) for path in paths]
 
 
 def _extra_workspace_dirs(env: dict[str, str], cwd: Path) -> list[str]:
@@ -273,7 +329,8 @@ def main(argv: list[str]) -> int:
         command += ["--resume", session_id]
     if options.model:
         command += ["--model", options.model]
-    for directory in _extra_workspace_dirs(child_env, Path.cwd()):
+    extra_dirs = _extra_workspace_dirs(child_env, Path.cwd())
+    for directory in extra_dirs:
         command += ["--add-dir", directory]
 
     try:
@@ -284,16 +341,32 @@ def main(argv: list[str]) -> int:
         return 1
     servers = _run_servers(child_env)
     plugin_parent: Path | None = None
+    policy_dir: Path | None = None
     try:
         if servers:
             plugin_parent = Path(tempfile.mkdtemp(prefix="cursor-plugin-", dir=_plugin_location(child_env)))
             command += ["--plugin-dir", str(_write_plugin(plugin_parent, servers))]
+        if child_env.get("SPECULAR_SANDBOX", "").lower() == "on":
+            # On every launch, even with its own sandbox off, Cursor checks that sandbox
+            # with a temporary policy file in CURSOR_SANDBOX_POLICY_DIR and exits if it
+            # cannot write it. A directory private to this launch keeps the default,
+            # ~/.cursor/sandbox-policies, which also holds the walk cache of Cursor's
+            # sandbox, read-only.
+            policy_dir = Path(tempfile.mkdtemp(prefix="cursor-sandbox-policies-", dir=_plugin_location(child_env)))
+            child_env["CURSOR_SANDBOX_POLICY_DIR"] = str(policy_dir)
+            command = wrap_in_sandbox(
+                command,
+                child_env.get("SPECULAR_WORK_DIR") or os.getcwd(),
+                write=[*_sandbox_state_dirs(child_env, Path.cwd(), extra_dirs), str(policy_dir)],
+            )
         return run_json_cli("cursor-cli", command, stream_options, child_env=child_env)
     finally:
         options.cleanup()
         stream_options.cleanup()
         if plugin_parent is not None:
             shutil.rmtree(plugin_parent, ignore_errors=True)
+        if policy_dir is not None:
+            shutil.rmtree(policy_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

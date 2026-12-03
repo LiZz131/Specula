@@ -38,7 +38,7 @@ Model checking can be long-running and memory-intensive. On machines with limite
 
 The agent sandbox is **disabled by default** and its dependencies are **not installed** by `specular setup`. Normal runs do not need SRT or Bubblewrap.
 
-To enable the sandbox for Claude Code or Codex, install Node.js 20.11+ and SRT:
+To enable the sandbox for Claude Code, Codex, or Cursor CLI, install Node.js 20.11+ and SRT:
 
 ```bash
 npm install -g @anthropic-ai/sandbox-runtime
@@ -53,7 +53,7 @@ Linux and WSL2 also require:
 
 macOS uses the built-in Seatbelt sandbox instead of Bubblewrap. The sandbox is a guardrail rather than a security boundary; its default policy restricts writes but leaves reads and network access open.
 
-Enable it per run with `SPECULAR_SANDBOX=on`. A full pipeline also needs write access to the target checkout and its build caches, for example:
+Enable it per run with `SPECULAR_SANDBOX=on`. The other agents do not support the sandbox yet: with `SPECULAR_SANDBOX=on` they print a warning and run without it. A full pipeline also needs write access to the target checkout and its build caches, for example:
 
 ```bash
 export SPECULAR_SANDBOX=on

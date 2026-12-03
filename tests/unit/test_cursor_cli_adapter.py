@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 
+from specular.adapters import cursor_cli
 from specular.adapters.utils.event_stream import stream_events
 from specular.adapters.utils.policy import POLICY_BLOCKED_RC
 from specular.adapters.utils.transient import TRANSIENT_FAILURE_RC
@@ -278,7 +279,15 @@ def _env(tmp_path: Path, bin_dir: Path, **extra: str) -> dict[str, str]:
         key: value
         for key, value in os.environ.items()
         if not key.startswith(
-            ("CURSOR_", "SPECULAR_TLC_TOOL_", "SPECULAR_CONTEXT_", "SPECULAR_PHASE", "SPECULAR_TARGET", "SPECULAR_WORK")
+            (
+                "CURSOR_",
+                "SPECULAR_TLC_TOOL_",
+                "SPECULAR_CONTEXT_",
+                "SPECULAR_PHASE",
+                "SPECULAR_TARGET",
+                "SPECULAR_WORK",
+                "SPECULAR_SANDBOX",
+            )
         )
     }
     env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
@@ -866,6 +875,109 @@ def test_plugin_left_by_a_killed_adapter_stays_in_the_run_directory(tmp_path: Pa
     assert result.returncode != 0
     plugin = Path(seen.read_text())
     assert plugin.is_dir() and plugin.parent.parent == tools
+
+
+def _recording_node(bin_dir: Path, calls: Path) -> None:
+    """A fake `node` that records the sandbox backend's arguments and runs the wrapped command."""
+    node = bin_dir / "node"
+    node.write_text(
+        f'#!/usr/bin/env bash\nprintf "%s\\n" "$@" > {str(calls)!r}\n'
+        'while [[ "$1" != "--" ]]; do shift; done\nshift\nexec "$@"\n',
+        encoding="utf-8",
+    )
+    node.chmod(0o755)
+
+
+def test_sandbox_wraps_cursor_and_allows_only_its_state_dirs(tmp_path: Path) -> None:
+    bin_dir, capture, calls = tmp_path / "bin", tmp_path / "capture.json", tmp_path / "sandbox-args.txt"
+    _recording_cli(bin_dir, capture)
+    _recording_node(bin_dir, calls)
+    work_dir = tmp_path / "run"
+    work_dir.mkdir()
+    workspace = tmp_path / "repo" / "sub"
+    workspace.mkdir(parents=True)
+    (tmp_path / "repo" / ".git").mkdir()
+    env = _env(
+        tmp_path,
+        bin_dir,
+        SPECULAR_SANDBOX="on",
+        SPECULAR_SANDBOX_BACKEND="/x/backend.mjs",
+        SPECULAR_WORK_DIR=str(work_dir),
+        SPECULAR_TLC_TOOL_JSON=_tlc_tool_json(),
+        CURSOR_DATA_DIR=str(tmp_path / "cursor-data"),
+    )
+    result = _run(["--prompt=x", f"--log={tmp_path / 'p.log'}"], env, workspace)
+    assert result.returncode == 0, result.stderr
+
+    recorded = json.loads(capture.read_text())
+    policies = recorded["env"]["CURSOR_SANDBOX_POLICY_DIR"]
+    # Only this workspace's chats and project entries (named after the directory,
+    # its Git root, the worker socket, and each --add-dir directory, which Cursor
+    # trusts too); and the directory for the policy file of the check Cursor runs
+    # on its own sandbox, private to this launch and removed after it.
+    argv = recorded["argv"]
+    add_dirs = [argv[i + 1] for i, arg in enumerate(argv) if arg == "--add-dir"]
+    assert str(work_dir) in add_dirs
+    projects = tmp_path / "cursor-data" / "projects"
+    state = [
+        tmp_path / "cursor-config" / "chats" / hashlib.md5(str(workspace).encode()).hexdigest(),
+        projects / cursor_cli._cursor_slug(str(workspace)),
+        projects / cursor_cli._cursor_slug(str(tmp_path / "repo")),
+        cursor_cli._cursor_worker_dir(env, tmp_path / "cursor-data", tmp_path / "repo"),
+        *(projects / cursor_cli._cursor_slug(directory) for directory in add_dirs),
+    ]
+    args = calls.read_text().splitlines()
+    separator = args.index("--")
+    assert args[:separator] == [
+        "/x/backend.mjs",
+        "--workspace",
+        str(work_dir),
+        *[item for path in [*map(str, state), policies] for item in ("--write", path)],
+    ]
+    assert all(path.is_dir() for path in state)  # srt ignores a write path that does not exist
+    assert Path(policies).name.startswith("cursor-sandbox-policies-") and not Path(policies).exists()
+    # The sandbox wraps the whole Cursor command, including the run's plugin.
+    assert args[separator + 1 :] == ["cursor-agent", *recorded["argv"]]
+    assert "--plugin-dir" in recorded["argv"]
+
+
+def test_sandbox_off_launches_cursor_directly(tmp_path: Path) -> None:
+    bin_dir, capture, calls = tmp_path / "bin", tmp_path / "capture.json", tmp_path / "sandbox-args.txt"
+    _recording_cli(bin_dir, capture)
+    _recording_node(bin_dir, calls)
+    for extra in ({}, {"SPECULAR_SANDBOX": "off"}):
+        result = _run(["--prompt=x", f"--log={tmp_path / 'p.log'}"], _env(tmp_path, bin_dir, **extra), tmp_path)
+        assert result.returncode == 0, result.stderr
+    assert not calls.exists()
+    assert "CURSOR_SANDBOX_POLICY_DIR" not in json.loads(capture.read_text())["env"]
+    assert not (tmp_path / "home" / ".cursor" / "projects").exists()
+
+
+def test_sandbox_project_entries_follow_cursors_naming(tmp_path: Path) -> None:
+    # The names Cursor CLI 2026.12.01 created with CURSOR_DATA_DIR=/tmp/cursor-golden-data
+    # in this directory: one after the directory, and the worker socket directory,
+    # cut at 83 characters and given a hash because the path exceeds 91.
+    data = Path("/tmp/cursor-golden-data")
+    root = Path("/tmp/cursor-golden/a-workspace-directory-with-a-rather-long-name-to-exceed-the-socket-limit")
+    assert (
+        cursor_cli._cursor_slug(str(root))
+        == "tmp-cursor-golden-a-workspace-directory-with-a-rather-long-name-to-exceed-the-socket-limit"
+    )
+    assert cursor_cli._cursor_worker_dir({}, data, root) == (
+        data / "projects" / "tmp-cursor-golden-a-workspace-directory-with-a-rat-a9a6fde"
+    )
+    home = Path("/home/u/.cursor")
+    assert cursor_cli._cursor_worker_dir({}, home, Path("/w/short")) == home / "projects" / "w-short"
+    # A long data directory moves the socket out of it, to TMPDIR.
+    long_data = Path("/" + "d" * 90)
+    assert cursor_cli._cursor_worker_dir({"TMPDIR": "/scratch/"}, long_data, Path("/w")) == Path("/scratch/.cursor/w")
+    # The project root is the nearest directory up holding .git, else the directory itself.
+    (tmp_path / "repo" / "a" / "b").mkdir(parents=True)
+    (tmp_path / "repo" / ".git").write_text("gitdir: elsewhere")  # a worktree's .git file counts too
+    assert cursor_cli._cursor_project_root(tmp_path / "repo" / "a" / "b") == tmp_path / "repo"
+    # A path outside any repository (tmp_path itself may be inside one).
+    plain = Path("/nonexistent-specular-test/plain")
+    assert cursor_cli._cursor_project_root(plain) == plain
 
 
 def test_plugin_is_removed_when_cursor_fails(tmp_path: Path) -> None:
