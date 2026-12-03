@@ -2,7 +2,7 @@
 
 from . import render
 from .render import diagnostic_event, diagnostic_message, line_event, text_event
-from .spec import AgentSpec, AgentStream, LogEvent, Record
+from .spec import AgentSpec, AgentStream, LogEvent, Record, StreamTracker
 
 
 def _error_payload(record: Record) -> object | None:
@@ -50,11 +50,24 @@ def _is_tool_echo(record: Record) -> bool:
     return record.get("type") == "item.completed" and isinstance(item, dict) and item.get("type") == "command_execution"
 
 
+class _Tracker(StreamTracker):
+    def observe(self, record: object, new_error: bool, errors_pending: bool) -> bool:
+        if not isinstance(record, dict) or record.get("type") not in {"turn.completed", "turn.failed"}:
+            return False
+        self.terminal_record = record
+        self.successful_terminal = record.get("type") == "turn.completed"
+        return self.successful_terminal
+
+
 SPEC = AgentSpec(
     name="codex",
     model_env="CODEX_MODEL",
     effort_env="CODEX_EFFORT",
     stream=AgentStream(
-        error_payload=_error_payload, session_id=_session_id, parser=_events, is_tool_echo=_is_tool_echo
+        error_payload=_error_payload,
+        session_id=_session_id,
+        parser=_events,
+        is_tool_echo=_is_tool_echo,
+        tracker=_Tracker,
     ),
 )

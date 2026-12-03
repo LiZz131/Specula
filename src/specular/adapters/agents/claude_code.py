@@ -4,7 +4,7 @@ from collections.abc import Callable
 
 from . import render
 from .render import line_event, text_event
-from .spec import AgentSpec, AgentStream, LogEvent, Record
+from .spec import AgentSpec, AgentStream, LogEvent, Record, StreamTracker
 
 
 def result_failed(record: Record) -> bool:
@@ -91,6 +91,15 @@ def _is_tool_echo(record: Record) -> bool:
     return record.get("type") == "user"
 
 
+class _Tracker(StreamTracker):
+    def observe(self, record: object, new_error: bool, errors_pending: bool) -> bool:
+        if not isinstance(record, dict) or record.get("type") != "result":
+            return False
+        self.terminal_record = record
+        self.successful_terminal = not result_failed(record)
+        return self.successful_terminal
+
+
 SPEC = AgentSpec(
     name="claude-code",
     alternate_names=("claude",),
@@ -107,5 +116,8 @@ SPEC = AgentSpec(
         session_id=_session_id,
         parser=_events,
         is_tool_echo=_is_tool_echo,
+        tracker=_Tracker,
+        # Claude Code prints a policy diagnostic followed by Request ID lines.
+        plain_policy_block_tail=True,
     ),
 )

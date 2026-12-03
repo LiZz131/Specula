@@ -1,10 +1,16 @@
 """Agent spec for Pi."""
 
+from __future__ import annotations
+
 import json
+from typing import TYPE_CHECKING
 
 from . import render
 from .render import diagnostic_event, diagnostic_message, line_event, text_event
-from .spec import AgentSpec, AgentStream, LogEvent, Record
+from .spec import AgentSpec, AgentStream, LogEvent, Record, StreamTracker
+
+if TYPE_CHECKING:
+    from ..utils.usage import PiSubagentResult
 
 
 def failed_message(record: object) -> Record | None:
@@ -165,6 +171,41 @@ def _activity_line(record: Record, raw_line: bytes) -> bytes:
     return json.dumps(compact, ensure_ascii=False, separators=(",", ":")).encode() + newline
 
 
+def _subagent_results(record: object) -> list[PiSubagentResult]:
+    try:
+        from ..utils.usage import pi_subagent_results
+    except ImportError:  # Run by path: ``utils`` is a top-level package beside ``agents``.
+        from utils.usage import pi_subagent_results  # type: ignore[import-not-found, no-redef]
+    return pi_subagent_results(record)
+
+
+class _Tracker(StreamTracker):
+    def observe(self, record: object, new_error: bool, errors_pending: bool) -> bool:
+        clears = False
+        if (
+            isinstance(record, dict)
+            and record.get("type") == "message_end"
+            and isinstance(record.get("message"), dict)
+            and record["message"].get("role") == "assistant"
+        ):
+            self.terminal_record = record
+            self.agent_ended = False
+            self.terminating_tool_completed = False
+            self.structured_error = stop_error(record)
+            reason = record["message"].get("stopReason")
+            self.successful_terminal = isinstance(reason, str) and reason.casefold() == "stop"
+            clears = self.successful_terminal
+        elif terminating_tool_succeeded(record):
+            self.terminating_tool_completed = True
+        elif isinstance(record, dict) and record.get("type") == "agent_end":
+            self.agent_ended = True
+            if self.terminating_tool_completed:
+                self.successful_terminal = True
+                clears = True
+        self.subagent_results.extend(_subagent_results(record))
+        return clears
+
+
 SPEC = AgentSpec(
     name="pi",
     model_env="PI_MODEL",
@@ -175,5 +216,7 @@ SPEC = AgentSpec(
         terminal_error=_terminal_error,
         parser=_events,
         activity_line=_activity_line,
+        tracker=_Tracker,
+        fragments_replace_message=True,
     ),
 )
