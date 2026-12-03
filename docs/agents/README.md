@@ -6,7 +6,7 @@ Specular runs third-party coding-agent CLIs, called **agents**, to do the work o
 - [The matrix](#capability-matrix) shows, for each agent and each capability, its support status.
 - [Capabilities](#capabilities) defines each capability and says what Specular does when an agent does not provide it.
 
-Each agent's page describes how its adapter provides each capability (flags, environment variables, files, protocols and required CLI versions), how to install and authenticate the agent, and its limitations. To add a page for a new agent, copy the [agent page template](_template.md).
+Each agent's page describes how its adapter provides each capability (flags, environment variables, files, protocols and required CLI versions), how to install and authenticate the agent, and its limitations. To add a new agent, follow [Adding an agent](adding-an-agent.md); its page starts from the [agent page template](_template.md).
 
 | Agent | `--agent` value | Agent page |
 |---|---|---|
