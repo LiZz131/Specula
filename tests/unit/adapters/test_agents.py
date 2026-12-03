@@ -78,6 +78,15 @@ class AgentLookup(unittest.TestCase):
             with self.subTest(agent=name):
                 self.assertEqual(spec.traits.last_message_file, name == "codex")
 
+    def test_quota_query(self) -> None:
+        # Every agent either has a quota query or says why it has none.
+        queried = {"claude-code", "cursor-cli"}
+        for name, spec in AGENTS.items():
+            with self.subTest(agent=name):
+                self.assertEqual(spec.traits.quota_query, name in queried)
+                self.assertEqual(spec.quota is not None, name in queried)
+                self.assertEqual(spec.no_quota_reason is None, name in queried)
+
     def test_compaction_clients_do_not_import_the_copilot_sdk(self) -> None:
         script = "import sys, specular.native_compaction; print('copilot' in sys.modules)"
         result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)

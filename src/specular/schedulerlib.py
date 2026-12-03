@@ -281,20 +281,22 @@ class Scheduler:
         queries: list[tuple[str, str | None]] = []
         for agent in agents:
             # A check that does not depend on the model is asked once per agent.
-            per_model = (models or {}).get(agent) if agent in quota.MODEL_DEPENDENT_CHECKS else None
+            agent_quota = quota.agent_quota(agent)
+            model_dependent = agent_quota is not None and agent_quota.model_dependent
+            per_model = (models or {}).get(agent) if model_dependent else None
             queries += [(agent, model) for model in sorted(per_model or {None}, key=str)]
         for agent, model in queries:
             check = quota.check_for_agent(agent)
-            if check is None:
+            agent_quota = quota.agent_quota(agent)
+            if check is None or agent_quota is None:
                 continue
             query = quota.QuotaQuery(usage_script=EXP_DIR / "usage.sh", claude_alias=self.claude_alias, model=model)
             try:
                 status = check(query)
             except Exception:  # a failing check must not stop the scheduler
                 status = quota.QuotaStatus(error="fetch")
-            # Raw provider output for debugging; Claude's keeps its old name.
-            name = ".usage.json" if agent == "claude-code" else f".usage-{agent}.json"
-            Path(f"{self.log_dir}/{name}").write_bytes(status.raw)
+            # Raw provider output for debugging.
+            Path(f"{self.log_dir}/{agent_quota.raw_output_file}").write_bytes(status.raw)
             if status.error:
                 kind = "parse" if status.error == "parse" else "fetch"
                 self.log(f"WARN: usage {kind} failed for {agent}")

@@ -95,4 +95,5 @@ SPEC = AgentSpec(
     effort_env="OPENCODE_EFFORT",
     traits=AgentTraits(native_compaction=True),
     compact=compact,
+    no_quota_reason="usage depends on the provider OpenCode is configured with",
 )

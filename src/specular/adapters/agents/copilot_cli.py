@@ -54,4 +54,5 @@ SPEC = AgentSpec(
     model_env="COPILOT_MODEL",
     traits=AgentTraits(native_compaction=True),
     compact=compact,
+    no_quota_reason="Copilot has no documented query for remaining quota",
 )

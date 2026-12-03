@@ -1,4 +1,4 @@
-"""Per-agent quota checks (quota.QUOTA_CHECKS) and the call sites that use them."""
+"""Per-agent quota checks (an agent spec's quota query) and the call sites that use them."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import os
 import tempfile
 import time
 import unittest
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
@@ -16,6 +16,7 @@ from unittest import mock
 from specular import phaselib, quota
 from specular import pipelinelib as pl
 from specular import schedulerlib as sl
+from specular.adapters.agents import AGENTS, AgentQuota, AgentSpec, AgentTraits
 
 AGENT = "agent-under-test"  # registered with a fake check where a test needs one
 UNCHECKED = "agent-without-check"  # never registered
@@ -29,6 +30,17 @@ def window(used: float, *, minutes: int | None = 60, resets_in: float | None = N
 
 def fake_check(*statuses: quota.QuotaStatus) -> mock.Mock:
     return mock.Mock(side_effect=list(statuses)) if statuses else mock.Mock(return_value=quota.QuotaStatus())
+
+
+def registered(
+    checks: Mapping[str, quota.QuotaCheck], *, model_dependent: bool = False, clear: bool = False
+) -> mock._patch[object]:
+    """Patch the registry quota.py reads so each named agent has its check."""
+    agents: dict[str, AgentSpec] = {} if clear else dict(AGENTS)
+    for name, check in checks.items():
+        agent_quota = AgentQuota(check=check, raw_output_file=f".usage-{name}.json", model_dependent=model_dependent)
+        agents[name] = AgentSpec(name=name, traits=AgentTraits(quota_query=True), quota=agent_quota)
+    return mock.patch.object(quota, "AGENTS", agents)
 
 
 def wait(agent: str, sleeps: list[float], logs: list[str], **kwargs: object) -> None:
@@ -82,7 +94,7 @@ class TestWaitForQuota(unittest.TestCase):
         check = fake_check(quota.QuotaStatus(windows=(over,)), quota.QuotaStatus(windows=(window(0),)))
         sleeps: list[float] = []
         logs: list[str] = []
-        with mock.patch.dict(quota.QUOTA_CHECKS, {AGENT: check}):
+        with registered({AGENT: check}):
             wait(AGENT, sleeps, logs, model="model-under-test")
         self.assertEqual(check.call_count, 2)
         self.assertEqual(check.call_args.args[0].model, "model-under-test")
@@ -94,7 +106,7 @@ class TestWaitForQuota(unittest.TestCase):
         sleeps: list[float] = []
         logs: list[str] = []
         with (
-            mock.patch.dict(quota.QUOTA_CHECKS, {AGENT: fake_check(quota.QuotaStatus(windows=(over,)))}),
+            registered({AGENT: fake_check(quota.QuotaStatus(windows=(over,)))}),
             self.assertRaises(SystemExit),
         ):
             wait(AGENT, sleeps, logs)
@@ -104,7 +116,7 @@ class TestWaitForQuota(unittest.TestCase):
     def test_a_check_that_raises_leaves_the_usage_unknown(self) -> None:
         sleeps: list[float] = []
         logs: list[str] = []
-        with mock.patch.dict(quota.QUOTA_CHECKS, {AGENT: mock.Mock(side_effect=RuntimeError)}):
+        with registered({AGENT: mock.Mock(side_effect=RuntimeError)}):
             wait(AGENT, sleeps, logs)
         self.assertEqual((sleeps, logs), ([], ["WARN: usage fetch failed, proceeding"]))
 
@@ -136,10 +148,10 @@ class TestCallSites(unittest.TestCase):
         self.assertIsNone(p.parse_args(["--agent=codex", "t|g|l|r"]))
         agent = p._agent_selection("analyze").agent
         with mock.patch.object(p, "wait_for_quota") as waited:
-            with mock.patch.dict(quota.QUOTA_CHECKS, clear=True):
+            with registered({}, clear=True):
                 p.wait_for_phase_quota("analyze")
             waited.assert_not_called()
-            with mock.patch.dict(quota.QUOTA_CHECKS, {agent: fake_check()}):
+            with registered({agent: fake_check()}):
                 p.wait_for_phase_quota("analyze")
         self.assertEqual(waited.call_args.kwargs["agent"], agent)
 
@@ -147,7 +159,7 @@ class TestCallSites(unittest.TestCase):
         phase = phaselib.Phase()
         phase._rate_limit_agent = AGENT
         with (
-            mock.patch.dict(quota.QUOTA_CHECKS, {AGENT: fake_check()}),
+            registered({AGENT: fake_check()}),
             mock.patch.object(quota, "wait_for_quota") as waited,
             mock.patch("specular.phaselib.time.sleep") as sleep,
         ):
@@ -165,7 +177,7 @@ class TestCallSites(unittest.TestCase):
             s.log = lambda msg: None  # type: ignore[method-assign]
             s.threshold, s.threshold_7day = SHORT, LONG
             s.task_flags = [f"--agent={AGENT}"]
-            with mock.patch.dict(quota.QUOTA_CHECKS, checks):
+            with registered(checks):
                 self.assertEqual(s.quota_agents(0), [AGENT])
                 self.assertFalse(s.check_usage(list(checks)))
             self.assertEqual((Path(tmp) / ".reset_at").read_text(), over.resets_at)
@@ -176,19 +188,19 @@ class TestCallSites(unittest.TestCase):
     def test_scheduler_proceeds_when_a_check_raises(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             s = Sched(tmp)
-            with mock.patch.dict(quota.QUOTA_CHECKS, {AGENT: mock.Mock(side_effect=RuntimeError)}):
+            with registered({AGENT: mock.Mock(side_effect=RuntimeError)}):
                 self.assertTrue(s.check_usage([AGENT]))
         self.assertEqual(s.lines, [f"WARN: usage fetch failed for {AGENT}"])
 
     def test_scheduler_asks_a_check_once_unless_it_depends_on_the_model(self) -> None:
         models = {AGENT: {"model-a", "model-b"}}
         check = fake_check()
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(quota.QUOTA_CHECKS, {AGENT: check}):
+        with tempfile.TemporaryDirectory() as tmp, registered({AGENT: check}):
             s = Sched(tmp)
             self.assertTrue(s.check_usage([AGENT], models))
             self.assertEqual([call.args[0].model for call in check.call_args_list], [None])
             check.reset_mock()
-            with mock.patch.object(quota, "MODEL_DEPENDENT_CHECKS", {AGENT}):
+            with registered({AGENT: check}, model_dependent=True):
                 self.assertTrue(s.check_usage([AGENT], models))
             self.assertEqual([call.args[0].model for call in check.call_args_list], ["model-a", "model-b"])
 
@@ -208,8 +220,7 @@ class TestCallSites(unittest.TestCase):
         with (
             tempfile.TemporaryDirectory() as tmp,
             mock.patch.dict(os.environ, {"SPECULAR_MODEL": "model-from-env"}),
-            mock.patch.dict(quota.QUOTA_CHECKS, {AGENT: check}, clear=True),
-            mock.patch.object(quota, "MODEL_DEPENDENT_CHECKS", {AGENT}),
+            registered({AGENT: check}, model_dependent=True, clear=True),
         ):
             config = Path(tmp) / "agents.json"
             config.write_text(json.dumps(routing))
@@ -220,6 +231,46 @@ class TestCallSites(unittest.TestCase):
             [call.args[0].model for call in check.call_args_list],
             ["model-a", "model-from-env", "model-a", "model-b", "model-from-env"],
         )
+
+
+class TestRegisteredAgents(unittest.TestCase):
+    """The quota facts of the real agents, as users and the log directory see them."""
+
+    def test_claude_code_and_opted_in_cursor_have_a_check(self) -> None:
+        names = ("agy", "claude-code", "codex", "copilot-cli", "cursor-cli", "opencode", "pi")
+        with mock.patch.dict(os.environ, {"SPECULAR_CURSOR_QUOTA": "1"}):
+            checked = {name for name in names if quota.check_for_agent(name) is not None}
+        self.assertEqual(checked, {"claude-code", "cursor-cli"})
+
+    def test_reasons_for_agents_without_a_check(self) -> None:
+        expected = {
+            "codex": "codex app-server reports ChatGPT-plan limits (account/rateLimits/read), not wired up yet",
+            "agy": "agy -p /usage reports remaining quota, not wired up yet",
+            "copilot-cli": "Copilot has no documented query for remaining quota",
+            "opencode": "usage depends on the provider OpenCode is configured with",
+            "pi": "pi has no usage query",
+            "cursor-cli": "off unless SPECULAR_CURSOR_QUOTA=1",
+            "claude": "no usage query is known for this agent",  # an alternate name is not an agent name
+            "new-agent": "no usage query is known for this agent",
+        }
+        for agent, reason in expected.items():
+            with self.subTest(agent=agent):
+                self.assertEqual(quota.no_check_reason(agent), reason)
+
+    def test_scheduler_keeps_cursors_raw_answer_per_model(self) -> None:
+        with cursor_home(), tempfile.TemporaryDirectory() as tmp:  # not logged in: no request is made
+            os.environ["SPECULAR_CURSOR_QUOTA"] = "1"
+            s = Sched(tmp)
+            self.assertTrue(s.check_usage(["cursor-cli"], {"cursor-cli": {"model-a", "model-b"}}))
+            self.assertEqual(sorted(p.name for p in Path(tmp).iterdir()), [".usage-cursor-cli.json"])
+        self.assertEqual(s.lines, ["WARN: usage fetch failed for cursor-cli"] * 2)
+
+    def test_scheduler_asks_claude_code_once_and_keeps_its_old_file_name(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(sl, "EXP_DIR", Path(tmp)):
+            s = Sched(tmp)  # no usage.sh: the check is unavailable
+            self.assertTrue(s.check_usage(["claude-code"], {"claude-code": {"model-a", "model-b"}}))
+            self.assertEqual(sorted(p.name for p in Path(tmp).iterdir()), [".usage.json"])
+        self.assertEqual(s.lines, ["WARN: usage fetch failed for claude-code"])
 
 
 def cursor_body(**overrides: object) -> dict[str, object]:
@@ -316,4 +367,9 @@ class TestCursorQuota(unittest.TestCase):
             self.assertIsNone(quota.check_for_agent("cursor-cli"))
             self.assertIn("SPECULAR_CURSOR_QUOTA", quota.no_check_reason("cursor-cli"))
             os.environ["SPECULAR_CURSOR_QUOTA"] = "1"
-            self.assertIs(quota.check_for_agent("cursor-cli"), quota.cursor_quota)
+            check = quota.check_for_agent("cursor-cli")
+            assert check is not None
+            query = quota.QuotaQuery(usage_script=Path("/nonexistent"))
+            with mock.patch.object(quota, "cursor_quota") as cursor_quota:
+                self.assertIs(check(query), cursor_quota.return_value)
+            cursor_quota.assert_called_once_with(query)

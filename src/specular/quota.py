@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from specular.adapters.agents import AGENTS, AgentQuota
+
 # Re-exported for existing importers.
 from specular.adapters.utils.contract import RATE_LIMIT_RC as RATE_LIMIT_RC
 
@@ -190,41 +192,34 @@ def cursor_quota(query: QuotaQuery) -> QuotaStatus:
     return QuotaStatus(windows=windows, raw=raw)
 
 
-# Agents whose usage can be read before work starts and after a rate limit.
-QUOTA_CHECKS: dict[str, QuotaCheck] = {"claude-code": claude_quota, "cursor-cli": cursor_quota}
-
-# Checks whose answer depends on the model about to run. The others are asked
-# once however many models a task runs.
-MODEL_DEPENDENT_CHECKS = {"cursor-cli"}
-
-# The other agents, with what their providers offer for a future check. They
-# start without a check and rely on their adapters reporting a rate limit
-# (exit 75); after one, the pipeline sleeps RATE_LIMIT_FALLBACK_SECONDS.
-NO_QUOTA_CHECK = {
-    "codex": "codex app-server reports ChatGPT-plan limits (account/rateLimits/read), not wired up yet",
-    "agy": "agy -p /usage reports remaining quota, not wired up yet",
-    "copilot-cli": "Copilot has no documented query for remaining quota",
-    "opencode": "usage depends on the provider OpenCode is configured with",
-    "pi": "pi has no usage query",
-}
+# An agent's quota query, its opt-in variable and the reason it has none live
+# in its agent spec. An agent without a check is not gated before work and
+# relies on its adapter reporting a rate limit (exit 75); after one, the
+# pipeline sleeps RATE_LIMIT_FALLBACK_SECONDS.
 
 
-# Checks that run only when their environment variable is set. Cursor's reads
-# an undocumented endpoint.
-OPT_IN_CHECKS = {"cursor-cli": "SPECULAR_CURSOR_QUOTA"}
+def agent_quota(agent: str) -> AgentQuota | None:
+    """The quota query of *agent* (an agent name), opted in or not."""
+    spec = AGENTS.get(agent)
+    return spec.quota if spec is not None and spec.traits.quota_query else None
 
 
 def check_for_agent(agent: str) -> QuotaCheck | None:
-    flag = OPT_IN_CHECKS.get(agent)
+    found = agent_quota(agent)
+    if found is None:
+        return None
+    flag = found.opt_in_env
     if flag and os.environ.get(flag, "").lower() not in {"1", "true", "yes", "on"}:
         return None
-    return QUOTA_CHECKS.get(agent)
+    return found.check
 
 
 def no_check_reason(agent: str) -> str:
-    if agent in OPT_IN_CHECKS:
-        return f"off unless {OPT_IN_CHECKS[agent]}=1"
-    return NO_QUOTA_CHECK.get(agent, "no usage query is known for this agent")
+    found = agent_quota(agent)
+    if found is not None and found.opt_in_env:
+        return f"off unless {found.opt_in_env}=1"
+    spec = AGENTS.get(agent)
+    return (spec.no_quota_reason if spec is not None else None) or "no usage query is known for this agent"
 
 
 def _epoch(timestamp: str) -> int:
@@ -266,7 +261,7 @@ def wait_for_quota(
     Preflight calls are fail-open when usage cannot be inspected. Reactive
     calls follow an adapter's exit 75 and therefore always sleep at least once,
     even when the usage endpoint is unavailable or has not caught up yet.
-    An agent without a check in QUOTA_CHECKS is not gated before work; after a
+    An agent without a quota query in its spec is not gated before work; after a
     rate limit it sleeps the fallback.
     """
     waits = 0

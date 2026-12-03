@@ -10,9 +10,9 @@ from collections.abc import Mapping
 from types import MappingProxyType
 
 from . import agy, claude_code, codex, copilot_cli, cursor_cli, opencode, pi
-from .spec import AgentSpec, AgentTraits
+from .spec import AgentQuota, AgentSpec, AgentTraits
 
-__all__ = ["AGENTS", "AgentSpec", "AgentTraits", "find_agent"]
+__all__ = ["AGENTS", "AgentQuota", "AgentSpec", "AgentTraits", "find_agent"]
 
 # Keyed by agent name only. Shared code that keys on an adapter's file name
 # reads this mapping, so an alternate name there finds nothing.
