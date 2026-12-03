@@ -35,6 +35,7 @@ from typing import IO, Any
 
 if __package__:
     from .utils.claude_usage import invocation_usage, restored_totals
+    from .utils.contract import RATE_LIMIT_RC
     from .utils.event_stream import stream_events
     from .utils.policy import (
         POLICY_BLOCKED_RC,
@@ -60,6 +61,7 @@ else:
         invocation_usage,
         restored_totals,
     )
+    from utils.contract import RATE_LIMIT_RC  # type: ignore[import-not-found, no-redef]
     from utils.event_stream import stream_events  # type: ignore[import-not-found, no-redef]
     from utils.policy import (  # type: ignore[import-not-found, no-redef]
         POLICY_BLOCKED_RC,
@@ -699,7 +701,7 @@ def main(argv: list[str]) -> int:
             raw_text = _read_capture(capture_path)
 
         # ── Detect rate limit → exit 75 (EX_TEMPFAIL) so callers can wait/retry ──
-        rate_limited = cli_rc == 75 or _rate_limited(raw_text, streaming)
+        rate_limited = cli_rc == RATE_LIMIT_RC or _rate_limited(raw_text, streaming)
         if rate_limited:
             print("claude-code adapter: rate limit hit", file=sys.stderr)
 
@@ -799,7 +801,7 @@ def main(argv: list[str]) -> int:
         if stream_resume_failed or resume_postprocess_failed:
             return 1
         if rate_limited:
-            return 75
+            return RATE_LIMIT_RC
         if policy_blocked or cli_rc == POLICY_BLOCKED_RC:
             print("claude-code adapter: provider policy block", file=sys.stderr)
             return POLICY_BLOCKED_RC

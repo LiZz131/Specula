@@ -41,6 +41,7 @@ if __package__ in (None, ""):
 import specular.progress as progress
 from specular import brief as modeling_brief
 from specular import output_contract, policy_recovery, quota, rename_check, resumelib, tlc_tasks
+from specular.adapters.agents import AGENTS
 from specular.adapters.utils.policy import POLICY_BLOCKED_RC
 from specular.adapters.utils.sandbox import warn_unsupported as warn_unsandboxed_agents
 from specular.adapters.utils.transient import AUTH_REFRESH_FAILURE_RC, TRANSIENT_FAILURE_RC
@@ -2125,8 +2126,8 @@ def _model_effort_argv(
         argv.append(f"--model={model}")
     if effort is not None:
         argv.append(f"--effort={effort}")
-    elif adapter.stem == "claude-code":
-        argv.append("--effort=max")
+    elif (spec := AGENTS.get(adapter.stem)) is not None and spec.default_effort is not None:
+        argv.append(f"--effort={spec.default_effort}")
     if codex_profile is not None:
         argv.append(f"--codex-profile={codex_profile}")
     return argv

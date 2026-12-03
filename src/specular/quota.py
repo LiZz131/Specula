@@ -12,7 +12,9 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-RATE_LIMIT_RC = 75
+# Re-exported for existing importers.
+from specular.adapters.utils.contract import RATE_LIMIT_RC as RATE_LIMIT_RC
+
 RATE_LIMIT_RETRIES = 2
 QUOTA_POLL_FALLBACK_SECONDS = 600.0
 RATE_LIMIT_FALLBACK_SECONDS = 3600.0

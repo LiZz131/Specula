@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, TextIO, cast
 
+from .contract import RATE_LIMIT_RC, RESUME_STATE_FAILURE_RC
 from .policy import (
     PLAIN_POLICY_DIAGNOSTIC_RC,
     POLICY_BLOCKED_RC,
@@ -26,7 +27,7 @@ from .policy import (
     looks_policy_blocked,
     refusal_policy_block,
 )
-from .resume import RESUME_STATE_FAILURE_RC, ResumeStateError, capture_session_id
+from .resume import ResumeStateError, capture_session_id
 from .text import SUMMARY_LIMIT, readable, readable_fragment, summary, tool_summary
 from .transient import (
     PLAIN_TRANSIENT_DIAGNOSTIC_RC,
@@ -35,6 +36,11 @@ from .transient import (
     looks_transient,
 )
 from .usage import PiSubagentResult, UsageTotals, accumulate_usage, pi_subagent_results
+
+try:
+    from ..agents import AgentSpec, find_agent
+except ImportError:  # Run by path: ``utils`` is a top-level package beside ``agents``.
+    from agents import AgentSpec, find_agent  # type: ignore[import-not-found, no-redef]
 
 
 @dataclass(frozen=True)
@@ -887,25 +893,12 @@ def parse_events(adapter_name: str, lines: list[str], *, concise: bool = True) -
     return events
 
 
-_ADAPTER_NAMES = {
-    "agy": "agy",
-    "claude": "claude-code",
-    "claude-code": "claude-code",
-    "codex": "codex",
-    "copilot": "copilot-cli",
-    "copilot-cli": "copilot-cli",
-    # Copilot versions before JSON output emit arbitrary agent text on stdout.
-    # The wrapper uses this internal alias only after capability probing proves
-    # that non-JSON lines are out-of-band CLI diagnostics.
-    "copilot-json": "copilot-cli",
-    "cursor-cli": "cursor-cli",
-    "opencode": "opencode",
-    "pi": "pi",
-}
-
-_STRUCTURED_STREAM_ADAPTERS = frozenset(
-    {"agy", "claude", "claude-code", "codex", "copilot-json", "cursor-cli", "opencode", "pi"}
-)
+def _agent_spec(adapter: str) -> AgentSpec:
+    """Look up an agent name or alternate name; an unknown name raises ``KeyError``."""
+    spec = find_agent(adapter)
+    if spec is None:
+        raise KeyError(adapter)
+    return spec
 
 
 def stream_events(
@@ -925,8 +918,9 @@ def stream_events(
     durable result and therefore the only sink that affects helper status.
     """
     source = source if source is not None else sys.stdin.buffer
-    adapter_name = _ADAPTER_NAMES[adapter]
-    structured_stream = adapter in _STRUCTURED_STREAM_ADAPTERS
+    spec = _agent_spec(adapter)
+    adapter_name = spec.name
+    structured_stream = spec.structured_stream(adapter)
     usage_totals = UsageTotals()
     last_event = ""
     fragment_active = False
@@ -1285,7 +1279,7 @@ def main(argv: list[str]) -> int:
     if argv and argv[-1].startswith("--codex-profile="):
         codex_profile = argv[-1].removeprefix("--codex-profile=")
         argv = argv[:-1]
-    if len(argv) not in {3, 4, 7, 8} or argv[0] not in _ADAPTER_NAMES or (codex_profile and len(argv) < 7):
+    if len(argv) not in {3, 4, 7, 8} or find_agent(argv[0]) is None or (codex_profile and len(argv) < 7):
         print(
             "usage: python -m specular.adapters.utils.event_stream "
             "{agy|claude|codex|copilot|cursor-cli|opencode|pi} ACTIVITY_JSONL LOG_FILE "
@@ -1296,7 +1290,7 @@ def main(argv: list[str]) -> int:
     session_id_path = Path(argv[3]) if len(argv) in {4, 8} else None
     session_capture: Callable[[str], None] | None = None
     if len(argv) in {7, 8}:
-        adapter_name = _ADAPTER_NAMES[argv[0]]
+        adapter_name = _agent_spec(argv[0]).name
         offset = 4 if len(argv) == 8 else 3
 
         def explicit_capture(session_id: str) -> None:
@@ -1339,7 +1333,7 @@ def main(argv: list[str]) -> int:
             f"adapter event stream rate limited: {summary(status.rate_limit_error, None)}",
             file=sys.stderr,
         )
-        return 75
+        return RATE_LIMIT_RC
     if status.policy_block_error is not None:
         print(
             f"adapter event stream policy blocked: {summary(status.policy_block_error, None)}",

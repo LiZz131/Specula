@@ -54,6 +54,7 @@ from specular import (
     rules,
 )
 from specular import quota as _quota
+from specular.adapters.agents import AGENTS
 from specular.adapters.utils.run_lock import inherited_run_lock_fds
 from specular.adapters.utils.sandbox import warn_unsupported as warn_unsandboxed_agents
 from specular.agent_config import (
@@ -2051,45 +2052,28 @@ class Pipeline:
         environment fallbacks; never guess values selected by CLI config files.
         """
         selected = selection or self._agent_selection()
+        spec = AGENTS.get(selected.agent)
         if selected.model is not None:
             model = selected.model or None
         else:
             model = os.environ.get("SPECULAR_MODEL") or None
-            if model is None:
-                adapter_model_env = {
-                    "agy": "AGY_MODEL",
-                    "claude-code": "CLAUDE_MODEL",
-                    "codex": "CODEX_MODEL",
-                    "copilot-cli": "COPILOT_MODEL",
-                    "cursor-cli": "CURSOR_MODEL",
-                    "opencode": "OPENCODE_MODEL",
-                    "pi": "PI_MODEL",
-                }.get(selected.agent)
-                if adapter_model_env is not None:
-                    model = os.environ.get(adapter_model_env) or None
+            if model is None and spec is not None and spec.model_env is not None:
+                model = os.environ.get(spec.model_env) or None
 
         if selected.effort is not None:
             effort = selected.effort or None
         else:
             effort = os.environ.get("SPECULAR_EFFORT") or None
-            if effort is None:
-                if selected.agent == "claude-code":
-                    # Phase launchers explicitly pass max, overriding any
-                    # ambient CLAUDE_EFFORT value.
-                    effort = "max"
-                else:
-                    effort_env = {
-                        "agy": "AGY_EFFORT",
-                        "codex": "CODEX_EFFORT",
-                        "cursor-cli": "CURSOR_EFFORT",
-                        "opencode": "OPENCODE_EFFORT",
-                        "pi": "PI_EFFORT",
-                    }.get(selected.agent)
-                    if effort_env is not None:
-                        effort = os.environ.get(effort_env) or None
+            if effort is None and spec is not None:
+                if spec.default_effort is not None:
+                    # Phase launchers explicitly pass the default, overriding
+                    # any ambient value of the effort environment variable.
+                    effort = spec.default_effort
+                elif spec.effort_env is not None:
+                    effort = os.environ.get(spec.effort_env) or None
 
-        # The Claude adapter omits --effort for this explicit reset sentinel.
-        if selected.agent == "claude-code" and effort == "default":
+        # The adapter omits --effort for its explicit reset sentinel.
+        if spec is not None and spec.effort_reset is not None and effort == spec.effort_reset:
             effort = None
         return model, effort
 

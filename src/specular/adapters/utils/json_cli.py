@@ -16,6 +16,7 @@ from pathlib import Path
 from types import FrameType
 from typing import Any
 
+from .contract import RATE_LIMIT_RC
 from .event_stream import StreamStatus, stream_events
 from .policy import POLICY_BLOCKED_RC
 from .resume import capture_session_id
@@ -23,8 +24,6 @@ from .run_lock import inherited_run_lock_fds
 from .text import failure_reason, summary
 from .transient import AUTH_REFRESH_FAILURE_RC, TRANSIENT_FAILURE_RC
 from .usage import augment_opencode_usage, augment_pi_usage
-
-RATE_LIMIT_RC = 75  # EX_TEMPFAIL; this is the scheduler contract in specular.quota.
 
 
 class AdapterArgumentError(ValueError):

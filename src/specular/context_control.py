@@ -8,6 +8,9 @@ import secrets
 from pathlib import Path
 from typing import Any
 
+# Re-exported for existing importers.
+from specular.adapters.utils.contract import CONFIRMATION_YIELD_RC as CONFIRMATION_YIELD_RC
+
 REQUEST_ENV = "SPECULAR_CONTEXT_REQUEST"
 TOKEN_ENV = "SPECULAR_CONTEXT_TOKEN"
 PYTHON_ENV = "SPECULAR_CONTEXT_PYTHON"
@@ -20,7 +23,6 @@ CONFIRMATION_REQUEST = ".context-control/confirmation.json"
 # CI update workflow; ``main`` is the main session of single-session orchestration.
 CONTEXT_CONTROL_PHASES = frozenset({"incremental", "main"})
 REPAIR_SNAPSHOT = "spec/.repair-phase3-snapshot.json"
-CONFIRMATION_YIELD_RC = 73
 CONFIRMATION_TOOL = "request_bug_confirmation"
 CONFIRMATION_DESCRIPTION = (
     "Submit the current MC findings and code-review Scenarios to Specular's parallel confirmation workflow. "

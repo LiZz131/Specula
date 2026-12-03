@@ -40,10 +40,10 @@ RESUME_STATE_SET=false
 system_prompt_file=""
 system_prompt_file_set=false
 BACKGROUND=false
-POLICY_BLOCKED_RC=76  # Keep in sync with src/specular/adapters/utils/policy.py.
+POLICY_BLOCKED_RC=76  # Keep in sync with src/specular/adapters/utils/contract.py.
 PLAIN_POLICY_DIAGNOSTIC_RC=77  # Internal event-stream candidate; never returned to the runner.
-TRANSIENT_FAILURE_RC=74  # Keep in sync with src/specular/adapters/utils/transient.py.
-AUTH_REFRESH_FAILURE_RC=72  # Keep in sync with src/specular/adapters/utils/transient.py.
+TRANSIENT_FAILURE_RC=74  # Keep in sync with src/specular/adapters/utils/contract.py.
+AUTH_REFRESH_FAILURE_RC=72  # Keep in sync with src/specular/adapters/utils/contract.py.
 PLAIN_TRANSIENT_DIAGNOSTIC_RC=78  # Internal event-stream candidate; never returned to the runner.
 RESUME_STATE_FAILURE_RC=79  # Internal event-stream integrity failure; never returned to the runner.
 

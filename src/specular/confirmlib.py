@@ -45,6 +45,8 @@ from typing import Any
 
 from specular import brief as modeling_brief
 from specular import confirm_first, persistent_findings, quota, resumelib
+from specular.adapters.agents import AGENTS
+from specular.adapters.utils.contract import RATE_LIMIT_RC
 from specular.notes import worker_notes_identity, worker_notes_section
 from specular.phaselib import (
     DEFAULT_POLICY_RETRIES,
@@ -963,7 +965,7 @@ def run_turn(
         manual_prompt_extra=cfg.resume_prompt_extra,
         resume_from=resume_from,
     )
-    if rc == 75:
+    if rc == RATE_LIMIT_RC:
         raise RateLimited(f"{f.id} turn {turn_no} {role}")
     if rc != 0:
         raise ConfirmationFailed(f"{f.id} turn {turn_no} {role}: adapter exited {rc}")
@@ -2109,37 +2111,24 @@ def _tuning_identity(cfg: ConfirmConfig) -> dict[str, dict[str, str | None]]:
     Explicit Specular values, including an empty reset, win over adapter-specific
     environment fallbacks. CLI config-file defaults remain intentionally opaque.
     """
-    adapter = cfg.adapter.stem
+    spec = AGENTS.get(cfg.adapter.stem)
     model: dict[str, str | None]
     effort: dict[str, str | None]
     if cfg.model is not None:
         model = {"source": "specular", "value": cfg.model}
     else:
-        model_env = {
-            "agy": "AGY_MODEL",
-            "claude-code": "CLAUDE_MODEL",
-            "codex": "CODEX_MODEL",
-            "copilot-cli": "COPILOT_MODEL",
-            "cursor-cli": "CURSOR_MODEL",
-            "opencode": "OPENCODE_MODEL",
-            "pi": "PI_MODEL",
-        }.get(adapter)
+        model_env = spec.model_env if spec is not None else None
         model_value = (os.environ.get(model_env) or None) if model_env is not None else None
         model = {"source": model_env if model_value is not None else "adapter-default", "value": model_value}
 
     if cfg.effort is not None:
         effort = {"source": "specular", "value": cfg.effort}
-    elif adapter == "claude-code":
-        # run_agent_blocking explicitly injects max, overriding CLAUDE_EFFORT.
-        effort = {"source": "specular-default", "value": "max"}
+    elif spec is not None and spec.default_effort is not None:
+        # run_agent_blocking explicitly injects the default, overriding the
+        # effort environment variable.
+        effort = {"source": "specular-default", "value": spec.default_effort}
     else:
-        effort_env = {
-            "agy": "AGY_EFFORT",
-            "codex": "CODEX_EFFORT",
-            "cursor-cli": "CURSOR_EFFORT",
-            "opencode": "OPENCODE_EFFORT",
-            "pi": "PI_EFFORT",
-        }.get(adapter)
+        effort_env = spec.effort_env if spec is not None else None
         effort_value = (os.environ.get(effort_env) or None) if effort_env is not None else None
         effort = {
             "source": effort_env if effort_value is not None else "adapter-default",
@@ -3978,7 +3967,7 @@ def _run_consolidate_agent(
     except BaseException:
         cfg.clear_policy_states(("consolidate",))
         raise
-    if rc == 75:
+    if rc == RATE_LIMIT_RC:
         raise RateLimited(f"{cfg.name} consolidate")
     cfg.clear_policy_states(("consolidate",))
     if rc != 0:

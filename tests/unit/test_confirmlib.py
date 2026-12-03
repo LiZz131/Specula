@@ -4150,6 +4150,25 @@ class TestCacheContracts(ConfirmCase):
                     },
                 )
 
+    def test_tuning_identity_for_claude_copilot_and_unknown_adapters(self) -> None:
+        environment = {"CLAUDE_MODEL": "opus", "CLAUDE_EFFORT": "low", "COPILOT_MODEL": "gpt-c"}
+        unknown = {"source": "adapter-default", "value": None}
+        cases = (
+            (
+                "claude-code",
+                {"source": "CLAUDE_MODEL", "value": "opus"},
+                {"source": "specular-default", "value": "max"},
+            ),
+            ("copilot-cli", {"source": "COPILOT_MODEL", "value": "gpt-c"}, unknown),
+            # The adapter's file name is matched against agent names only.
+            ("claude", unknown, unknown),
+            ("my-wrapper", unknown, unknown),
+        )
+        for stem, model, effort in cases:
+            with self.subTest(adapter=stem), mock.patch.dict(os.environ, environment):
+                cfg = C.ConfirmConfig(name="T", ws=Workspace(["T"]), adapter=Path(f"/x/{stem}.sh"), worktree=False)
+                self.assertEqual(C._tuning_identity(cfg), {"model": model, "effort": effort})
+
     def test_cache_binds_adapter_environment_tuning(self) -> None:
         finding_data = {"id": "MC-1", "source": "model-checking", "title": "t", "summary": "s"}
         ws = self.seed("T", [finding_data])
