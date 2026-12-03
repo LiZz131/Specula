@@ -925,6 +925,22 @@ class OpenCodeAdapter(AdapterCase):
                 )
                 self.assertEqual(result["returncode"], native_status, result["stderr"])
 
+    def test_auth_failure_is_an_ordinary_cli_failure(self) -> None:
+        # OpenCode has no distinct auth-failure status: a rejected provider key
+        # is neither retried nor resumed, and the CLI's own status is kept.
+        fixture = json.dumps(
+            {
+                "type": "error",
+                "sessionID": "ses_auth",
+                "error": {
+                    "name": "ProviderAuthError",
+                    "data": {"providerID": "anthropic", "message": "invalid x-api-key"},
+                },
+            }
+        )
+        result = self._failed_run(fixture + "\n", "1")
+        self.assertEqual(result["returncode"], 1, result["stderr"])
+
     def test_native_retry_statuses_are_not_passed_through(self) -> None:
         for native_status in (72, 74):
             with self.subTest(native_status=native_status):

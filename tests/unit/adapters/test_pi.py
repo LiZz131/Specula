@@ -397,6 +397,31 @@ class PiAdapter(AdapterCase):
                 self.assertIn(message, result["stderr"])
                 self.assertEqual((base / "out.log").read_text(), f"adapter error: {message}\n")
 
+    def test_auth_failure_is_an_ordinary_failure(self) -> None:
+        # Pi has no distinct auth-failure status: a rejected provider key ends
+        # the assistant message with an error, which fails the phase without a
+        # retry or a resume, whatever the CLI's own status.
+        message = '401 {"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}'
+        fixture = json.dumps(
+            {
+                "type": "message_end",
+                "message": {"role": "assistant", "content": [], "stopReason": "error", "errorMessage": message},
+            }
+        )
+        for native_rc in ("0", "1"):
+            with self.subTest(native_rc=native_rc):
+                base = self.sandbox()
+                result = self.run_adapter(
+                    self.CMD,
+                    self.base_flags(base),
+                    fake_name="pi",
+                    fixture_text=fixture,
+                    env_extra={"ADAPTER_EXIT_CODE": native_rc},
+                    record_extra=True,
+                )
+                self.assertEqual(result["returncode"], 1, result["stderr"])
+                self.assertIn("invalid x-api-key", result["stderr"])
+
     def test_structured_policy_block_maps_to_shared_status(self) -> None:
         base = self.sandbox()
         fixture = json.dumps(

@@ -10,7 +10,7 @@ from pathlib import Path
 
 from specular.adapters.utils.copilot_usage import collect_usage
 from specular.adapters.utils.event_stream import stream_events
-from specular.adapters.utils.usage import augment_pi_usage, pi_subagent_results
+from specular.adapters.utils.usage import UsageTotals, accumulate_usage, augment_pi_usage, pi_subagent_results
 
 
 def _usage(input_tokens: int = 100) -> dict[str, object]:
@@ -184,6 +184,152 @@ class TestPiSubagentUsage(unittest.TestCase):
         self.assertEqual(_mapping(combined["subagents"])["session_count"], 1)
         self.assertEqual(_total(combined, "subagents"), 420)
         self.assertEqual(_total(combined, "combined"), 462)
+
+
+def _accumulated(adapter_name: str, records: list[object]) -> UsageTotals:
+    totals = UsageTotals()
+    for record in records:
+        accumulate_usage(adapter_name, record, totals)
+    return totals
+
+
+class TestAccumulateUsage(unittest.TestCase):
+    """Each agent's stream records, folded into normalized counters one record at a time."""
+
+    def test_cursor_cli_counts_result_usage_and_takes_the_first_session_id(self) -> None:
+        records: list[object] = [
+            {"type": "system", "subtype": "init", "session_id": "chat-1"},
+            {"type": "assistant", "session_id": "chat-2", "usage": {"inputTokens": 999}},
+            {
+                "type": "result",
+                "subtype": "success",
+                "session_id": "chat-1",
+                "usage": {
+                    "inputTokens": 10,
+                    "outputTokens": 20,
+                    "reasoningTokens": 5,
+                    "cacheReadTokens": 30,
+                    "cacheWriteTokens": 40,
+                },
+            },
+        ]
+        self.assertEqual(
+            _accumulated("cursor-cli", records),
+            UsageTotals(
+                session_id="chat-1",
+                total_cost_usd=None,
+                input_tokens=10,
+                cached_input_tokens=30,
+                cache_write_input_tokens=40,
+                output_tokens=20,
+                reasoning_output_tokens=5,
+                output_includes_reasoning=True,
+            ),
+        )
+
+    def test_agy_counts_only_finished_steps(self) -> None:
+        usage = {"input_tokens": 10, "output_tokens": 20, "thinking_tokens": 5, "cache_read_tokens": 30}
+        records: list[object] = [
+            {"event": "step_update", "step_update": {"conversation_id": "conv-1", "state": "RUNNING", "usage": usage}},
+            {"event": "step_update", "step_update": {"conversation_id": "conv-2", "state": "DONE", "usage": usage}},
+            {"event": "result", "conversation_id": "conv-3", "result": {"status": "SUCCESS"}},
+        ]
+        self.assertEqual(
+            _accumulated("agy", records),
+            UsageTotals(
+                session_id="conv-1",
+                input_tokens=10,
+                cached_input_tokens=30,
+                output_tokens=20,
+                reasoning_output_tokens=5,
+                output_includes_reasoning=True,
+            ),
+        )
+
+    def test_opencode_sums_step_finish_tokens_and_cost(self) -> None:
+        def step(cost: float, scale: int) -> dict[str, object]:
+            tokens = {
+                "input": scale,
+                "output": 2 * scale,
+                "reasoning": 3 * scale,
+                "cache": {"read": 4 * scale, "write": 5 * scale},
+            }
+            return {"type": "step_finish", "sessionID": "ses-1", "part": {"cost": cost, "tokens": tokens}}
+
+        records: list[object] = [
+            {"type": "text", "sessionID": "ses-1", "part": {"type": "text", "text": "work"}},
+            step(0.25, 10),
+            step(0.5, 1),
+        ]
+        self.assertEqual(
+            _accumulated("opencode", records),
+            UsageTotals(
+                session_id="ses-1",
+                total_cost_usd=0.75,
+                input_tokens=11,
+                cached_input_tokens=44,
+                cache_write_input_tokens=55,
+                output_tokens=22,
+                reasoning_output_tokens=33,
+                output_includes_reasoning=True,
+            ),
+        )
+
+    def test_opencode_and_pi_keep_an_empty_session_id(self) -> None:
+        # Cursor CLI and agy skip an empty ID and keep looking; OpenCode and Pi keep "".
+        self.assertEqual(_accumulated("opencode", [{"sessionID": ""}, {"sessionID": "ses-1"}]).session_id, "")
+        self.assertEqual(
+            _accumulated("pi", [{"type": "session", "id": ""}, {"type": "session", "id": "pi-1"}]).session_id, ""
+        )
+        self.assertEqual(
+            _accumulated("cursor-cli", [{"session_id": ""}, {"session_id": "chat-1"}]).session_id, "chat-1"
+        )
+
+    def test_pi_counts_assistant_message_end_only(self) -> None:
+        usage = {"input": 10, "output": 20, "cacheRead": 30, "cacheWrite": 40, "cost": {"total": 0.25}}
+        records: list[object] = [
+            {"type": "session", "id": "pi-1"},
+            {"type": "message_end", "message": {"role": "user", "usage": usage}},
+            {"type": "message_end", "message": {"role": "assistant", "usage": usage}},
+            {"type": "message_end", "message": {"role": "assistant", "usage": usage}},
+        ]
+        self.assertEqual(
+            _accumulated("pi", records),
+            UsageTotals(
+                session_id="pi-1",
+                total_cost_usd=0.5,
+                input_tokens=20,
+                cached_input_tokens=60,
+                cache_write_input_tokens=80,
+                output_tokens=40,
+                output_includes_reasoning=False,
+            ),
+        )
+
+    def test_agents_with_usage_collected_elsewhere_are_left_untouched(self) -> None:
+        # Claude Code reads its own result, and Codex and Copilot CLI collect usage after the run.
+        cases: dict[str, list[object]] = {
+            "claude-code": [
+                {"type": "system", "subtype": "init", "session_id": "claude-1"},
+                {"type": "result", "session_id": "claude-1", "total_cost_usd": 1.0, "usage": {"input_tokens": 10}},
+            ],
+            "codex": [
+                {"type": "thread.started", "thread_id": "codex-1"},
+                {"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 20}},
+            ],
+            "copilot-cli": [
+                {"type": "session.start", "data": {"sessionId": "copilot-1"}},
+                {"type": "result", "sessionId": "copilot-1", "exitCode": 0, "usage": {"premiumRequests": 1}},
+            ],
+        }
+        for adapter_name, records in cases.items():
+            with self.subTest(adapter=adapter_name):
+                self.assertEqual(_accumulated(adapter_name, records), UsageTotals())
+
+    def test_non_mapping_records_are_ignored(self) -> None:
+        for adapter_name in ("cursor-cli", "agy", "opencode", "pi"):
+            with self.subTest(adapter=adapter_name):
+                self.assertEqual(_accumulated(adapter_name, ["text", None, 3]), UsageTotals())
 
 
 if __name__ == "__main__":
