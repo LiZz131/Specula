@@ -55,7 +55,7 @@ macOS uses the built-in Seatbelt sandbox instead of Bubblewrap. The sandbox is a
 
 With the network open, the sandbox also lets `gh`, Antigravity CLI and GitHub Copilot CLI verify TLS certificates on macOS, which they do through the system's `trustd` service.
 
-Enable it per run with `SPECULAR_SANDBOX=on`. Antigravity CLI saves its conversations, transcripts, caches and logs in `~/.gemini/antigravity-cli`, so the sandbox also allows writes there; the rest of `~/.gemini`, including its settings, skills, hooks and MCP configuration, stays read-only. On macOS, Antigravity CLI runs are also allowed to open pseudo-terminals, which it uses to run shell commands. GitHub Copilot CLI exits unless it can register its session, so the sandbox allows writes to that one session in `~/.copilot/session-state` (or `$COPILOT_HOME`; the adapter picks a new session's ID with `--session-id`) and to the session database `session-store.db`, which holds the token usage reported in `.usage.json`; other sessions, settings, MCP configuration, agents, skills, hooks and plugins stay read-only. On Linux, Copilot cannot create that database inside the sandbox, so sandboxed runs report no token usage until Copilot has run once outside it. The other agents do not support the sandbox yet: with `SPECULAR_SANDBOX=on` they print a warning and run without it. A full pipeline also needs write access to the target checkout and its build caches, for example:
+Enable it per run with `SPECULAR_SANDBOX=on`. Agents that have to record their own sessions are also allowed to write those records, and nothing else in their configuration; each [agent's page](agents/README.md) says what. OpenCode and Pi do not run in the sandbox: with `SPECULAR_SANDBOX=on` they print a warning and run without it. A full pipeline also needs write access to the target checkout and its build caches, for example:
 
 ```bash
 export SPECULAR_SANDBOX=on
@@ -87,10 +87,7 @@ More precisely, setup manages:
 | `tla2tools.jar` and Community Modules | Downloads them into `lib/` if missing |
 | CFA transformer | Builds it with Maven |
 | MCP Python packages | Creates tool-specific virtual environments and installs `mcp` and `jsonschema` where required |
-| Claude Code | Installs skills and registers all three MCP servers |
-| Codex | `y` installs skills and MCP servers separately; `plugin` generates or updates `specular-codex@specular` for the active Codex profile |
-| GitHub Copilot CLI | Installs skills and, with Copilot CLI 1.0.21+, registers all three MCP servers |
-| Cursor CLI | Installs skills into `~/.cursor/skills` and adds all three MCP servers to `~/.cursor/mcp.json`; see [Cursor CLI](agents/cursor-cli.md#setup) |
+| Agent CLIs found on `PATH` | Installs Specular's skills and, for most agents, registers its three MCP servers; each [agent's page](agents/README.md) says where and how |
 
 For Codex, the global/local choice applies only to skills installed separately with `y`; separate MCP registration and plugin installation use the active Codex profile. Copilot MCP registration is user-level and follows `COPILOT_HOME`; its global/local setup choice also controls only where skills are installed. Setup leaves an existing same-named MCP server unchanged and reports the conflict instead of overwriting it. Older Copilot CLI versions still install the skills, but MCP registration is skipped with an upgrade warning.
 
@@ -347,27 +344,11 @@ We have tested the following agent and model combinations. These observations su
 
 ## Agents and Authentication
 
-| Agent | `--agent` value | Authentication |
-|---|---|---|
-| Claude Code | `claude-code` | Existing Claude CLI profile; select another with `--claude-alias=NAME` |
-| Codex | `codex` | Existing Codex CLI login or configuration |
-| GitHub Copilot CLI | `copilot-cli` | Existing Copilot CLI login or token configuration |
-| OpenCode | `opencode` | Existing provider authentication configured in the native OpenCode CLI |
-| Pi | `pi` | Existing provider authentication configured in the native Pi CLI |
-| Antigravity CLI | `agy` | Existing authentication configured in an interactive `agy` session |
-| Cursor CLI | `cursor-cli` | `cursor-agent login`, or a `CURSOR_API_KEY` environment variable |
+Specular supports Claude Code (the default), Codex, GitHub Copilot CLI, Cursor CLI, OpenCode, Pi and Antigravity CLI. Select one with `--agent`, or per phase in a [hybrid agent configuration](#hybrid-agent-configuration). [Agents](agents/README.md) compares the agents and links a page for each one with its installation, login, model and effort names, and other details.
 
 Specular launches the installed agent CLI directly and uses its existing credentials. Authenticate the CLI before starting a pipeline. Claude Code runs default to maximum reasoning effort; Codex and Copilot use their configured defaults unless `--effort` is supplied.
 
 Cursor CLI's behavior and limits are described in [Cursor CLI](agents/cursor-cli.md).
-
-Specular runs Copilot CLI with `--autopilot` and fails before launching a task when the installed CLI does not advertise that capability. Resume-aware pipeline launches require Copilot CLI 1.0.51 or newer plus JSON output; Specular captures the full session UUID and uses `--resume`, refusing ambiguous or missing-session recovery instead of using `--session-id`, which can create an empty session for a stale UUID. Passing `--effort` to Copilot requires Copilot CLI 1.0.4 or newer. OpenCode forwards it as a variant, while Pi forwards it as a thinking level.
-
-After a Copilot invocation, Specular uses that exact session UUID to read cumulative token telemetry from `$COPILOT_HOME/session-store.db`, or `~/.copilot/session-store.db` when `COPILOT_HOME` is unset. The collector opens the database read-only and queries only `assistant_usage_events`; it does not read or export prompts, responses, or other session content. Copilot records cache reads and cache writes inside `input_tokens`, so Specular subtracts both before emitting the normalized uncached-input bucket and avoids counting cache traffic twice. Resume attempts emit cumulative snapshots that the resource summary reduces to deltas. Request count, per-model token buckets, reasoning tokens, duration, nano-AIU, and AI Credits are retained in the usage sidecar. `total_cost_usd` uses GitHub's fixed conversion of 1 AI Credit per 1,000,000,000 nano-AIU and $0.01 per AI Credit; it represents usage value, while the amount added to a bill may be lower when included or pooled credits cover the usage. Missing sessions, databases, events, or supported schema are reported as incomplete telemetry rather than zero usage.
-
-Specular checks your GitHub Copilot quota only when `SPECULAR_COPILOT_QUOTA=1` is set, because the check uses an experimental interface: like GitHub's Copilot SDK, it starts `copilot --headless` and asks it for the quota of the account it is logged into, which makes no model call and takes about a second. With it set, before each phase or `specular batch` task that runs Copilot CLI, and after a rate limit, Specular reads the account's limited quotas, such as the monthly premium requests. When one is used above the threshold (95% by default; `QUOTA_LONG`, or `--threshold-long` for `specular batch`), Specular waits for its reset if that is at most seven days away; otherwise the run stops, and `specular batch` skips the task and continues with the queue. Quotas that allow paid overage are not checked, since work continues past them, and neither are quotas the plan does not include. If the quota cannot be read, for example when Copilot CLI is not logged in or runs a model of another provider (`COPILOT_PROVIDER_BASE_URL`), the run proceeds without the check.
-
-`--max-turns` maps to Copilot's autopilot continuation limit. Claude Code, Codex, Cursor CLI, OpenCode, and Pi accept the option for adapter compatibility but do not enforce it. The reviews between steps pass a fixed value of 30 instead of the pipeline option; these adapters still ignore it. Copilot CLI, Cursor CLI, OpenCode, and Pi do not support Specular's agent-side stop gate.
 
 `--policy-retries=N` sets the provider-policy recovery budget for each logical phase agent, review, or confirmation turn. The default is `40`; `0` disables policy recovery. After each policy interruption, Specular takes the next recovery step, and each step uses one unit of the budget: it continues the same session up to five times, then compacts the session and continues up to two times, then starts a fresh conversation that keeps the workspace files. Each fresh conversation repeats these steps, and from the second fresh conversation on its prompt also describes the formal-verification context of the task. Recovery ends early when two fresh conversations in a row change no workspace files. Compaction is skipped for `agy`, `cursor-cli`, and Codex profiles; a compaction that fails moves straight to a fresh conversation without using budget. With `--orchestration=single-session` and in incremental CI runs, the main conversation only continues its session. The run summary reports how many interruptions, compactions, and fresh conversations occurred. Automatic rate-limit retries preserve the current step and exact session when available, without resetting or consuming policy budget. After a policy interruption, Specular waits up to one hour for TLC tasks started by the interrupted turn before it retries or ends the turn, so their results are on disk for the next attempt.
 
