@@ -1,0 +1,41 @@
+# Agents
+
+Specular uses a coding agent to do the work of each phase. Select it with `--agent`, or choose agents per phase with an agent profile in a [hybrid agent configuration](../Usage.md#hybrid-agent-configuration). Specular starts the agent's installed CLI and uses its existing login, so install the CLI and log in before a run. We test Claude Code and Codex regularly; the other agents are supported as well.
+
+| Agent | `--agent` | Model and effort | Sandbox | Cost | Quota check |
+|---|---|---|---|---|---|
+| [Claude Code](claude-code.md) | `claude-code` | Yes | Yes | Yes | [Yes](claude-code.md#resource-monitoring) |
+| [Codex](codex.md) | `codex` | Yes | Yes | Yes | [No](codex.md#resource-monitoring) |
+| [GitHub Copilot CLI](copilot-cli.md) | `copilot-cli` | Yes | Yes | Yes | [Yes](copilot-cli.md#resource-monitoring) |
+| [Cursor CLI](cursor-cli.md) | `cursor-cli` | [Yes](cursor-cli.md#models-and-accounts) | Yes | [No](cursor-cli.md#resource-monitoring) | [Yes](cursor-cli.md#resource-monitoring) |
+| [OpenCode](opencode.md) | `opencode` | Yes | [No](opencode.md#sandbox) | Yes | [No](opencode.md#resource-monitoring) |
+| [Pi](pi.md) | `pi` | Yes | [No](pi.md#sandbox) | Yes | [No](pi.md#resource-monitoring) |
+| [Antigravity CLI](agy.md) | `agy` | Yes | Yes | [No](agy.md#resource-monitoring) | Yes |
+
+Model and effort means you can choose the model and the reasoning effort. Sandbox means the agent runs in the agent sandbox when you set `SPECULAR_SANDBOX=on`. Cost means the run summary shows what the agent's work cost. Quota check means Specular reads the account's remaining quota before each phase and waits for it to reset when it is nearly used up, instead of running into the limit. A linked cell has something specific to that agent; follow the link for the details.
+
+The sections below describe what is the same for every agent. Each agent's page adds only what is specific to it.
+
+## Setup
+
+`specular setup` looks for each agent's CLI on your `PATH` and offers to set it up. For each one you accept, it installs Specular's skills where the agent looks for them, asking whether to install globally or for the Specular checkout only when the agent supports both, and registers Specular's three MCP servers in the agent's configuration. If a server with the same name is already registered, setup leaves it alone and prints the command to run by hand. Rerun `specular setup` after updating or moving your Specular checkout.
+
+## Models and accounts
+
+Choose the model with `--model`, `SPECULAR_MODEL`, or an agent profile's `model`, and the reasoning effort with `--effort`, `SPECULAR_EFFORT`, or an agent profile's `effort`. Most agents also read their own variables, such as `CODEX_MODEL` and `CODEX_EFFORT`; each agent's page lists them. The names and values are those the agent itself accepts. Without a model or effort, the agent uses its own default.
+
+```bash
+specular run mysys --agent=codex --model=gpt-6.1-sol --effort=high --artifact=/path/to/repo
+```
+
+Each agent runs under the account its CLI is logged into. Only Claude Code can switch between several accounts, with `--claude-alias`; the other agents ignore that option.
+
+## Sandbox
+
+With `SPECULAR_SANDBOX=on`, the agent and every process it starts run in Specular's agent sandbox, which allows writes only to the workspace and to the paths you add. Agents that have to record their own sessions to run are also allowed to write those records, and nothing else in their configuration. [Optional sandbox dependencies](../Usage.md#optional-sandbox-dependencies) explains how to install and configure the sandbox.
+
+## Resource monitoring
+
+Each launch's log and token usage are kept next to the phase's output, and the run summary adds up the tokens and the cost of every phase. When Specular cannot count a launch completely, for example a retried turn whose earlier attempts it cannot add up, the summary marks that usage as incomplete rather than showing a lower number.
+
+When an agent hits a rate limit, Specular waits and then continues the same session. For agents whose quota Specular can read, it also checks the quota before each phase and `specular batch` task and waits for the reset when the quota is nearly used up; a reset more than seven days away stops the run. For the other agents, it waits one hour after a rate limit. The threshold is 95% of the quota by default; set it with `QUOTA_LONG`, or with `--threshold-long` for `specular batch`. Claude Code has its own thresholds, described on [its page](claude-code.md#resource-monitoring).
