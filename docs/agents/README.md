@@ -8,6 +8,7 @@ Specular uses a coding agent to do the work of each phase. Select it with `--age
 | [Codex](codex.md) | `codex` | Yes | Yes | Yes | [No](codex.md#resource-monitoring) |
 | [GitHub Copilot CLI](copilot-cli.md) | `copilot-cli` | Yes | Yes | Yes | [Yes](copilot-cli.md#resource-monitoring) |
 | [Cursor CLI](cursor-cli.md) | `cursor-cli` | [Yes](cursor-cli.md#models-and-accounts) | Yes | [No](cursor-cli.md#resource-monitoring) | [Yes](cursor-cli.md#resource-monitoring) |
+| [Kiro CLI](kiro-cli.md) | `kiro-cli` | Yes | [No](kiro-cli.md#sandbox) | [No](kiro-cli.md#resource-monitoring) | [No](kiro-cli.md#resource-monitoring) |
 | [OpenCode](opencode.md) | `opencode` | Yes | [No](opencode.md#sandbox) | Yes | [No](opencode.md#resource-monitoring) |
 | [Pi](pi.md) | `pi` | Yes | [No](pi.md#sandbox) | Yes | [No](pi.md#resource-monitoring) |
 | [Antigravity CLI](agy.md) | `agy` | Yes | Yes | [No](agy.md#resource-monitoring) | Yes |

@@ -55,7 +55,7 @@ macOS uses the built-in Seatbelt sandbox instead of Bubblewrap. The sandbox is a
 
 With the network open, the sandbox also lets `gh`, Antigravity CLI and GitHub Copilot CLI verify TLS certificates on macOS, which they do through the system's `trustd` service.
 
-Enable it per run with `SPECULAR_SANDBOX=on`. Agents that have to record their own sessions are also allowed to write those records, and nothing else in their configuration; each [agent's page](agents/README.md) says what. OpenCode and Pi do not run in the sandbox: with `SPECULAR_SANDBOX=on` they print a warning and run without it. A full pipeline also needs write access to the target checkout and its build caches, for example:
+Enable it per run with `SPECULAR_SANDBOX=on`. Agents that have to record their own sessions are also allowed to write those records, and nothing else in their configuration; each [agent's page](agents/README.md) says what. Kiro CLI, OpenCode and Pi do not run in the sandbox: with `SPECULAR_SANDBOX=on` they print a warning and run without it. A full pipeline also needs write access to the target checkout and its build caches, for example:
 
 ```bash
 export SPECULAR_SANDBOX=on
@@ -162,7 +162,7 @@ specular run \
   "name|owner/repository|language|reference"
 ```
 
-Supported adapters are `claude-code` (default), `codex`, `copilot-cli`, `cursor-cli` (Cursor CLI), `kiro-cli` (Kiro CLI), `opencode`, `pi`, and `agy` (Google Antigravity CLI). Model names and effort values are interpreted by the selected agent. OpenCode and Pi model names use `provider/model` syntax; Antigravity CLI model slugs can be listed with `agy models`; Cursor CLI model names can be listed with `cursor-agent models` and already encode the reasoning effort (for example `grok-4.7-low`); Cursor ignores `--effort`, see [Cursor CLI](agents/cursor-cli.md#models-and-accounts); Kiro CLI model IDs can be listed with `kiro-cli chat --list-models`, and the effort levels a model accepts depend on the model, see [Kiro CLI](kiro-cli.md#models-and-reasoning-effort).
+Supported adapters are `claude-code` (default), `codex`, `copilot-cli`, `cursor-cli` (Cursor CLI), `kiro-cli` (Kiro CLI), `opencode`, `pi`, and `agy` (Google Antigravity CLI). Model names and effort values are interpreted by the selected agent. OpenCode and Pi model names use `provider/model` syntax; Antigravity CLI model slugs can be listed with `agy models`; Cursor CLI model names can be listed with `cursor-agent models` and already encode the reasoning effort (for example `grok-4.7-low`); Cursor ignores `--effort`, see [Cursor CLI](agents/cursor-cli.md#models-and-accounts); Kiro CLI model IDs can be listed with `kiro-cli chat --list-models`, and the effort levels a model accepts depend on the model, see [Kiro CLI](agents/kiro-cli.md#models-and-accounts).
 
 ## Add Specular to CI
 
@@ -348,7 +348,7 @@ Specular supports Claude Code (the default), Codex, GitHub Copilot CLI, Cursor C
 
 Specular launches the installed agent CLI directly and uses its existing credentials. Authenticate the CLI before starting a pipeline. Claude Code runs default to maximum reasoning effort; Codex and Copilot use their configured defaults unless `--effort` is supplied.
 
-Cursor CLI's behavior and limits are described in [Cursor CLI](agents/cursor-cli.md), and Kiro CLI's in [Kiro CLI](kiro-cli.md).
+Cursor CLI's behavior and limits are described in [Cursor CLI](agents/cursor-cli.md), and Kiro CLI's in [Kiro CLI](agents/kiro-cli.md).
 
 `--policy-retries=N` sets the provider-policy recovery budget for each logical phase agent, review, or confirmation turn. The default is `40`; `0` disables policy recovery. After each policy interruption, Specular takes the next recovery step, and each step uses one unit of the budget: it continues the same session up to five times, then compacts the session and continues up to two times, then starts a fresh conversation that keeps the workspace files. Each fresh conversation repeats these steps, and from the second fresh conversation on its prompt also describes the formal-verification context of the task. Recovery ends early when two fresh conversations in a row change no workspace files. Compaction is skipped for `agy`, `cursor-cli`, `kiro-cli`, and Codex profiles; a compaction that fails moves straight to a fresh conversation without using budget. With `--orchestration=single-session` and in incremental CI runs, the main conversation only continues its session. The run summary reports how many interruptions, compactions, and fresh conversations occurred. Automatic rate-limit retries preserve the current step and exact session when available, without resetting or consuming policy budget. After a policy interruption, Specular waits up to one hour for TLC tasks started by the interrupted turn before it retries or ends the turn, so their results are on disk for the next attempt.
 
