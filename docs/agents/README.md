@@ -2,6 +2,13 @@
 
 Specular uses a coding agent to do the work of each phase. Select it with `--agent`, or choose agents per phase with an agent profile in a [hybrid agent configuration](../Usage.md#hybrid-agent-configuration). Specular starts the agent's installed CLI and uses its existing login, so install the CLI and log in before a run. We test Claude Code and Codex regularly; the other agents are supported as well.
 
+Yes means Specular supports the feature for that agent, and No means it does not. A linked cell has something you should know first, such as a check you have to turn on; follow the link.
+
+- Model and effort: you can choose the model and the reasoning effort.
+- Sandbox: the agent runs in the agent sandbox when you set `SPECULAR_SANDBOX=on`.
+- Cost: the run summary shows what the agent's work cost.
+- Quota check: Specular reads the account's remaining quota before each phase and waits for it to reset when it is nearly used up, instead of running into the limit.
+
 | Agent | `--agent` | Model and effort | Sandbox | Cost | Quota check |
 |---|---|---|---|---|---|
 | [Claude Code](claude-code.md) | `claude-code` | Yes | Yes | Yes | [Yes](claude-code.md#resource-monitoring) |
@@ -13,17 +20,15 @@ Specular uses a coding agent to do the work of each phase. Select it with `--age
 | [Pi](pi.md) | `pi` | Yes | [No](pi.md#sandbox) | Yes | [No](pi.md#resource-monitoring) |
 | [Antigravity CLI](agy.md) | `agy` | Yes | Yes | [No](agy.md#resource-monitoring) | Yes |
 
-Model and effort means you can choose the model and the reasoning effort. Sandbox means the agent runs in the agent sandbox when you set `SPECULAR_SANDBOX=on`. Cost means the run summary shows what the agent's work cost. Quota check means Specular reads the account's remaining quota before each phase and waits for it to reset when it is nearly used up, instead of running into the limit. A linked cell has something specific to that agent; follow the link for the details.
-
 The sections below describe what is the same for every agent. Each agent's page adds only what is specific to it.
 
 ## Setup
 
-`specular setup` looks for each agent's CLI on your `PATH` and offers to set it up. For each one you accept, it installs Specular's skills where the agent looks for them, asking whether to install globally or for the Specular checkout only when the agent supports both, and registers Specular's three MCP servers in the agent's configuration. If a server with the same name is already registered, setup leaves it alone and prints the command to run by hand. Rerun `specular setup` after updating or moving your Specular checkout.
+`specular setup` looks for each agent's CLI on your `PATH` and offers to set it up. For each one you accept, it installs Specular's skills where the agent looks for them, asking whether to install globally or for the Specular checkout only when the agent supports both, and, for every agent except OpenCode and Pi, registers Specular's three MCP servers in the agent's configuration. If a server with the same name is already registered, setup leaves it alone and prints the command to run by hand. Rerun `specular setup` after updating or moving your Specular checkout.
 
 ## Models and accounts
 
-Choose the model with `--model`, `SPECULAR_MODEL`, or an agent profile's `model`, and the reasoning effort with `--effort`, `SPECULAR_EFFORT`, or an agent profile's `effort`. Most agents also read their own variables, such as `CODEX_MODEL` and `CODEX_EFFORT`; each agent's page lists them. The names and values are those the agent itself accepts. Without a model or effort, the agent uses its own default.
+Choose the model with `--model`, `SPECULAR_MODEL`, or an agent profile's `model`, and the reasoning effort with `--effort`, `SPECULAR_EFFORT`, or an agent profile's `effort`. Most agents also read their own variables, such as `CODEX_MODEL` and `CODEX_EFFORT`; each agent's page lists them. When several are set, `--model` or the profile's `model` wins, then `SPECULAR_MODEL`, then the agent's own variable; the same order holds for the effort. The names and values are those the agent itself accepts. Without a model or effort, the agent uses its own default.
 
 ```bash
 specular run mysys --agent=codex --model=gpt-6.1-sol --effort=high --artifact=/path/to/repo

@@ -4,7 +4,7 @@ Pi (`--agent=pi`) can run models from many providers. It does not run in Specula
 
 ## Setup
 
-Install the Pi CLI so that `pi` is on your `PATH`, and configure your model provider's login in Pi itself.
+Install the [Pi CLI](https://github.com/earendil-works/pi/tree/main/packages/coding-agent) so that `pi` is on your `PATH`, and configure your model provider's login in Pi itself.
 
 `specular setup` installs the skills into the `skills` directory of Pi's agent directory (`~/.pi/agent`, or `$PI_CODING_AGENT_DIR`) but does not register Specular's MCP servers. Pipeline runs do not need them: Specular gives Pi the tools a run needs on its own.
 

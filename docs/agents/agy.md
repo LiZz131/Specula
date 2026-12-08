@@ -4,7 +4,7 @@ Antigravity CLI (`--agent=agy`) does not report cost.
 
 ## Setup
 
-Install Antigravity CLI so that `agy` is on your `PATH`, then log in once in an interactive `agy` session. The skills go to `.agents/skills` in the Specular checkout, and the MCP servers are registered with `agy mcp add`.
+Install [Antigravity CLI](https://antigravity.google/docs/getting-started/) so that `agy` is on your `PATH`, then log in once in an interactive `agy` session. The skills go to `.agents/skills` in the Specular checkout, and the MCP servers are registered with `agy mcp add`.
 
 ## Models and accounts
 
