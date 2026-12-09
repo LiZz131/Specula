@@ -3,14 +3,13 @@ Agent page template. Copy this file to docs/agents/<agent name>.md, fill it in, 
 add the agent to the table in README.md.
 
 - README.md describes what is the same for every agent. Write here only what is
-  different for this agent or missing from README.md. When a section has nothing
-  specific, keep the heading and write "Nothing specific to <agent>; see
-  [Agents](README.md#<section>)."
+  different for this agent or missing from README.md, and leave out a section that
+  has nothing specific to this agent.
 - Write only what changes what a user does or sees; leave out how Specular drives
   the agent internally. Describe how the agent works today, not its bugs: a bug goes
   into an issue and gets fixed.
 - Write paragraphs in plain English, with no symbols or emoji. Give an example only
-  where the agent's syntax is unusual. Drop "Other notes" when there is nothing to say.
+  where the agent's syntax is unusual.
 Delete this comment.
 -->
 
@@ -28,7 +27,7 @@ Delete this comment.
 
 ## Sandbox
 
-<Anything about the sandbox that differs for this agent.>
+<What a user has to do or know about the sandbox for this agent. List the paths the agent may write in scripts/launch/sandbox/README.md, not here.>
 
 ## Resource monitoring
 

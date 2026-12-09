@@ -14,10 +14,6 @@ Codex also reads `CODEX_MODEL` and `CODEX_EFFORT`. Without them it uses the valu
 
 An agent profile's `codex_profile` selects a Codex config profile, a file `$CODEX_HOME/NAME.config.toml` that Codex layers over `config.toml`. It is a settings layer, not an account, and is mainly used to run an agent profile on another provider's model, as described in [Use other model providers with Codex](../codex-model-providers.md). The file must exist; otherwise the launch stops instead of quietly falling back to the base configuration.
 
-## Sandbox
-
-Nothing specific to Codex; see [Agents](README.md#sandbox).
-
 ## Resource monitoring
 
 Specular reads Codex's token usage and cost after each launch with `ccusage`, which it runs through `npx`. This needs Node.js and, the first time, network access to download `ccusage`; without them the run continues and the summary marks the usage as incomplete.

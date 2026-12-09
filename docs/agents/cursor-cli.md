@@ -18,10 +18,6 @@ Cursor also reads `CURSOR_MODEL`; `cursor-agent models` lists the names. The rea
 }
 ```
 
-## Sandbox
-
-Nothing specific to Cursor CLI; see [Agents](README.md#sandbox).
-
 ## Resource monitoring
 
 Cursor reports no cost, so the summary leaves the cost of Cursor's work empty.

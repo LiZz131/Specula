@@ -22,8 +22,8 @@ The alias `NAME` selects the account in `~/.NAME`; the default, `claude`, select
 
 ## Sandbox
 
-Nothing specific to Claude Code; see [Agents](README.md#sandbox).
+Resuming a session in the sandbox needs Claude Code 2.1.234 or newer. With an older version, Specular prints a warning, and a retried or resumed turn fails.
 
 ## Resource monitoring
 
-Specular reads the account's subscription usage with `curl`; without `curl` it prints a warning and runs without the check. It waits when the five-hour window is above `QUOTA_SHORT` (85% by default) or the seven-day window is above `QUOTA_LONG` (95% by default), at most `QUOTA_MAX_WAITS` times (6 by default). `specular batch` takes these thresholds as `--threshold` (80% by default) and `--threshold-7day` (95% by default).
+Specular reads the account's subscription usage with `curl`; without `curl` it prints a warning and runs without the check. Claude Code's five-hour window uses the `QUOTA_SHORT` threshold and its seven-day window the `QUOTA_LONG` threshold; see [Agents](README.md#resource-monitoring).

@@ -55,7 +55,7 @@ macOS uses the built-in Seatbelt sandbox instead of Bubblewrap. The sandbox is a
 
 With the network open, the sandbox also lets `gh`, Antigravity CLI and GitHub Copilot CLI verify TLS certificates on macOS, which they do through the system's `trustd` service.
 
-Enable it per run with `SPECULAR_SANDBOX=on`. Agents that have to record their own sessions are also allowed to write those records, and nothing else in their configuration; each [agent's page](agents/README.md) says what. Kiro CLI, OpenCode and Pi do not run in the sandbox: with `SPECULAR_SANDBOX=on` they print a warning and run without it. A full pipeline also needs write access to the target checkout and its build caches, for example:
+Enable it per run with `SPECULAR_SANDBOX=on`. Agents that have to record their own sessions are also allowed to write those records, and nothing else in their configuration; the [sandbox guide](../scripts/launch/sandbox/README.md) lists them for each agent. Kiro CLI, OpenCode and Pi do not run in the sandbox: with `SPECULAR_SANDBOX=on` they print a warning and run without it. A full pipeline also needs write access to the target checkout and its build caches, for example:
 
 ```bash
 export SPECULAR_SANDBOX=on
@@ -77,8 +77,6 @@ specular setup
 Install with `-e` (editable): the `specular` command dispatches to scripts inside the checkout, so it must stay linked to it.
 
 Setup downloads the TLA+ JARs, builds the CFA tool, prepares the MCP tool environments, and offers integration for each supported agent CLI found on `PATH`. It reports and skips any missing agent CLI instead of prompting for it. Setup prompts for global or project-local skill installation when that choice applies.
-
-For Codex, choose `y` to install skills and register MCP servers separately. Choose `plugin` to bundle the skills and MCP tools as `specular-codex@specular`, with cleaner namespacing and easier removal. Codex currently installs plugins into the active Codex profile, making them available across all projects that use that profile; setup asks for confirmation before making this profile-wide change. Codex does not currently support project-scoped plugin installation. Rerun `specular setup` and choose `plugin` again to update it.
 
 More precisely, setup manages:
 
@@ -162,7 +160,7 @@ specular run \
   "name|owner/repository|language|reference"
 ```
 
-Supported adapters are `claude-code` (default), `codex`, `copilot-cli`, `cursor-cli` (Cursor CLI), `kiro-cli` (Kiro CLI), `opencode`, `pi`, and `agy` (Google Antigravity CLI). Model names and effort values are interpreted by the selected agent; each [agent's page](agents/README.md#models-and-accounts) says how to list them and what is unusual.
+[Agents](agents/README.md) lists the `--agent` value of each supported agent. Model names and effort values are interpreted by the selected agent; each agent's page says how to list them and what is unusual.
 
 ## Add Specular to CI
 
@@ -339,16 +337,14 @@ To run a `codex` profile on a model from another provider, see [Use other model 
 We have tested the following agent and model combinations. These observations summarize our own runs and are not guarantees for every target or configuration.
 
 - **Reliable in our testing:** Claude Code with Claude Opus 5.5 or Fable 5.2, and Codex with GPT-6-Astra or GPT-6.1-Sol. These combinations reliably completed the full Specular workflow, followed instructions consistently throughout, and produced almost no false positives in our runs.
-- **Completed the workflow, but requires additional review:** Claude Code with GLM-5.2 completed the full workflow and followed instructions, but produced more hallucinations and occasionally a small number of false positives.
+- **Completed the workflow, but requires additional review:** Claude Code with GLM-5.4 completed the full workflow and followed instructions, but produced more hallucinations and occasionally a small number of false positives.
 - **Use with debate and careful review:** Claude Code with Kimi 2.7 or DeepSeek V4 produced substantially more hallucinations. Kimi 2.7 sometimes failed to complete tasks—for example, its repair process did not converge. DeepSeek V4 sometimes reported successful reproductions that were not supported by the generated tests or evidence. When using either model, enable `--confirm-debate` and review the confirmation evidence carefully.
 
 ## Agents and Authentication
 
 Specular supports Claude Code (the default), Codex, GitHub Copilot CLI, Cursor CLI, Kiro CLI, OpenCode, Pi and Antigravity CLI. Select one with `--agent`, or per phase in a [hybrid agent configuration](#hybrid-agent-configuration). [Agents](agents/README.md) compares the agents and links a page for each one with its installation, login, model and effort names, and other details.
 
-Specular launches the installed agent CLI directly and uses its existing credentials. Authenticate the CLI before starting a pipeline. Claude Code runs default to maximum reasoning effort; Codex and Copilot use their configured defaults unless `--effort` is supplied.
-
-Cursor CLI's behavior and limits are described in [Cursor CLI](agents/cursor-cli.md), and Kiro CLI's in [Kiro CLI](agents/kiro-cli.md).
+Specular launches the installed agent CLI directly and uses its existing credentials. Authenticate the CLI before starting a pipeline. Claude Code runs default to maximum reasoning effort.
 
 `--policy-retries=N` sets the provider-policy recovery budget for each logical phase agent, review, or confirmation turn. The default is `40`; `0` disables policy recovery. After each policy interruption, Specular takes the next recovery step, and each step uses one unit of the budget: it continues the same session up to five times, then compacts the session and continues up to two times, then starts a fresh conversation that keeps the workspace files. Each fresh conversation repeats these steps, and from the second fresh conversation on its prompt also describes the formal-verification context of the task. Recovery ends early when two fresh conversations in a row change no workspace files. Compaction is skipped for `agy`, `cursor-cli`, `kiro-cli`, and Codex profiles; a compaction that fails moves straight to a fresh conversation without using budget. With `--orchestration=single-session` and in incremental CI runs, the main conversation only continues its session. The run summary reports how many interruptions, compactions, and fresh conversations occurred. Automatic rate-limit retries preserve the current step and exact session when available, without resetting or consuming policy budget. After a policy interruption, Specular waits up to one hour for TLC tasks started by the interrupted turn before it retries or ends the turn, so their results are on disk for the next attempt.
 
@@ -495,7 +491,7 @@ specular run [options] "name|owner/repository|language|reference"
 | `--tlc-memory-limit=SIZE` | Set the run-wide aggregate TLC heap + direct-memory budget; default is 80% of effective available memory at the first TLC start |
 | `--tlc-worker-limit=N` | Optionally bound aggregate TLC exploration workers; omitted means report-only |
 | `--max-parallel=N` | Set a hard concurrency limit. If omitted, ordinary steps run 1 target agent at a time and per-finding confirmation runs up to 4 Reproducer agents at a time |
-| `--max-turns=N` | Set Copilot's autopilot continuation limit; accepted but ignored by Claude Code, Codex, Cursor CLI, Kiro CLI, OpenCode, and Pi |
+| `--max-turns=N` | Set Copilot's autopilot continuation limit; accepted but ignored by Claude Code, Codex, Cursor CLI, Kiro CLI, OpenCode, Pi, and Antigravity CLI |
 | `--policy-retries=N` | Set provider-policy recovery retries for each phase agent or confirmation turn after its initial adapter invocation (default `40`; `0` disables recovery) |
 | `--transient-resumes=N` | Set native-session continuation retries for retryable provider or transport failures (default `20`; `0` disables recovery) |
 | `--enable-reviews` | Enable reviews between steps |

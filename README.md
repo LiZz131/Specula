@@ -38,7 +38,7 @@ Browse the [case-study archive](https://github.com/specular-org/specular-case-st
 - [uv](https://docs.astral.sh/uv/)
 - Java 21+ with Maven
 - GitHub CLI `gh`
-- A [supported coding agent](./docs/agents/README.md) (Claude Code, Codex, Copilot CLI, Cursor CLI, Kiro CLI, OpenCode, Pi, or Antigravity CLI `agy`). Specular uses coding agents to read code, infer invariants, and reason about counterexamples. Please contribute [adapters](./scripts/launch/adapters) for new agents.
+- A [supported coding agent](./docs/agents/README.md) (Claude Code, Codex, GitHub Copilot CLI, Cursor CLI, Kiro CLI, OpenCode, Pi, or Antigravity CLI `agy`). Specular uses coding agents to read code, infer invariants, and reason about counterexamples. Please contribute [adapters](./scripts/launch/adapters) for new agents.
 - **Machine:** We recommend at least 32 GB of RAM and 100 GB of free disk space; more RAM is preferable. See the [Usage Guide](./docs/Usage.md).
 
 > **Windows:** run Specular inside [WSL2](https://learn.microsoft.com/windows/wsl/install). Native Windows (outside WSL2) is not supported yet.
@@ -49,7 +49,7 @@ We recommend using the following coding agents, which we actively test:
 * Claude Code with Claude Opus 5.5 or Fable 5.2
 * Codex with GPT-6-Astra or GPT-6.1-Sol
 
-Other strong coding agents may work, but we do not test them regularly during our development. We recently tested Claude Code with the latest GLM, Kimi, and DeepSeek models (see [Usage Guide](./docs/Usage.md)).
+We have also tested Cursor CLI and GitHub Copilot CLI. Other strong coding agents may work, but we do not test them regularly during our development. We recently tested Claude Code with the latest GLM, Kimi, and DeepSeek models (see [Usage Guide](./docs/Usage.md)).
 
 **For the latest OpenAI and Anthropic models**, apply for Trusted Access through [OpenAI](https://chatgpt.com/cyber) and [Anthropic](https://portal.anthropic.com/programs/cvp), respectively. Without the required access, providers may block bug-reproduction requests during confirmation. If you cannot obtain access, use [hybrid configuration](./docs/Usage.md#hybrid-agent-configuration) to select another agent or model for that phase.
 
@@ -66,7 +66,7 @@ specular setup          # installs the agent skills and MCP tools, builds the bu
 
 You need to set up the Specular Agent Skills and MCP with your coding agent.
 
-- Symlink [the Specular `skills` directory](https://github.com/specular-org/Specular/tree/main/skills) to the one read by your coding agent, e.g., `~/.claude/skills` or `.claude/skills` for Claude Code, `~/.codex/skills` or `.agents/skills` for Codex, `.github/skills` for Copilot CLI, and `~/.cursor/skills` for Cursor CLI.
+- Symlink [the Specular `skills` directory](https://github.com/specular-org/Specular/tree/main/skills) to the one read by your coding agent, e.g., `~/.claude/skills` or `.claude/skills` for Claude Code, `~/.agents/skills` or `.agents/skills` for Codex, `~/.agents/skills` or `.github/skills` for Copilot CLI, and `~/.cursor/skills` for Cursor CLI; each [agent's page](./docs/agents/README.md) says where `specular setup` puts them.
 - Add the `trace_debugger`, `spec_analyzer`, and `inv_checking_tool` [MCP tools](https://github.com/specular-org/Specular/tree/main/tools/) to your agent config. Please [build the CFA tool](./tools/cfa) with Maven before adding `spec_analyzer`.
 
 ```bash
