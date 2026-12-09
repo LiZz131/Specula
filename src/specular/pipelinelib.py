@@ -2090,8 +2090,8 @@ class Pipeline:
                     if effort_env is not None:
                         effort = os.environ.get(effort_env) or None
 
-        # The Claude adapter omits --effort for this explicit reset sentinel.
-        if selected.agent == "claude-code" and effort == "default":
+        # Every adapter omits the effort for this explicit reset sentinel.
+        if effort == "default":
             effort = None
         return model, effort
 
