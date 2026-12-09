@@ -23,8 +23,10 @@ Options:
 """
 
 import contextlib
+import hashlib
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -34,7 +36,7 @@ from pathlib import Path
 from typing import IO, Any
 
 if __package__:
-    from .utils.claude_usage import invocation_usage, restored_totals
+    from .utils.claude_usage import invocation_usage, restored_totals, session_transcript
     from .utils.event_stream import stream_events
     from .utils.policy import (
         POLICY_BLOCKED_RC,
@@ -59,6 +61,7 @@ else:
     from utils.claude_usage import (  # type: ignore[import-not-found, no-redef]
         invocation_usage,
         restored_totals,
+        session_transcript,
     )
     from utils.event_stream import stream_events  # type: ignore[import-not-found, no-redef]
     from utils.policy import (  # type: ignore[import-not-found, no-redef]
@@ -339,12 +342,10 @@ def _extract_usage(
             **invocation,
         }
         if session_id:
-            cwd = os.getcwd()
-            proj_key = cwd.replace("/", "-").lstrip("-")
+            # Look up by session ID: sandboxed sessions are not under the cwd's entry.
             config_dir = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
-            proj_dir = os.path.join(config_dir, "projects", f"-{proj_key}")
-            jsonl_path = os.path.join(proj_dir, f"{session_id}.jsonl")
-            if os.path.exists(jsonl_path):
+            jsonl_path = session_transcript(config_dir, session_id)
+            if jsonl_path is not None:
                 assistant_count = 0
                 tool_count = 0
                 with open(jsonl_path) as f:
@@ -383,6 +384,62 @@ def _extract_usage(
 def _die(msg: str) -> int:
     print(msg, file=sys.stderr)
     return 1
+
+
+# Claude Code added CLAUDE_CODE_PROJECT_DIR_NAME in 2.1.234; older versions ignore it.
+_PROJECT_DIR_NAME_VERSION = (2, 1, 234)
+
+
+def _warn_if_project_dir_name_unsupported() -> None:
+    try:
+        out = subprocess.run(["claude", "--version"], capture_output=True, text=True, timeout=15, check=False).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return  # a missing or hung CLI is reported by the real launch
+    match = re.match(r"(\d+)\.(\d+)\.(\d+)", out.strip())
+    if match and tuple(map(int, match.groups())) < _PROJECT_DIR_NAME_VERSION:
+        print(
+            f"claude-code adapter: Claude Code {match.group(0)} cannot save its session in the sandbox "
+            "(needs 2.1.234 or later), so a resumed turn will fail; continuing",
+            file=sys.stderr,
+        )
+
+
+def _sandbox_project_dir(config_dir: str, work_dir: str) -> tuple[str, str]:
+    """The ``projects/`` entry a sandboxed session is saved in, one per work dir.
+
+    Without it Claude cannot save the session and ``--resume`` fails. The
+    launch dir's own entry stays read-only. Created first: srt skips missing paths.
+    """
+    base = os.path.realpath(work_dir or os.getcwd())
+    # A pipeline's work dir is <target>/.specular-output, so keep the target in the name.
+    # Claude ignores a name over 64 characters: 17 + 34 + 1 + 12.
+    label = re.sub(r"[^A-Za-z0-9]+", "-", "/".join(Path(base).parts[-2:])).strip("-")[-34:]
+    name = f"specular-sandbox-{label}-{hashlib.sha256(base.encode()).hexdigest()[:12]}"
+    path = os.path.join(config_dir, "projects", name)
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    return name, os.path.realpath(path)  # srt matches physical paths (~/.claude may be a symlink)
+
+
+def _launch_memory_dir(config_dir: str, cwd: str) -> str:
+    """The auto memory dir Claude uses in *cwd* without ``CLAUDE_CODE_PROJECT_DIR_NAME``.
+
+    Claude names it after the git repository root (a linked worktree's main
+    checkout) or, outside a repository, after *cwd*.
+    """
+    root = os.path.realpath(cwd)
+    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+        git = subprocess.run(
+            ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        common = git.stdout.strip()
+        if git.returncode == 0 and os.path.basename(common) == ".git":
+            root = os.path.dirname(common)
+    return os.path.join(config_dir, "projects", re.sub(r"[^A-Za-z0-9]", "-", root), "memory")
 
 
 def main(argv: list[str]) -> int:
@@ -504,6 +561,11 @@ def main(argv: list[str]) -> int:
         # commands in the foreground; parallel foreground subagents still run
         # concurrently. An explicit caller setting wins.
         os.environ.setdefault("CLAUDE_CODE_DISABLE_BACKGROUND_TASKS", "1")
+        claude_settings: dict[str, Any] = {}
+        if os.environ.get("SPECULAR_SANDBOX", "").lower() == "on":
+            # The sandbox's own project dir (below) would also move auto memory;
+            # keep reading the memory Claude uses without the sandbox (read-only).
+            claude_settings["autoMemoryDirectory"] = _launch_memory_dir(os.environ["CLAUDE_CONFIG_DIR"], os.getcwd())
         # ── Stop gate (execution layer) ──
         # Generic gate interface: the phase launcher exports SPECULAR_PHASE +
         # SPECULAR_WORK_DIR (see src/specular/stop_gate.py). Parallel workers may
@@ -535,7 +597,7 @@ def main(argv: list[str]) -> int:
                 hook = {"type": "command", "command": f"python3 {shlex.quote(gate)} claude", "timeout": 60}
                 settings_path = os.path.join(state_dir, "claude-settings.json")
                 with open(settings_path, "w") as sf:
-                    json.dump({"hooks": {"Stop": [{"hooks": [hook]}]}}, sf, indent=2)
+                    json.dump({**claude_settings, "hooks": {"Stop": [{"hooks": [hook]}]}}, sf, indent=2)
                     sf.write("\n")
                 settings_args = ["--settings", settings_path]
             except OSError as e:  # fail-open: a broken gate must never wedge the run
@@ -543,6 +605,8 @@ def main(argv: list[str]) -> int:
                 print(
                     f"claude-code adapter: stop-gate setup failed ({e}); continuing without the gate", file=sys.stderr
                 )
+        if claude_settings and not settings_args:
+            settings_args = ["--settings", json.dumps(claude_settings)]
 
         # ── Build command ──
         activity_log = os.environ.get("SPECULAR_ACTIVITY_LOG", "")
@@ -591,7 +655,16 @@ def main(argv: list[str]) -> int:
             # launch's flags. A path, not the text, keeps the cmdline clean.
             cmd += ["--append-system-prompt-file", system_prompt_file]
         cmd += settings_args
-        cmd = _maybe_wrap_sandbox(cmd, work_dir)
+        sandbox_write: list[str] = []
+        if os.environ.get("SPECULAR_SANDBOX", "").lower() == "on":
+            try:
+                project_name, project_dir = _sandbox_project_dir(os.environ["CLAUDE_CONFIG_DIR"], work_dir)
+            except OSError as exc:
+                return _die(f"claude-code adapter: cannot prepare Claude's session directory for the sandbox: {exc}")
+            os.environ["CLAUDE_CODE_PROJECT_DIR_NAME"] = project_name
+            _warn_if_project_dir_name_unsupported()
+            sandbox_write = [project_dir]
+        cmd = _maybe_wrap_sandbox(cmd, work_dir, write=sandbox_write)
 
         # ── Run ──
         raw_json = _derived_path(log_file, ".raw.json")

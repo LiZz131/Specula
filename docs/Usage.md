@@ -89,7 +89,7 @@ More precisely, setup manages:
 | MCP Python packages | Creates tool-specific virtual environments and installs `mcp` and `jsonschema` where required |
 | Agent CLIs found on `PATH` | Installs Specular's skills and, for most agents, registers its three MCP servers; each [agent's page](agents/README.md) says where and how |
 
-For Codex and Copilot CLI, the global/local choice controls only where the skills are installed; see their [agent pages](agents/README.md). Setup leaves an existing same-named MCP server unchanged and reports the conflict instead of overwriting it.
+For Codex, Copilot CLI and Antigravity CLI, the global/local choice controls only where the skills are installed; see their [agent pages](agents/README.md). For Claude Code, Copilot CLI, Cursor CLI and Kiro CLI, setup leaves an existing same-named MCP server unchanged and reports the conflict instead of overwriting it; for Codex and Antigravity CLI, `codex mcp add` and `agy mcp add` replace it.
 
 Setup does **not** install `uv`, Python, a JDK, Maven, Git, `gh`, an agent CLI, target-language dependencies, GNU coreutils, or the optional sandbox dependencies. It does not install the `specular` command either; that is the `uv tool install -e .` step above.
 

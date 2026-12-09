@@ -11,6 +11,7 @@ import unittest
 from pathlib import Path
 from typing import Any, TypedDict
 
+from specular.adapters import claude_code
 from specular.adapters.utils.transient import TRANSIENT_FAILURE_RC
 
 from .harness import (
@@ -56,6 +57,7 @@ def _claude_cost_state(session_id: str, total: float, models: dict[str, Any]) ->
 class SessionCase(TypedDict):
     name: str
     transcript: str | None  # session JSONL to seed, or None to leave absent
+    project: str | None  # projects/ entry to seed it in; None = the one Claude derives from cwd
     want: dict[str, int]
     absent: list[str]
 
@@ -1588,13 +1590,23 @@ class ClaudeCodeAdapter(AdapterCase):
                 # 2 assistant turns, 2 tool_use total; user/tool_result ignored
                 "name": "recomputes-from-transcript",
                 "transcript": "\n".join([assistant, user, noise, assistant_tool]) + "\n",
+                "project": None,
                 "want": {"num_turns": 2, "num_turns_reported": 9, "num_tool_uses": 2},
+                "absent": [],
+            },
+            {
+                # a sandboxed launch keeps its session under CLAUDE_CODE_PROJECT_DIR_NAME
+                "name": "finds-transcript-in-a-named-project-dir",
+                "transcript": "\n".join([assistant, user]) + "\n",
+                "project": "specular-sandbox-work-0123456789ab",
+                "want": {"num_turns": 1, "num_turns_reported": 9, "num_tool_uses": 1},
                 "absent": [],
             },
             {
                 # no JSONL on disk -> block skipped, turns untouched
                 "name": "missing-transcript-leaves-turns-alone",
                 "transcript": None,
+                "project": None,
                 "want": {"num_turns": 9},
                 "absent": ["num_turns_reported", "num_tool_uses"],
             },
@@ -1603,25 +1615,212 @@ class ClaudeCodeAdapter(AdapterCase):
             with self.subTest(tc["name"]):
                 sid = "sess-123"
                 fixture = dict(CLAUDE_JSON, session_id=sid, num_turns=9)
-                usage = self._run_with_session(fixture, transcript=tc["transcript"], sid=sid)
+                usage = self._run_with_session(fixture, transcript=tc["transcript"], project=tc["project"], sid=sid)
                 for key, val in tc["want"].items():
                     self.assertEqual(usage[key], val)
                 for key in tc["absent"]:
                     self.assertNotIn(key, usage)
 
-    def _run_with_session(self, fixture: dict[str, Any], *, transcript: str | None, sid: str = "") -> dict[str, Any]:
-        """Run the claude adapter with HOME==cwd==base so a seeded transcript lands
-        where the adapter looks ($HOME/.claude/projects/-<key>). Not via
-        run_adapter, which mints its own HOME."""
+    def _run_sandboxed(
+        self,
+        base: Path,
+        sandbox: str | None,
+        work_dir: Path,
+        flags: tuple[str, ...] = (),
+        version: str = "",
+        extra_env: dict[str, str] | None = None,
+    ) -> tuple[AdapterRun, list[str], str]:
+        """Run the adapter through a fake srt backend; return the run, the backend's
+        argv (empty when unwrapped) and the CLAUDE_CODE_PROJECT_DIR_NAME claude saw."""
+        pre = base / "pre"
+        pre.mkdir(exist_ok=True)
+        node = pre / "node"
+        node.write_text(
+            "#!/usr/bin/env bash\n"
+            'printf "%s\\n" "$@" > "$SANDBOX_ARGV"\n'
+            'while [[ "$1" != "--" ]]; do shift; done\n'
+            "shift\n"
+            'exec "$@"\n'
+        )
+        claude = pre / "claude"
+        claude.write_text(
+            "#!/usr/bin/env bash\n"
+            'if [[ "$1" == --version ]]; then echo "${FAKE_CLAUDE_VERSION:-2.1.318} (Claude Code)"; exit 0; fi\n'
+            'printf "%s" "${CLAUDE_CODE_PROJECT_DIR_NAME-<unset>}" > "$PROJECT_NAME_FILE"\n'
+            f'exec "{base}/bin/claude" "$@"\n'
+        )
+        node.chmod(0o755)
+        claude.chmod(0o755)
+        env = {
+            "PATH": f"{pre}:{base}/bin:/usr/bin:/bin",
+            "SPECULAR_SANDBOX_BACKEND": str(base / "backend.mjs"),
+            "SANDBOX_ARGV": str(base / "sandbox-argv.txt"),
+            "PROJECT_NAME_FILE": str(base / "project-name.txt"),
+            "SPECULAR_WORK_DIR": str(work_dir),
+        }
+        if sandbox is not None:
+            env["SPECULAR_SANDBOX"] = sandbox
+        if version:
+            env["FAKE_CLAUDE_VERSION"] = version
+        env.update(extra_env or {})
+        for name in ("sandbox-argv.txt", "project-name.txt"):
+            (base / name).unlink(missing_ok=True)
+        run = self.run_adapter(
+            self.CMD,
+            [*self.base_flags(base), *flags],
+            fake_name="claude",
+            fixture_text=self.FIXTURE,
+            env_extra=env,
+            run_dir=base,
+        )
+        argv_file = base / "sandbox-argv.txt"
+        name_file = base / "project-name.txt"
+        return (
+            run,
+            argv_file.read_text().splitlines() if argv_file.exists() else [],
+            name_file.read_text() if name_file.exists() else "",
+        )
+
+    def test_sandbox_keeps_the_session_in_a_project_dir_of_its_own(self) -> None:
+        # Only this work dir's projects/ entry is writable, and it exists before launch.
+        for value in ("on", "ON"):
+            with self.subTest(sandbox=value):
+                base = self.sandbox()
+                work = base / "raft_v2" / ".specular-output"  # a pipeline's work dir
+                work.mkdir(parents=True)
+                run, backend_argv, name = self._run_sandboxed(base, value, work)
+                self.assertEqual(run["returncode"], 0, run["stderr"])
+                self.assertRegex(name, r"^specular-sandbox-raft-v2-specular-output-[0-9a-f]{12}$")
+                project_dir = base / ".claude" / "projects" / name
+                self.assertTrue(project_dir.is_dir())
+                writes = [backend_argv[i + 1] for i, arg in enumerate(backend_argv) if arg == "--write"]
+                self.assertEqual(writes, [str(project_dir)])
+                self.assertEqual(run["argv"][:2], ["--print", "--dangerously-skip-permissions"])
+
+    def test_sandbox_project_dir_name_stays_within_claudes_limit(self) -> None:
+        # Claude Code ignores a CLAUDE_CODE_PROJECT_DIR_NAME over 64 characters.
         base = self.sandbox()
+        work = base / ("long-target-name-" * 4) / ".specular-output"
+        work.mkdir(parents=True)
+        run, _, name = self._run_sandboxed(base, "on", work)
+        self.assertEqual(run["returncode"], 0, run["stderr"])
+        self.assertRegex(name, r"^[A-Za-z0-9-]{1,64}$")
+
+    def test_sandbox_project_dir_is_shared_within_a_work_dir_only(self) -> None:
+        base = self.sandbox()
+        first, second = base / "a", base / "b"
+        first.mkdir()
+        second.mkdir()
+        names = []
+        for work in (first, first, second):
+            run, _, name = self._run_sandboxed(base, "on", work)
+            self.assertEqual(run["returncode"], 0, run["stderr"])
+            names.append(name)
+        self.assertEqual(names[0], names[1])  # resumes and later phases share it
+        self.assertNotEqual(names[0], names[2])
+
+    def test_sandbox_project_dir_follows_the_claude_alias(self) -> None:
+        base = self.sandbox()
+        run, backend_argv, name = self._run_sandboxed(base, "on", base, ("--claude-alias=work",))
+        self.assertEqual(run["returncode"], 0, run["stderr"])
+        project_dir = base / ".work" / "projects" / name
+        self.assertTrue(project_dir.is_dir())
+        self.assertIn(str(project_dir), backend_argv)
+        self.assertFalse((base / ".claude").exists())
+
+    def test_sandbox_project_dir_is_granted_by_its_real_path(self) -> None:
+        base = self.sandbox()
+        real = base / "dotfiles" / "claude"
+        real.mkdir(parents=True)
+        (base / ".claude").symlink_to(real)
+        run, backend_argv, name = self._run_sandboxed(base, "on", base)
+        self.assertEqual(run["returncode"], 0, run["stderr"])
+        writes = [backend_argv[i + 1] for i, arg in enumerate(backend_argv) if arg == "--write"]
+        self.assertEqual(writes, [str(real / "projects" / name)])
+        self.assertTrue((real / "projects" / name).is_dir())
+
+    def test_sandbox_warns_when_claude_cannot_name_its_project_dir(self) -> None:
+        # Versions before 2.1.234 ignore CLAUDE_CODE_PROJECT_DIR_NAME and lose the session.
+        for sandbox, version, warned in (("on", "2.1.233", True), ("on", "2.1.234", False), ("off", "2.1.233", False)):
+            with self.subTest(sandbox=sandbox, version=version):
+                base = self.sandbox()
+                run, _, _ = self._run_sandboxed(base, sandbox, base, version=version)
+                self.assertEqual(run["returncode"], 0, run["stderr"])
+                self.assertEqual("cannot save its session in the sandbox" in run["stderr"], warned, run["stderr"])
+
+    def test_sandbox_off_leaves_claude_project_dir_alone(self) -> None:
+        for value in (None, "off"):
+            with self.subTest(sandbox=value):
+                base = self.sandbox()
+                run, backend_argv, name = self._run_sandboxed(base, value, base)
+                self.assertEqual(run["returncode"], 0, run["stderr"])
+                self.assertEqual(backend_argv, [])
+                self.assertEqual(name, "<unset>")
+                self.assertFalse((base / ".claude" / "projects").exists())
+                self.assertNotIn("--settings", run["argv"])
+
+    def test_sandbox_keeps_reading_the_launch_dirs_auto_memory(self) -> None:
+        base = self.sandbox()
+        run, _, _ = self._run_sandboxed(base, "on", base)
+        self.assertEqual(run["returncode"], 0, run["stderr"])
+        memory = base / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(base)) / "memory"
+        settings = json.loads(run["argv"][run["argv"].index("--settings") + 1])
+        self.assertEqual(settings, {"autoMemoryDirectory": str(memory)})
+
+    def test_sandbox_memory_setting_joins_the_stop_gate_settings(self) -> None:
+        base = self.sandbox()
+        work = base / "work"
+        work.mkdir()
+        run, _, _ = self._run_sandboxed(base, "on", work, extra_env={"SPECULAR_PHASE": "code_analysis"})
+        self.assertEqual(run["returncode"], 0, run["stderr"])
+        settings_file = work / ".stop-gate" / "claude-settings.json"
+        self.assertEqual(run["argv"].count("--settings"), 1)
+        self.assertEqual(run["argv"][run["argv"].index("--settings") + 1], str(settings_file))
+        settings = json.loads(settings_file.read_text())
+        self.assertIn("Stop", settings["hooks"])
+        self.assertTrue(settings["autoMemoryDirectory"].endswith("/memory"))
+
+    def test_launch_memory_dir_is_named_after_the_git_root(self) -> None:
+        base = self.sandbox()
+        repo, plain = base / "repo", base / "plain_dir.v2"
+        (repo / "sub").mkdir(parents=True)
+        plain.mkdir()
+        git = ["git", "-c", "user.name=t", "-c", "user.email=t@t"]
+        subprocess.run([*git, "init", "-q", str(repo)], check=True)
+        subprocess.run([*git, "-C", str(repo), "commit", "-q", "--allow-empty", "-m", "init"], check=True)
+        subprocess.run([*git, "-C", str(repo), "worktree", "add", "-q", str(base / "wt")], check=True)
+        (base / "link").symlink_to(repo)
+        for cwd, root in ((repo / "sub", repo), (base / "wt", repo), (base / "link" / "sub", repo), (plain, plain)):
+            with self.subTest(cwd=str(cwd.relative_to(base))):
+                key = re.sub(r"[^A-Za-z0-9]", "-", str(root))
+                self.assertEqual(claude_code._launch_memory_dir("/cfg", str(cwd)), f"/cfg/projects/{key}/memory")
+
+    def test_sandbox_fails_before_launch_when_project_dir_cannot_be_made(self) -> None:
+        base = self.sandbox()
+        (base / ".claude").mkdir()
+        (base / ".claude" / "projects").write_text("not a directory\n")
+        run, backend_argv, _ = self._run_sandboxed(base, "on", base)
+        self.assertEqual(run["returncode"], 1)
+        self.assertIn("cannot prepare Claude's session directory for the sandbox", run["stderr"])
+        self.assertEqual(backend_argv, [])
+        self.assertEqual(run["argv"], [])
+
+    def _run_with_session(
+        self, fixture: dict[str, Any], *, transcript: str | None, project: str | None, sid: str = ""
+    ) -> dict[str, Any]:
+        """Run the adapter with HOME==base and the transcript in projects/<project>.
+        The cwd has '_' and '.', which Claude turns into '-' in the default name."""
+        base = self.sandbox()
+        cwd = base / "my_target.v2"
+        cwd.mkdir()
         bindir = base / "bin"
         fixture_file = base / "fixture.txt"
         fixture_file.write_text(json.dumps(fixture))
         self._write_fake(bindir, "claude", fixture_file, record_extra=False)
         (base / "prompt.md").write_text("the prompt\n")
         if transcript is not None:
-            key = str(base).replace("/", "-").lstrip("-")
-            jsonl = base / ".claude" / "projects" / f"-{key}" / f"{sid}.jsonl"
+            entry = project or re.sub(r"[^A-Za-z0-9]", "-", str(cwd))
+            jsonl = base / ".claude" / "projects" / entry / f"{sid}.jsonl"
             jsonl.parent.mkdir(parents=True)
             jsonl.write_text(transcript)
         env = {k: v for k, v in os.environ.items() if k not in _VOLATILE}
@@ -1629,7 +1828,7 @@ class ClaudeCodeAdapter(AdapterCase):
         env["PATH"] = f"{bindir}:/usr/bin:/bin"
         proc = subprocess.run(
             self.CMD + [f"--prompt-file={base}/prompt.md", f"--log={base}/out.log"],
-            cwd=str(base),
+            cwd=str(cwd),
             env=env,
             capture_output=True,
             text=True,
