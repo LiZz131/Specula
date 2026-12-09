@@ -90,6 +90,8 @@ def parse_options(
 
     resolved_model = os.environ.get(model_env, "") if model is None else model
     resolved_effort = os.environ.get(effort_env, "") if effort is None else effort
+    if resolved_effort == "default":  # an explicit reset: pass no effort, as in the Claude Code adapter
+        resolved_effort = ""
     os.environ.pop(model_env, None)
     os.environ.pop(effort_env, None)
 

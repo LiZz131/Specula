@@ -1,4 +1,4 @@
-"""Adapter tests that cover several adapters: the run-lock lease and --system-prompt-file."""
+"""Adapter tests that cover several adapters: the run-lock lease, --effort=default and --system-prompt-file."""
 
 from __future__ import annotations
 
@@ -7,9 +7,11 @@ import os
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 from typing import Any
 
+from specular.adapters.utils.json_cli import parse_options
 from specular.adapters.utils.run_lock import RUN_LOCK_FD_ENV, RunLockError, inherited_run_lock_fds
 
 from . import test_opencode, test_pi
@@ -50,6 +52,33 @@ class RunLockLease(unittest.TestCase):
         os.close(closed_fd)
         with self.assertRaisesRegex(RunLockError, "unavailable"):
             inherited_run_lock_fds({RUN_LOCK_FD_ENV: str(closed_fd)})
+
+
+class EffortDefaultResets(unittest.TestCase):
+    """``default``, from the flag or the agent's own variable, means "pass no
+    effort" in every adapter that parses its options with json_cli, as in the
+    Claude Code, Codex and Copilot CLI adapters."""
+
+    ADAPTERS = {
+        "agy": "AGY_EFFORT",
+        "cursor-cli": "CURSOR_EFFORT",
+        "kiro-cli": "KIRO_EFFORT",
+        "opencode": "OPENCODE_EFFORT",
+        "pi": "PI_EFFORT",
+    }
+
+    def test_default_resolves_to_no_effort(self) -> None:
+        for adapter, effort_env in self.ADAPTERS.items():
+            for flags, env in ((["--effort=default"], {effort_env: "high"}), ([], {effort_env: "default"})):
+                with self.subTest(adapter=adapter, flags=flags, env=env), unittest.mock.patch.dict(os.environ, env):
+                    options = parse_options(
+                        ["--prompt=x", "--log=out.log", *flags],
+                        adapter_name=adapter,
+                        model_env="UNUSED_MODEL",
+                        effort_env=effort_env,
+                    )
+                    options.cleanup()
+                    self.assertEqual(options.effort, "")
 
 
 class SystemPromptFileAdapters(AdapterCase):

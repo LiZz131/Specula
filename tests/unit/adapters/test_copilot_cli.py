@@ -514,6 +514,12 @@ class CopilotAdapter(AdapterCase):
         self.assertEqual(r["returncode"], 0, r["stderr"])
         self.assertEqual(r["argv"], ["-p", "the prompt", "--allow-all", "--autopilot", "--silent"])
 
+    def test_effort_default_sentinel_skips_flag(self) -> None:
+        base = self.sandbox()
+        r = self.invoke(self.base_flags(base) + ["--effort=default"])
+        self.assertEqual(r["returncode"], 0, r["stderr"])
+        self.assertEqual(r["argv"], ["-p", "the prompt", "--allow-all", "--autopilot", "--silent"])
+
     def test_output_redirected_to_log(self) -> None:
         base = self.sandbox()
         self.invoke(self.base_flags(base))

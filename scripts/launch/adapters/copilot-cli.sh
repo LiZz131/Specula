@@ -72,6 +72,7 @@ done
 # clear an inherited COPILOT_MODEL and return to settings.json / CLI defaults.
 unset COPILOT_MODEL
 unset SPECULAR_RESUME_STATE SPECULAR_RESUME_MODEL SPECULAR_RESUME_EFFORT
+[[ "$EFFORT" == default ]] && EFFORT=""  # an explicit reset: pass no effort, as in the Claude Code adapter
 
 # ── Validate arguments ──
 
