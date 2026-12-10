@@ -1467,6 +1467,28 @@ class TestParsing(TmpCwd):
                     self.assertEqual(rc, 1)
                     self.assertIn("--agent-config cannot be combined", err.getvalue())
 
+    def test_agent_config_rejects_tuning_environment_and_names_it(self) -> None:
+        config = write_agent_config(self.tmp / "agents.json")
+        cases: tuple[tuple[dict[str, str], str | None], ...] = (
+            ({"SPECULAR_MODEL": "claude-opus-4-7"}, "SPECULAR_MODEL"),
+            ({"SPECULAR_EFFORT": "high"}, "SPECULAR_EFFORT"),
+            ({"SPECULAR_MODEL": "m", "SPECULAR_EFFORT": "high"}, "SPECULAR_MODEL and SPECULAR_EFFORT"),
+            ({"SPECULAR_MODEL": "", "SPECULAR_EFFORT": ""}, None),
+        )
+        for environment, named in cases:
+            with self.subTest(environment=environment), mock.patch.dict(os.environ, clear=False) as env:
+                env.pop("SPECULAR_MODEL", None)
+                env.pop("SPECULAR_EFFORT", None)
+                env.update(environment)
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    rc = pl.Pipeline().parse_args([f"--agent-config={config}", "t"])
+                if named is None:
+                    self.assertIsNone(rc, err.getvalue())
+                else:
+                    self.assertEqual(rc, 1)
+                    self.assertIn(f"--agent-config cannot be combined with {named};", err.getvalue())
+
     def test_invalid_repair_round_cap_rejected_at_parse(self) -> None:
         for value in ("", "bad", "1.5", "-1", "+1"):
             with self.subTest(value=value):

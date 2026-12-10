@@ -668,6 +668,14 @@ class Pipeline:
                 file=sys.stderr,
             )
             return 1
+        tuning_env = [name for name in ("SPECULAR_MODEL", "SPECULAR_EFFORT") if os.environ.get(name)]
+        if self.agent_config_path is not None and tuning_env:
+            print(
+                f"ERROR: --agent-config cannot be combined with {' and '.join(tuning_env)}; "
+                "set the model and effort in the agent profiles instead",
+                file=sys.stderr,
+            )
+            return 1
         if self.agent_config_path is not None:
             try:
                 self.agent_routing = load_agent_routing(self.agent_config_path)
