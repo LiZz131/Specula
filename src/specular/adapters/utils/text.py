@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from .transient import _FAILED_LOG_SCAN_BYTES
+
 _ESCAPE_RE = re.compile(r"\x1b(?:\][^\x07]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~])")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _CONTROL_KEEP_NL_RE = re.compile(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]")
@@ -33,6 +35,22 @@ def failure_reason(reason: str, lines: int, log_path: Path) -> str:
     if shown != summary(reason, None):
         return f"{shown} (full message in {log_path.absolute()})"
     return shown
+
+
+def failed_log_reason(log_path: Path) -> str:
+    """The last non-blank line of a failed CLI's phase log as a failure_reason,
+    or "" when there is none. For bash adapters, whose CLI output reaches
+    Specular only through that log."""
+    try:
+        with log_path.open("rb") as stream:
+            stream.seek(0, 2)
+            stream.seek(max(0, stream.tell() - _FAILED_LOG_SCAN_BYTES))
+            tail = stream.read(_FAILED_LOG_SCAN_BYTES).decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+    last = next((line for line in reversed(tail.splitlines()) if line.strip()), "")
+    # The event stream labels a CLI error it writes to the log; show the CLI's own text.
+    return failure_reason(last.removeprefix("adapter error: "), 1, log_path)
 
 
 def readable(text: str) -> str:

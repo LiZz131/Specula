@@ -598,6 +598,14 @@ sys.stdout.write(json.dumps(text, ensure_ascii=False).replace("\x7f", "\\u007f")
           && stream_rc != PLAIN_TRANSIENT_DIAGNOSTIC_RC )); then
       codex_rc="$stream_rc"
     fi
+  else
+    # Not logged in, an unknown model and similar failures otherwise reach only
+    # the phase log; show the reason where the phase failure is reported.
+    local reason
+    reason="$(python3 -I -c \
+      'import sys; sys.path.insert(0, sys.argv[1]); from pathlib import Path; from specular.adapters.utils.text import failed_log_reason; print(failed_log_reason(Path(sys.argv[2])))' \
+      "$specular_src" "$log_file")"
+    [[ -z "$reason" ]] || echo "codex adapter: CLI exited with status $codex_rc: $reason" >&2
   fi
   set -e
 

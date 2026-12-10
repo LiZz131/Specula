@@ -48,6 +48,28 @@ class CodexAdapter(AdapterCase):
     def base_flags(self, base: Path) -> list[str]:
         return [self.with_prompt_file(base), f"--log={base}/out.log", "--max-turns=0"]
 
+    def test_failed_cli_reports_the_last_log_line_on_stderr(self) -> None:
+        # Not logged in, an unknown model and similar failures otherwise reach only the phase log.
+        base = self.sandbox()
+        fixture = "\n".join(
+            [
+                json.dumps({"type": "thread.started", "thread_id": "019f0000-0000-7000-8000-000000000000"}),
+                "Error: Not logged in. Please run the login command.",
+            ]
+        )
+        r = self.run_adapter(
+            self.CMD,
+            self.base_flags(base),
+            fake_name="codex",
+            fixture_text=fixture,
+            env_extra={"ADAPTER_EXIT_CODE": "3"},
+        )
+        self.assertEqual(r["returncode"], 3, r["stderr"])
+        self.assertIn(
+            "codex adapter: CLI exited with status 3: Error: Not logged in. Please run the login command.\n",
+            r["stderr"],
+        )
+
     def test_command_construction(self) -> None:
         base = self.sandbox()
         r = self.invoke(self.base_flags(base))

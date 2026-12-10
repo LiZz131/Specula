@@ -42,6 +42,27 @@ class CopilotAdapter(AdapterCase):
     def base_flags(self, base: Path) -> list[str]:
         return [self.with_prompt_file(base), f"--log={base}/out.log"]
 
+    def test_failed_cli_reports_the_last_log_line_on_stderr(self) -> None:
+        # Not logged in, an unknown model and similar failures otherwise reach only the phase log,
+        # with and without the JSON stream.
+        for streaming in (False, True):
+            with self.subTest(streaming=streaming):
+                base = self.sandbox()
+                fixture = "Error: Not logged in. Please run the login command.\n"
+                env_extra = {"ADAPTER_EXIT_CODE": "3", "COPILOT_HELP_TEXT": self.DEFAULT_HELP}
+                if streaming:
+                    fixture = json.dumps({"type": "session.start", "data": {"sessionId": "session-1"}}) + "\n" + fixture
+                    env_extra["SPECULAR_ACTIVITY_LOG"] = str(base / "out.activity.jsonl")
+                    env_extra["COPILOT_HELP_TEXT"] = "--autopilot\n--output-format\n--stream"
+                r = self.run_adapter(
+                    self.CMD, self.base_flags(base), fake_name="copilot", fixture_text=fixture, env_extra=env_extra
+                )
+                self.assertEqual(r["returncode"], 3, r["stderr"])
+                self.assertIn(
+                    "copilot-cli adapter: CLI exited with status 3: Error: Not logged in. Please run the login command.\n",
+                    r["stderr"],
+                )
+
     @staticmethod
     def seed_usage(base: Path, session_id: str) -> None:
         root = base / ".copilot"
