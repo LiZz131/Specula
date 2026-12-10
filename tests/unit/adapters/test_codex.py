@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+import sys
 import time
 import unittest
 from pathlib import Path
@@ -285,6 +286,40 @@ class CodexAdapter(AdapterCase):
         self.assertEqual(r["returncode"], 0, r["stderr"])
         self.assertTrue((target / ".stop-gate" / "blocks").is_file())
         self.assertFalse((gate_scope / ".stop-gate" / "blocks").exists())
+
+    def test_stop_gate_off_in_any_letter_case(self) -> None:
+        for value, armed in (("off", False), ("OFF", False), ("Off", False), ("on", True), ("", True)):
+            with self.subTest(value=value):
+                base = self.sandbox()
+                bindir = base / "bin"
+                bindir.mkdir()
+                python3 = bindir / "python3"
+                python3.write_text(f'#!/usr/bin/env bash\nexec "{sys.executable}" "$@"\n')
+                python3.chmod(0o755)
+                work = base / "work"
+                (work / ".stop-gate").mkdir(parents=True)
+                (work / ".stop-gate" / "blocks").write_text("3\n")
+                r = self.run_adapter(
+                    self.CMD,
+                    self.base_flags(base),
+                    fake_name="codex",
+                    fixture_text='{"type":"turn.completed","usage":{}}',
+                    env_extra={"SPECULAR_PHASE": "main", "SPECULAR_WORK_DIR": str(work), "SPECULAR_STOP_GATE": value},
+                    run_dir=base,
+                )
+                self.assertEqual(r["returncode"], 0, r["stderr"])
+                self.assertEqual((work / ".stop-gate" / "blocks").exists(), not armed)
+                self.assertFalse((base / ".codex").exists())
+
+    def test_invalid_switch_value_stops_before_codex_runs(self) -> None:
+        for name, value in (("SPECULAR_SANDBOX", "1"), ("SPECULAR_STOP_GATE", "0"), ("SPECULAR_RULES", "true")):
+            with self.subTest(name=name, value=value):
+                base = self.sandbox()
+                r = self.invoke(self.base_flags(base), env_extra={name: value})
+                self.assertEqual(r["returncode"], 1)
+                self.assertIn(f"{name} must be on or off, not '{value}'.", r["stderr"])
+                self.assertEqual(r["argv"], [])
+                self.assertFalse((base / ".codex").exists())
 
     def test_prompt_from_file_is_read(self) -> None:
         base = self.sandbox()

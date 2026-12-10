@@ -149,6 +149,7 @@ fi
 
 ADAPTER_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SPECULAR_SRC="$ADAPTER_DIR/../../../src"
+python3 -I "$SPECULAR_SRC/specular/adapters/utils/switches.py" || exit 1
 RESUME_CWD="$(pwd -P)"
 RESUME_SESSION_ID=""
 
@@ -631,7 +632,7 @@ sys.stdout.write(json.dumps(text, ensure_ascii=False).replace("\x7f", "\\u007f")
 # never kill the adapter before codex even starts.
 GATE_WORK_DIR="${SPECULAR_STOP_GATE_WORK_DIR:-${SPECULAR_WORK_DIR:-}}"
 if [[ -n "${SPECULAR_PHASE:-}" && -n "${SPECULAR_WORK_DIR:-}" \
-      && "${SPECULAR_STOP_GATE:-on}" != "off" && -d "${SPECULAR_WORK_DIR:-}" \
+      && ! "${SPECULAR_STOP_GATE:-}" =~ ^[Oo][Ff][Ff]$ && -d "${SPECULAR_WORK_DIR:-}" \
       && -d "$GATE_WORK_DIR" ]]; then
   ADAPTER_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   GATE_PY="$ADAPTER_DIR/../../../src/specular/stop_gate.py"
