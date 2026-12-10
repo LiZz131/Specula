@@ -1601,6 +1601,14 @@ class CodexAdapter(AdapterCase):
         argv = r["argv"]
         self.assertEqual(argv[argv.index("-m") + 1], "flag-model")
 
+    def test_effort_default_sentinel_skips_config(self) -> None:
+        for flags, env in ((["--effort=default"], {"CODEX_EFFORT": "high"}), ([], {"CODEX_EFFORT": "default"})):
+            with self.subTest(flags=flags, env=env):
+                base = self.sandbox()
+                r = self.invoke(self.base_flags(base) + flags, env_extra=env)
+                self.assertEqual(r["returncode"], 0, r["stderr"])
+                self.assertFalse(any("model_reasoning_effort" in arg for arg in r["argv"]), r["argv"])
+
     def test_explicit_empty_model_effort_clear_env(self) -> None:
         base = self.sandbox()
         r = self.invoke(

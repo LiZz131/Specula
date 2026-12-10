@@ -1047,12 +1047,14 @@ class TestRunMetaAndAttach(EnvIsolatedCase):
         self.assertIsNone(meta["effort"])
         self.assertEqual(meta["argv"], argv)
 
-    def test_meta_records_claude_default_effort_as_unknown(self) -> None:
-        root = self.tmp()
-        p = self._pipeline(["--agent=claude-code", "--effort=default", "foo|o/r|Go|ref"], root)
-        assert p.run_dir is not None
-        meta = json.loads((p.run_dir / "run.json").read_text())
-        self.assertIsNone(meta["effort"])
+    def test_meta_records_default_effort_as_unknown(self) -> None:
+        for agent in ("claude-code", "codex", "opencode"):
+            with self.subTest(agent=agent), mock.patch.dict(os.environ):
+                root = self.tmp()
+                p = self._pipeline([f"--agent={agent}", "--effort=default", "foo|o/r|Go|ref"], root)
+                assert p.run_dir is not None
+                meta = json.loads((p.run_dir / "run.json").read_text())
+                self.assertIsNone(meta["effort"])
 
     def test_meta_records_artifact_sha(self) -> None:
         root = self.tmp()
