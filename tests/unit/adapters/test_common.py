@@ -209,6 +209,21 @@ class SystemPromptFileAdapters(AdapterCase):
                     self.assertEqual(len(self.developer_instructions(run["argv"])), 1)
                     self.assertNotIn("sets developer_instructions", run["stderr"])
 
+    def test_codex_warning_names_the_profile_file_when_both_files_set_the_key(self) -> None:
+        base = self.sandbox()
+        codex_home = base / "codex-home"
+        codex_home.mkdir()
+        for config_file in ("config.toml", "p.config.toml"):
+            (codex_home / config_file).write_text('developer_instructions = "mine"\n')
+        run = self.run_codex(
+            base,
+            [f"--system-prompt-file={self.system_file(base)}", "--codex-profile=p"],
+            env_extra={"CODEX_HOME": str(codex_home)},
+        )
+        self.assertEqual(run["returncode"], 0, run["stderr"])
+        self.assertEqual(self.developer_instructions(run["argv"]), [])
+        self.assertIn("p.config.toml sets developer_instructions; leaving it in place", run["stderr"])
+
     def test_codex_without_flag_keeps_legacy_argv_and_rejects_missing_file(self) -> None:
         base = self.sandbox()
         run = self.run_codex(base, [])
