@@ -328,7 +328,9 @@ Valid phase keys are `analyze`, `specgen`, `harness`, `validate`, `confirm`, `re
 
 With `--incremental`, `default_profile` selects the main Agent and `phases.confirm` optionally selects the confirmation Agent. Other phase overrides are not supported. Confirmation uses the one-shot workflow, with up to 4 concurrent tasks by default (`--max-parallel=N`); `--confirm-debate` enables debate, which is off by default. The main Agent waits for confirmation and then continues the same conversation.
 
-`--agent-config` cannot be combined with `--agent`, `--model`, `--effort`, `SPECULAR_MODEL`, or `SPECULAR_EFFORT`; configured agents use their existing CLI authentication.
+`--agent-config` cannot be combined with `--agent`, `--model`, or `--effort`; configured agents use their existing CLI authentication.
+
+A profile without a `model` or `effort` takes `SPECULAR_MODEL` or `SPECULAR_EFFORT` when they are set, whichever agent the profile uses. When the profiles use more than one agent, give every profile its own `model` and `effort`; Specular prints a warning that names each profile a variable is used for.
 
 To run a `codex` profile on a model from another provider, see [Use other model providers with Codex](codex-model-providers.md).
 

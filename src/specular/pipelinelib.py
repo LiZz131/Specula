@@ -668,20 +668,13 @@ class Pipeline:
                 file=sys.stderr,
             )
             return 1
-        tuning_env = [name for name in ("SPECULAR_MODEL", "SPECULAR_EFFORT") if os.environ.get(name)]
-        if self.agent_config_path is not None and tuning_env:
-            print(
-                f"ERROR: --agent-config cannot be combined with {' and '.join(tuning_env)}; "
-                "set the model and effort in the agent profiles instead",
-                file=sys.stderr,
-            )
-            return 1
         if self.agent_config_path is not None:
             try:
                 self.agent_routing = load_agent_routing(self.agent_config_path)
             except (AgentConfigError, OSError) as exc:
                 print(f"ERROR: {exc}", file=sys.stderr)
                 return 1
+            self._warn_environment_tuning(self.agent_routing)
         targets_given = bool(self.targets)
         if not self.targets:
             self.targets.append(_logical_cwd().name)  # bash `basename "$PWD"` (logical)
@@ -1063,6 +1056,33 @@ class Pipeline:
             "review:specgen": ("review", "specgen"),
             "review:validation": ("review", "validate"),
         }
+
+    @staticmethod
+    def _warn_environment_tuning(routing: AgentRouting) -> None:
+        """Name the profiles SPECULAR_MODEL / SPECULAR_EFFORT fill in when the profiles mix agents.
+
+        Either variable fills in every profile that leaves the value out, whichever
+        agent the profile uses, so a value meant for one agent can reach another.
+        """
+        used = {
+            name: selection
+            for name, selection in routing.profiles.items()
+            if selection is routing.default or name in routing.phases.values()
+        }
+        if len({selection.agent for selection in used.values()}) < 2:
+            return
+        for variable, field in (("SPECULAR_MODEL", "model"), ("SPECULAR_EFFORT", "effort")):
+            value = os.environ.get(variable)
+            filled = [
+                f"{name} ({selection.agent})"
+                for name, selection in used.items()
+                if (selection.model if field == "model" else selection.effort) is None
+            ]
+            if value and filled:
+                print(
+                    f"WARNING: {variable}={value} is used for every profile that sets no {field}: {', '.join(filled)}",
+                    file=sys.stderr,
+                )
 
     def _route_selections(self) -> dict[str, AgentSelection]:
         """Each route's agent with the model and effort knowable at run creation."""

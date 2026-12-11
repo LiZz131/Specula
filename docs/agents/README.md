@@ -28,7 +28,7 @@ The sections below describe what is the same for every agent. Each agent's page 
 
 ## Models and accounts
 
-Choose the model with `--model`, `SPECULAR_MODEL`, or an agent profile's `model`, and the reasoning effort with `--effort`, `SPECULAR_EFFORT`, or an agent profile's `effort`. Most agents also read their own variables, such as `CODEX_MODEL` and `CODEX_EFFORT`; each agent's page lists them. When several are set, `--model` or the profile's `model` wins, then `SPECULAR_MODEL`, then the agent's own variable; the same order holds for the effort. `--agent-config` cannot be combined with `SPECULAR_MODEL` or `SPECULAR_EFFORT`. The names and values are those the agent itself accepts. Without a model or effort, the agent uses its own default.
+Choose the model with `--model`, `SPECULAR_MODEL`, or an agent profile's `model`, and the reasoning effort with `--effort`, `SPECULAR_EFFORT`, or an agent profile's `effort`. Most agents also read their own variables, such as `CODEX_MODEL` and `CODEX_EFFORT`; each agent's page lists them. When several are set, `--model` or the profile's `model` wins, then `SPECULAR_MODEL`, then the agent's own variable; the same order holds for the effort. The names and values are those the agent itself accepts. Without a model or effort, the agent uses its own default.
 
 ```bash
 specular run mysys --agent=codex --model=gpt-6.1-sol --effort=high --artifact=/path/to/repo
