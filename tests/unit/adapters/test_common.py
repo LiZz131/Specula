@@ -57,23 +57,17 @@ class RunLockLease(unittest.TestCase):
 
 
 class FailedCliReport(unittest.TestCase):
-    def test_empty_log_prints_nothing_and_unencodable_characters_are_escaped(self) -> None:
+    def test_missing_or_empty_log_prints_nothing(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
-            log = Path(raw).resolve() / "out.log"
-            header = f"codex adapter: CLI exited with status 1; last lines of {log}:\n"
-            for content, expected in (
-                (None, ""),
-                ("\n\x1b[0m\n", ""),
-                ("We\u2019re busy\n", header + "codex adapter: | We\\u2019re busy\n"),
-            ):
+            log = Path(raw) / "out.log"
+            for content in (None, "\n\x1b[0m\n"):
                 with self.subTest(content=content):
                     if content is not None:
                         log.write_text(content, encoding="utf-8")
-                    stream = io.TextIOWrapper(io.BytesIO(), encoding="latin-1")
+                    stream = io.StringIO()
                     with unittest.mock.patch.object(sys, "stderr", stream):
                         report_failed_cli("codex", "1", log)
-                    stream.seek(0)
-                    self.assertEqual(stream.read(), expected)
+                    self.assertEqual(stream.getvalue(), "")
 
 
 class EffortDefaultResets(unittest.TestCase):

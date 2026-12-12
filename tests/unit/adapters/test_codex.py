@@ -1235,6 +1235,7 @@ class CodexAdapter(AdapterCase):
             record_extra=True,
         )
         self.assertEqual(r["returncode"], 76, r["stderr"])
+        self.assertNotIn("CLI exited with status", r["stderr"])
 
     def test_structured_transient_failure_overrides_ordinary_native_status(self) -> None:
         fixture = json.dumps(
@@ -1259,6 +1260,7 @@ class CodexAdapter(AdapterCase):
                     record_extra=True,
                 )
                 self.assertEqual(r["returncode"], expected, r["stderr"])
+                self.assertNotIn("CLI exited with status", r["stderr"])
 
     def test_structured_rate_limit_keeps_highest_priority(self) -> None:
         base = self.sandbox()

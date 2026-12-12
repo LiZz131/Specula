@@ -876,6 +876,7 @@ class CopilotAdapter(AdapterCase):
                     },
                 )
                 self.assertEqual(r["returncode"], expected, r["stderr"])
+                self.assertNotIn("CLI exited with status", r["stderr"])
 
     def test_json_stream_plain_transient_diagnostic_uses_failed_cli_status(self) -> None:
         fixture = "\n".join(
@@ -900,6 +901,7 @@ class CopilotAdapter(AdapterCase):
                     },
                 )
                 self.assertEqual(r["returncode"], expected, r["stderr"])
+                self.assertNotIn("CLI exited with status", r["stderr"])
 
     def test_nonstream_transient_failure_uses_failed_log_fallback(self) -> None:
         base = self.sandbox()
@@ -914,6 +916,7 @@ class CopilotAdapter(AdapterCase):
             },
         )
         self.assertEqual(r["returncode"], 74, r["stderr"])
+        self.assertNotIn("CLI exited with status", r["stderr"])
 
     def test_nonstream_typeerror_fetch_failure_uses_failed_log_fallback(self) -> None:
         base = self.sandbox()

@@ -61,10 +61,7 @@ def report_failed_cli(agent: str, status: str, log_path: Path) -> None:
     if not lines:
         return
     header = f"CLI exited with status {status}; last lines of {log_path.absolute()}:"
-    text = "".join(f"{agent} adapter: {line}\n" for line in (header, *(f"| {line}" for line in lines)))
-    # A character the terminal's encoding lacks is escaped instead of failing the report.
-    encoding = sys.stderr.encoding or "utf-8"
-    sys.stderr.write(text.encode(encoding, errors="backslashreplace").decode(encoding))
+    sys.stderr.write("".join(f"{agent} adapter: {line}\n" for line in (header, *(f"| {line}" for line in lines))))
 
 
 def readable(text: str) -> str:
