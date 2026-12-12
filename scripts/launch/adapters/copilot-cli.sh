@@ -350,13 +350,11 @@ failed_log_is_transient_failure() {
 }
 
 # Not logged in, an unknown model and similar failures otherwise reach only the
-# phase log; show the reason where the phase failure is reported.
-report_failure_reason() {
-  local reason
-  reason="$(python3 -I -c \
-    'import sys; sys.path.insert(0, sys.argv[1]); from pathlib import Path; from specular.adapters.utils.text import failed_log_reason; print(failed_log_reason(Path(sys.argv[2])))' \
-    "$SPECULAR_SRC" "$LOG_FILE")" || return 0
-  [[ -z "$reason" ]] || echo "copilot-cli adapter: CLI exited with status $1: $reason" >&2
+# phase log; show its last lines where the phase failure is reported.
+report_failed_cli() {
+  python3 -I -c \
+    'import sys; sys.path.insert(0, sys.argv[1]); from pathlib import Path; from specular.adapters.utils.text import report_failed_cli; report_failed_cli(sys.argv[2], sys.argv[3], Path(sys.argv[4]))' \
+    "$SPECULAR_SRC" copilot-cli "$1" "$LOG_FILE" || true
 }
 
 if [[ -z "$ACTIVITY_LOG" ]]; then
@@ -381,7 +379,7 @@ if [[ -z "$ACTIVITY_LOG" ]]; then
     exit "$TRANSIENT_FAILURE_RC"
   fi
   if (( COPILOT_RC != 0 )); then
-    report_failure_reason "$COPILOT_RC"
+    report_failed_cli "$COPILOT_RC"
   fi
   if (( COPILOT_RC == TRANSIENT_FAILURE_RC || COPILOT_RC == AUTH_REFRESH_FAILURE_RC )); then
     exit 1
@@ -460,7 +458,7 @@ if (( COPILOT_RC != 0 )) && [[ "$COPILOT_JSON_STREAM" != true ]] && failed_log_i
   exit "$TRANSIENT_FAILURE_RC"
 fi
 if (( COPILOT_RC != 0 )); then
-  report_failure_reason "$COPILOT_RC"
+  report_failed_cli "$COPILOT_RC"
   if (( COPILOT_RC == TRANSIENT_FAILURE_RC || COPILOT_RC == AUTH_REFRESH_FAILURE_RC )); then
     exit 1
   fi

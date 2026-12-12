@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import sys
@@ -13,6 +14,7 @@ from typing import Any
 
 from specular.adapters.utils.json_cli import parse_options
 from specular.adapters.utils.run_lock import RUN_LOCK_FD_ENV, RunLockError, inherited_run_lock_fds
+from specular.adapters.utils.text import report_failed_cli
 
 from . import test_opencode, test_pi
 from .harness import (
@@ -52,6 +54,26 @@ class RunLockLease(unittest.TestCase):
         os.close(closed_fd)
         with self.assertRaisesRegex(RunLockError, "unavailable"):
             inherited_run_lock_fds({RUN_LOCK_FD_ENV: str(closed_fd)})
+
+
+class FailedCliReport(unittest.TestCase):
+    def test_empty_log_prints_nothing_and_unencodable_characters_are_escaped(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            log = Path(raw).resolve() / "out.log"
+            header = f"codex adapter: CLI exited with status 1; last lines of {log}:\n"
+            for content, expected in (
+                (None, ""),
+                ("\n\x1b[0m\n", ""),
+                ("We\u2019re busy\n", header + "codex adapter: | We\\u2019re busy\n"),
+            ):
+                with self.subTest(content=content):
+                    if content is not None:
+                        log.write_text(content, encoding="utf-8")
+                    stream = io.TextIOWrapper(io.BytesIO(), encoding="latin-1")
+                    with unittest.mock.patch.object(sys, "stderr", stream):
+                        report_failed_cli("codex", "1", log)
+                    stream.seek(0)
+                    self.assertEqual(stream.read(), expected)
 
 
 class EffortDefaultResets(unittest.TestCase):

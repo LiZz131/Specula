@@ -600,12 +600,10 @@ sys.stdout.write(json.dumps(text, ensure_ascii=False).replace("\x7f", "\\u007f")
     fi
   else
     # Not logged in, an unknown model and similar failures otherwise reach only
-    # the phase log; show the reason where the phase failure is reported.
-    local reason
-    reason="$(python3 -I -c \
-      'import sys; sys.path.insert(0, sys.argv[1]); from pathlib import Path; from specular.adapters.utils.text import failed_log_reason; print(failed_log_reason(Path(sys.argv[2])))' \
-      "$specular_src" "$log_file")"
-    [[ -z "$reason" ]] || echo "codex adapter: CLI exited with status $codex_rc: $reason" >&2
+    # the phase log; show its last lines where the phase failure is reported.
+    python3 -I -c \
+      'import sys; sys.path.insert(0, sys.argv[1]); from pathlib import Path; from specular.adapters.utils.text import report_failed_cli; report_failed_cli(sys.argv[2], sys.argv[3], Path(sys.argv[4]))' \
+      "$specular_src" codex "$codex_rc" "$log_file" || true
   fi
   set -e
 
