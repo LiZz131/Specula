@@ -124,6 +124,7 @@ class AdapterRun(TypedDict):
     resumeenv: str
     bgtasksenv: str
     cursor_mcp: str
+    agy_mcp: str
     stdin: str | None
     base: Path
 
@@ -178,6 +179,14 @@ class AdapterCase(unittest.TestCase):
                 'plugin=""; prev=""; for arg in "$@"; do [[ "$prev" == "--plugin-dir" ]] && plugin="$arg"; prev="$arg"; done;'
                 ' if [[ -n "$plugin" ]]; then cp "$plugin/mcp.json" "${ADAPTER_CURSOR_MCP_FILE:-/dev/null}"; fi;'
                 ' [[ -d .cursor ]] && echo "workspace .cursor" >&2'
+            )
+        if name == "agy":
+            # The MCP servers of the temporary plugin the adapter passes with --add-dir.
+            lines.append(
+                'prev=""; for arg in "$@"; do if [[ "$prev" == "--add-dir" ]]; then'
+                ' f="$arg/.agents/plugins/specular/mcp_config.json";'
+                ' [[ -f "$f" ]] && cp "$f" "${ADAPTER_AGY_MCP_FILE:-/dev/null}"; fi; prev="$arg"; done;'
+                ' [[ -d .agents ]] && echo "workspace .agents" >&2'
             )
         if name == "codex":
             lines += [
@@ -298,6 +307,7 @@ class AdapterCase(unittest.TestCase):
             "ADAPTER_RESUME_ENV_FILE": base / "resumeenv.txt",
             "ADAPTER_BG_TASKS_ENV_FILE": base / "bgtasksenv.txt",
             "ADAPTER_CURSOR_MCP_FILE": base / "cursor_mcp.json",
+            "ADAPTER_AGY_MCP_FILE": base / "agy_mcp.json",
             "ADAPTER_STDIN_FILE": base / "stdin.txt",
         }
         env = {k: v for k, v in os.environ.items() if k not in _VOLATILE}
@@ -329,6 +339,7 @@ class AdapterCase(unittest.TestCase):
             "resumeenv": (read(record["ADAPTER_RESUME_ENV_FILE"]) or "").strip(),
             "bgtasksenv": (read(record["ADAPTER_BG_TASKS_ENV_FILE"]) or "").strip(),
             "cursor_mcp": read(record["ADAPTER_CURSOR_MCP_FILE"]) or "",
+            "agy_mcp": read(record["ADAPTER_AGY_MCP_FILE"]) or "",
             "stdin": read(record["ADAPTER_STDIN_FILE"]),
             "base": base,
         }

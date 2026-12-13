@@ -1059,7 +1059,7 @@ def test_real_launcher_exit_releases_lock_across_namespace(
 @pytest.mark.parametrize("phase", ["spec_validation", "incremental"])
 @pytest.mark.parametrize(
     ("agent", "resume"),
-    [(agent, False) for agent in ("codex", "claude-code", "copilot-cli", "cursor-cli", "opencode", "pi")]
+    [(agent, False) for agent in ("codex", "claude-code", "copilot-cli", "cursor-cli", "opencode", "pi", "agy")]
     + [("codex", True)],
 )
 def test_all_adapters_receive_tools_without_skill_changes(tmp_path: Path, phase: str, agent: str, resume: bool) -> None:
@@ -1080,6 +1080,8 @@ def test_all_adapters_receive_tools_without_skill_changes(tmp_path: Path, phase:
         )
     elif agent == "cursor-cli":
         fixture = json.dumps({"type": "result", "subtype": "success", "result": "ok", "session_id": "s"})
+    elif agent == "agy":
+        fixture = json.dumps({"event": "result", "result": {"conversation_id": "c", "status": "SUCCESS"}})
     flags = ["--prompt=tool registration smoke", "--max-turns=1", f"--log={tmp_path / 'agent.log'}"]
     if resume and agent == "codex":
         state = tmp_path / "resume.json"
@@ -1122,6 +1124,11 @@ def test_all_adapters_receive_tools_without_skill_changes(tmp_path: Path, phase:
             assert "--plugin-dir" in argv
             assert "specular_tlc" in json.loads(observed["cursor_mcp"])["mcpServers"]
             assert "workspace .cursor" not in observed["stderr"]
+        elif agent == "agy":
+            # Passed for this launch only, as a temporary plugin in a directory added with --add-dir.
+            entry = json.loads(observed["agy_mcp"])["mcpServers"]["specular_tlc"]
+            assert entry["timeoutSeconds"] * 1000 >= tasks.CLIENT_TIMEOUT_MS
+            assert "workspace .agents" not in observed["stderr"]
         else:
             assert argv[argv.index("--extension") + 1] == env["SPECULAR_TLC_TOOL_EXTENSION"]
     finally:

@@ -20,6 +20,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import shutil
 import sys
 import tempfile
 from dataclasses import replace
@@ -80,6 +81,62 @@ def _sandbox_state_dir(env: dict[str, str]) -> Path:
     path = Path(env.get("HOME") or Path.home()) / ".gemini" / "antigravity-cli"
     path.mkdir(parents=True, exist_ok=True)
     return path
+
+
+# The TLC task tools exist only for one run. agy has no flag that passes MCP
+# servers to one invocation, and --settings rejects mcpServers, but every
+# directory added with --add-dir is a customization root: agy loads the plugins
+# in its .agents/plugins/ for that invocation only. Each invocation, including
+# a resume, therefore gets a temporary plugin holding the run's servers, and
+# concurrent runs do not interact. agy names a plugin's servers
+# <plugin>_<server>, so the plugin name is fixed: a resumed conversation then
+# finds the tools under the names it used before. The plugin is created next
+# to the run's own TLC tool configuration, which holds the same entry: Specular
+# stops an interrupted agent with SIGKILL after a short grace period, before
+# the adapter can remove the plugin, and a plugin left behind then stays inside
+# the run directory.
+PLUGIN_NAME = "specular"
+# server name -> Specular's per-run MCP JSON variable
+_MCP_SOURCES = {"specular_tlc": "SPECULAR_TLC_TOOL_JSON"}
+
+
+def _run_servers(env: dict[str, str]) -> dict[str, dict[str, object]]:
+    """The Specular MCP server entries this run gets, from Specular's per-run JSON."""
+    servers: dict[str, dict[str, object]] = {}
+    for server, source in _MCP_SOURCES.items():
+        try:
+            source_entry = json.loads(env.get(source) or "null")["mcpServers"][server]
+            # Only the stdio fields: agy skips a server whose entry has fields of
+            # other clients, such as Copilot CLI's "tools" list.
+            entry = {key: source_entry[key] for key in ("command", "args", "env") if key in source_entry}
+        except (ValueError, KeyError, TypeError):
+            continue
+        timeout = source_entry.get("timeout")
+        if server == "specular_tlc" and isinstance(timeout, int):
+            # agy ends an MCP tool call after 3 minutes unless the server sets
+            # timeoutSeconds; give wait_tlc the client timeout Specular asks for.
+            entry["timeoutSeconds"] = -(-timeout // 1000)
+        servers[server] = entry
+    return servers
+
+
+def _plugin_location(env: dict[str, str]) -> str | None:
+    """The run's TLC tool directory when it exists, else the system temporary directory."""
+    config = env.get("SPECULAR_TLC_TOOL_CONFIG", "")
+    if config and Path(config).parent.is_dir():
+        return str(Path(config).parent)
+    return None
+
+
+def _write_plugin(root: Path, servers: dict[str, dict[str, object]]) -> None:
+    """Write an agy plugin that provides ``servers`` into the customization root ``root``."""
+    plugin = root / ".agents" / "plugins" / PLUGIN_NAME
+    plugin.mkdir(parents=True)
+    (plugin / "plugin.json").write_text(json.dumps({"name": PLUGIN_NAME}), encoding="utf-8")
+    # The context server's entry carries the run's request token.
+    fd = os.open(plugin / "mcp_config.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        json.dump({"mcpServers": servers}, stream, indent=2)
 
 
 def _write_stream_json_prompt(options: AdapterOptions) -> Path:
@@ -154,31 +211,41 @@ def main(argv: list[str]) -> int:
         command += ["--effort", options.effort]
     for directory in _extra_workspace_dirs(child_env, Path.cwd()):
         command += ["--add-dir", directory]
-    if switch_on("SPECULAR_SANDBOX", child_env):
+    servers = _run_servers(child_env)
+    plugin_root: Path | None = None
+    try:
+        if servers:
+            plugin_root = Path(tempfile.mkdtemp(prefix="agy-plugin-", dir=_plugin_location(child_env)))
+            _write_plugin(plugin_root, servers)
+            command += ["--add-dir", str(plugin_root)]
+        if switch_on("SPECULAR_SANDBOX", child_env):
+            try:
+                state_dir = _sandbox_state_dir(child_env)
+            except OSError as exc:
+                options.cleanup()
+                print(f"agy adapter: cannot prepare agy's state directory for the sandbox: {exc}", file=sys.stderr)
+                return 1
+            # agy runs its shell commands in a pseudo-terminal, which the macOS sandbox
+            # otherwise denies ("failed to create PTY: operation not permitted").
+            command = wrap_in_sandbox(
+                command, child_env.get("SPECULAR_WORK_DIR") or os.getcwd(), write=[str(state_dir)], allow_pty=True
+            )
+
         try:
-            state_dir = _sandbox_state_dir(child_env)
+            stdin_path = _write_stream_json_prompt(options)
         except OSError as exc:
             options.cleanup()
-            print(f"agy adapter: cannot prepare agy's state directory for the sandbox: {exc}", file=sys.stderr)
+            print(f"agy adapter: failed to stage prompt: {exc}", file=sys.stderr)
             return 1
-        # agy runs its shell commands in a pseudo-terminal, which the macOS sandbox
-        # otherwise denies ("failed to create PTY: operation not permitted").
-        command = wrap_in_sandbox(
-            command, child_env.get("SPECULAR_WORK_DIR") or os.getcwd(), write=[str(state_dir)], allow_pty=True
-        )
 
-    try:
-        stdin_path = _write_stream_json_prompt(options)
-    except OSError as exc:
-        options.cleanup()
-        print(f"agy adapter: failed to stage prompt: {exc}", file=sys.stderr)
-        return 1
-
-    stream_options = replace(options, prompt_path=stdin_path, temporary_prompt=True)
-    try:
-        return run_json_cli("agy", command, stream_options, child_env=child_env)
+        stream_options = replace(options, prompt_path=stdin_path, temporary_prompt=True)
+        try:
+            return run_json_cli("agy", command, stream_options, child_env=child_env)
+        finally:
+            options.cleanup()
     finally:
-        options.cleanup()
+        if plugin_root is not None:
+            shutil.rmtree(plugin_root, ignore_errors=True)
 
 
 if __name__ == "__main__":
