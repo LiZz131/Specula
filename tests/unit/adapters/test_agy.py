@@ -9,6 +9,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+import pytest
+
 from specular.adapters.utils.event_stream import stream_events
 from specular.adapters.utils.policy import POLICY_BLOCKED_RC
 from specular.adapters.utils.transient import TRANSIENT_FAILURE_RC
@@ -503,6 +505,36 @@ def test_tlc_server_is_passed_as_a_temporary_plugin(tmp_path: Path) -> None:
     assert not (tmp_path / "home/.gemini").exists()
 
 
+def _context_mcp_json() -> str:
+    # Specular's context configuration also carries the TLC server; agy takes it from SPECULAR_TLC_TOOL_JSON.
+    entry = {"command": "/ctx/python", "args": ["/specular/tools/context_control/mcp_server.py"], "env": {"B": "2"}}
+    return json.dumps({"mcpServers": {"specular_context": entry, "specular_tlc": {"command": "ignored"}}})
+
+
+@pytest.mark.parametrize(("phase", "expected"), [("main", True), ("incremental", True), ("spec_validation", False)])
+def test_context_tools_are_passed_only_for_context_phases(tmp_path: Path, phase: str, expected: bool) -> None:
+    bin_dir, capture = tmp_path / "bin", tmp_path / "capture.json"
+    _recording_agy(bin_dir, capture)
+    env = _mcp_env(
+        tmp_path,
+        bin_dir,
+        SPECULAR_PHASE=phase,
+        SPECULAR_CONTEXT_MCP_JSON=_context_mcp_json(),
+        SPECULAR_TLC_TOOL_JSON=_tlc_tool_json(),
+    )
+    assert _run_agy(env, tmp_path, "--prompt=x", f"--log={tmp_path / 'p.log'}").returncode == 0
+    servers = json.loads(capture.read_text())["plugin"]["mcp"]["mcpServers"]
+    assert servers["specular_tlc"] == _TLC_ENTRY
+    if expected:
+        assert servers["specular_context"] == {
+            "command": "/ctx/python",
+            "args": ["/specular/tools/context_control/mcp_server.py"],
+            "env": {"B": "2"},
+        }
+    else:
+        assert "specular_context" not in servers
+
+
 def test_resumed_conversation_gets_the_plugin_again(tmp_path: Path) -> None:
     bin_dir, capture = tmp_path / "bin", tmp_path / "capture.json"
     _recording_agy(bin_dir, capture)
@@ -525,6 +557,8 @@ def test_runs_without_specular_servers_get_no_plugin(tmp_path: Path) -> None:
         {},
         {"SPECULAR_TLC_TOOL_JSON": "{not json"},
         {"SPECULAR_TLC_TOOL_JSON": json.dumps({"mcpServers": {}})},
+        # Context JSON outside a context phase.
+        {"SPECULAR_PHASE": "spec_validation", "SPECULAR_CONTEXT_MCP_JSON": _context_mcp_json()},
     ]
     for extra in cases:
         result = _run_agy(_mcp_env(tmp_path, bin_dir, **extra), tmp_path, "--prompt=x", f"--log={tmp_path / 'p.log'}")

@@ -83,7 +83,7 @@ def _sandbox_state_dir(env: dict[str, str]) -> Path:
     return path
 
 
-# The TLC task tools exist only for one run. agy has no flag that passes MCP
+# The TLC task tools and context tools exist only for one run. agy has no flag that passes MCP
 # servers to one invocation, and --settings rejects mcpServers, but every
 # directory added with --add-dir is a customization root: agy loads the plugins
 # in its .agents/plugins/ for that invocation only. Each invocation, including
@@ -97,13 +97,17 @@ def _sandbox_state_dir(env: dict[str, str]) -> Path:
 # the run directory.
 PLUGIN_NAME = "specular"
 # server name -> Specular's per-run MCP JSON variable
-_MCP_SOURCES = {"specular_tlc": "SPECULAR_TLC_TOOL_JSON"}
+_MCP_SOURCES = {"specular_tlc": "SPECULAR_TLC_TOOL_JSON", "specular_context": "SPECULAR_CONTEXT_MCP_JSON"}
+# Context-control phases (specular.context_control.CONTEXT_CONTROL_PHASES) get the context tools.
+_CONTEXT_PHASES = {"incremental", "main"}
 
 
 def _run_servers(env: dict[str, str]) -> dict[str, dict[str, object]]:
     """The Specular MCP server entries this run gets, from Specular's per-run JSON."""
     servers: dict[str, dict[str, object]] = {}
     for server, source in _MCP_SOURCES.items():
+        if server == "specular_context" and env.get("SPECULAR_PHASE") not in _CONTEXT_PHASES:
+            continue
         try:
             source_entry = json.loads(env.get(source) or "null")["mcpServers"][server]
             # Only the stdio fields: agy skips a server whose entry has fields of
