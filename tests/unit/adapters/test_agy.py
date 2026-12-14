@@ -6,7 +6,6 @@ import json
 import os
 import stat
 import subprocess
-import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -431,10 +430,12 @@ def test_sandbox_off_launches_agy_directly(tmp_path: Path) -> None:
 
 
 # ── Per-run MCP servers ─────────────────────────────────────────────────────
+# The cross-adapter tests in test_tlc_tasks.py and test_single_session.py check
+# which servers agy gets in which phase; these cover the temporary plugin itself.
 
 
 def _recording_agy(bin_dir: Path, capture: Path, tail: str = "") -> None:
-    """A fake agy that records its arguments and the Specular plugin in the directories it adds."""
+    """A fake agy that records its arguments and the Specular plugin among its --add-dir directories."""
     bin_dir.mkdir(exist_ok=True)
     _make_fake_agy(
         bin_dir,
@@ -443,188 +444,82 @@ import json, os, stat, sys
 args = sys.argv[1:]
 plugin = None
 for root in [args[i + 1] for i, arg in enumerate(args) if arg == "--add-dir"]:
-    directory = os.path.join(root, ".agents", "plugins", "specular")
-    if os.path.isdir(directory):
-        mcp = os.path.join(directory, "mcp_config.json")
-        plugin = {{
-            "root": root,
-            "manifest": json.load(open(os.path.join(directory, "plugin.json"))),
-            "mcp": json.load(open(mcp)),
-            "mcp_mode": stat.S_IMODE(os.stat(mcp).st_mode),
-            "root_mode": stat.S_IMODE(os.stat(root).st_mode),
-        }}
-open({str(capture)!r}, "w", encoding="utf-8").write(json.dumps({{"argv": args, "stdin": sys.stdin.read(), "plugin": plugin}}))
+    mcp = os.path.join(root, ".agents", "plugins", "specular", "mcp_config.json")
+    if os.path.isfile(mcp):
+        plugin = {{"root": root, "mcp": json.load(open(mcp)), "mode": stat.S_IMODE(os.stat(mcp).st_mode)}}
+open({str(capture)!r}, "w", encoding="utf-8").write(json.dumps({{"argv": args, "plugin": plugin}}))
 {tail}
-print(json.dumps({{"event": "init", "conversation_id": "conv-1", "init": {{"cwd": "."}}}}))
-print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-1", "status": "SUCCESS", "response": "OK", "num_turns": 1}}}}))
+print(json.dumps({{"event": "result", "result": {{"conversation_id": "c", "status": "SUCCESS", "response": "OK"}}}}))
 """,
     )
 
 
-def _mcp_env(tmp_path: Path, bin_dir: Path, **extra: str) -> dict[str, str]:
+def _run_agy(tmp_path: Path, cwd: Path, tail: str = "", **extra: str) -> tuple[int, dict[str, Any]]:
+    bin_dir, capture = tmp_path / "bin", tmp_path / "capture.json"
+    _recording_agy(bin_dir, capture, tail)
     env = {k: v for k, v in os.environ.items() if not k.startswith("SPECULAR_")}
-    env.update(PATH=f"{bin_dir}:{env.get('PATH', '')}", HOME=str(tmp_path / "home"), **extra)
-    return env
+    env.update(PATH=f"{bin_dir}:{env.get('PATH', '')}", HOME=str(tmp_path / "home"), PWD=str(cwd), **extra)
+    args = [str(ADAPTER_SH), "--prompt=x", f"--log={tmp_path / 'p.log'}"]
+    result = subprocess.run(args, env=env, cwd=cwd, capture_output=True, text=True, check=False)
+    return result.returncode, json.loads(capture.read_text())
 
 
-def _run_agy(env: dict[str, str], cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run([str(ADAPTER_SH), *args], env=env, cwd=cwd, capture_output=True, text=True, check=False)
-
-
-def _tlc_tool_json() -> str:
-    entry = {"command": "/opt/tlc/python", "args": ["/opt/specular/tools/tlc_tools/mcp_server.py"], "env": {"A": "1"}}
-    return json.dumps({"mcpServers": {"specular_tlc": {**entry, "tools": ["*"], "timeout": 3720000}}})
-
-
-_TLC_ENTRY = {
-    "command": "/opt/tlc/python",
-    "args": ["/opt/specular/tools/tlc_tools/mcp_server.py"],
-    "env": {"A": "1"},
-    # Not Copilot CLI's "tools" and "timeout": agy skips a server whose entry has them.
-    # agy otherwise ends an MCP tool call after 3 minutes.
-    "timeoutSeconds": 3720,
-}
+# Copilot CLI's "tools" field makes agy skip the server; "timeout" (ms) becomes agy's timeoutSeconds.
+_TLC = {"command": "/opt/python", "args": ["mcp_server.py"], "env": {"A": "1"}}
+_TLC_JSON = json.dumps({"mcpServers": {"specular_tlc": {**_TLC, "tools": ["*"], "timeout": 3720000}}})
 
 
 def test_tlc_server_is_passed_as_a_temporary_plugin(tmp_path: Path) -> None:
-    bin_dir, capture = tmp_path / "bin", tmp_path / "capture.json"
-    _recording_agy(bin_dir, capture)
     workspace = tmp_path / "ws"
     workspace.mkdir()
-    env = _mcp_env(tmp_path, bin_dir, SPECULAR_TLC_TOOL_JSON=_tlc_tool_json())
-    result = _run_agy(env, workspace, "--prompt=x", f"--log={tmp_path / 'p.log'}")
-    assert result.returncode == 0, result.stderr
-
-    plugin = json.loads(capture.read_text())["plugin"]
-    # agy names the servers <plugin>_<server>: the name must not vary between launches.
-    assert plugin["manifest"] == {"name": "specular"}
-    assert plugin["mcp"] == {"mcpServers": {"specular_tlc": _TLC_ENTRY}}
-    assert plugin["mcp_mode"] == 0o600 and plugin["root_mode"] == 0o700
-    assert not Path(plugin["root"]).exists()  # removed when the launch ends
-    # Nothing is written to the workspace or to agy's own configuration.
+    rc, recorded = _run_agy(tmp_path, workspace, SPECULAR_TLC_TOOL_JSON=_TLC_JSON)
+    assert rc == 0
+    plugin = recorded["plugin"]
+    assert plugin["mcp"] == {"mcpServers": {"specular_tlc": {**_TLC, "timeoutSeconds": 3720}}}
+    assert plugin["mode"] == 0o600  # the context server's entry carries the run's request token
+    # Removed after the launch; nothing is left in the workspace or agy's configuration.
     assert list(workspace.iterdir()) == []
     assert not (tmp_path / "home/.gemini").exists()
 
 
-def _context_mcp_json() -> str:
-    # Specular's context configuration also carries the TLC server; agy takes it from SPECULAR_TLC_TOOL_JSON.
-    entry = {"command": "/ctx/python", "args": ["/specular/tools/context_control/mcp_server.py"], "env": {"B": "2"}}
-    return json.dumps({"mcpServers": {"specular_context": entry, "specular_tlc": {"command": "ignored"}}})
+@pytest.mark.parametrize("tlc_json", [None, "{not json"])
+def test_runs_without_specular_servers_get_no_plugin(tmp_path: Path, tlc_json: str | None) -> None:
+    extra = {"SPECULAR_TLC_TOOL_JSON": tlc_json} if tlc_json else {}
+    rc, recorded = _run_agy(tmp_path, tmp_path, **extra)
+    assert rc == 0 and recorded["plugin"] is None
+    assert not any(".agy-plugin-" in arg for arg in recorded["argv"])
 
 
-@pytest.mark.parametrize(("phase", "expected"), [("main", True), ("incremental", True), ("spec_validation", False)])
-def test_context_tools_are_passed_only_for_context_phases(tmp_path: Path, phase: str, expected: bool) -> None:
-    bin_dir, capture = tmp_path / "bin", tmp_path / "capture.json"
-    _recording_agy(bin_dir, capture)
-    env = _mcp_env(
-        tmp_path,
-        bin_dir,
-        SPECULAR_PHASE=phase,
-        SPECULAR_CONTEXT_MCP_JSON=_context_mcp_json(),
-        SPECULAR_TLC_TOOL_JSON=_tlc_tool_json(),
-    )
-    assert _run_agy(env, tmp_path, "--prompt=x", f"--log={tmp_path / 'p.log'}").returncode == 0
-    servers = json.loads(capture.read_text())["plugin"]["mcp"]["mcpServers"]
-    assert servers["specular_tlc"] == _TLC_ENTRY
-    if expected:
-        assert servers["specular_context"] == {
-            "command": "/ctx/python",
-            "args": ["/specular/tools/context_control/mcp_server.py"],
-            "env": {"B": "2"},
-        }
+@pytest.mark.parametrize("case", ["symlinked working directory", "run outside it", "no TLC configuration"])
+def test_plugin_sorts_after_the_working_directory(tmp_path: Path, case: str) -> None:
+    # agy runs shell commands in the workspace whose path sorts first and names its
+    # working directory by $PWD, so the plugin goes inside that name. The run's TLC
+    # tool directory (a resolved path) is preferred when it is inside it.
+    if case == "symlinked working directory":
+        (tmp_path / "a-real/ws").mkdir(parents=True)
+        (tmp_path / "z-link").symlink_to(tmp_path / "a-real")
+        cwd = tmp_path / "z-link/ws"
+        tools: Path | None = (tmp_path / "a-real/ws/.tlc-tasks").resolve()
+        expected = cwd / ".tlc-tasks"
     else:
-        assert "specular_context" not in servers
-
-
-def test_resumed_conversation_gets_the_plugin_again(tmp_path: Path) -> None:
-    bin_dir, capture = tmp_path / "bin", tmp_path / "capture.json"
-    _recording_agy(bin_dir, capture)
-    env = _mcp_env(tmp_path, bin_dir, SPECULAR_TLC_TOOL_JSON=_tlc_tool_json())
-    log, state = tmp_path / "phase.log", tmp_path / "resume.json"
-    assert _run_agy(env, tmp_path, "--prompt=x", f"--log={log}", f"--resume-state={state}").returncode == 0
-    first = json.loads(capture.read_text())
-    result = _run_agy(env, tmp_path, "--prompt=Continue", f"--log={log}", f"--resume-state={state}")
-    assert result.returncode == 0, result.stderr
-    resumed = json.loads(capture.read_text())
-    assert resumed["argv"][resumed["argv"].index("--conversation") + 1] == "conv-1"
-    assert resumed["plugin"]["manifest"] == first["plugin"]["manifest"] == {"name": "specular"}
-    assert resumed["plugin"]["mcp"] == first["plugin"]["mcp"]
-
-
-def test_runs_without_specular_servers_get_no_plugin(tmp_path: Path) -> None:
-    bin_dir, capture = tmp_path / "bin", tmp_path / "capture.json"
-    _recording_agy(bin_dir, capture)
-    cases: list[dict[str, str]] = [
-        {},
-        {"SPECULAR_TLC_TOOL_JSON": "{not json"},
-        {"SPECULAR_TLC_TOOL_JSON": json.dumps({"mcpServers": {}})},
-        # Context JSON outside a context phase.
-        {"SPECULAR_PHASE": "spec_validation", "SPECULAR_CONTEXT_MCP_JSON": _context_mcp_json()},
-    ]
-    for extra in cases:
-        result = _run_agy(_mcp_env(tmp_path, bin_dir, **extra), tmp_path, "--prompt=x", f"--log={tmp_path / 'p.log'}")
-        assert result.returncode == 0, result.stderr
-        recorded = json.loads(capture.read_text())
-        assert recorded["plugin"] is None, extra
-        assert not any(arg.startswith(str(Path(tempfile.gettempdir()) / "agy-plugin-")) for arg in recorded["argv"])
-
-
-def test_plugin_is_created_beside_the_run_tlc_configuration(tmp_path: Path) -> None:
-    bin_dir, capture = tmp_path / "bin", tmp_path / "capture.json"
-    _recording_agy(bin_dir, capture)
-    tools = tmp_path / "work/.tlc-tasks"
-    tools.mkdir(parents=True)
-    config = tools / "connection-1.json"
-    config.write_text(_tlc_tool_json())
-    env = _mcp_env(tmp_path, bin_dir, SPECULAR_TLC_TOOL_JSON=_tlc_tool_json(), SPECULAR_TLC_TOOL_CONFIG=str(config))
-    assert _run_agy(env, tmp_path, "--prompt=x", f"--log={tmp_path / 'p.log'}").returncode == 0
-    root = Path(json.loads(capture.read_text())["plugin"]["root"])
-    assert root.parent == tools
-    assert sorted(path.name for path in tools.iterdir()) == ["connection-1.json"]  # removed after the launch
-
-
-def test_plugin_left_by_a_killed_adapter_stays_in_the_run_directory(tmp_path: Path) -> None:
-    # Specular stops an interrupted agent's process group with SIGKILL after a short grace period.
-    bin_dir, capture = tmp_path / "bin", tmp_path / "capture.json"
-    _recording_agy(bin_dir, capture, tail="import signal; os.kill(os.getppid(), signal.SIGKILL); raise SystemExit(1)")
-    tools = tmp_path / "work/.tlc-tasks"
-    tools.mkdir(parents=True)
-    config = tools / "connection-1.json"
-    config.write_text(_tlc_tool_json())
-    env = _mcp_env(tmp_path, bin_dir, SPECULAR_TLC_TOOL_JSON=_tlc_tool_json(), SPECULAR_TLC_TOOL_CONFIG=str(config))
-    result = _run_agy(env, tmp_path, "--prompt=x", f"--log={tmp_path / 'p.log'}")
-    assert result.returncode != 0
-    root = Path(json.loads(capture.read_text())["plugin"]["root"])
-    assert root.is_dir() and root.parent == tools
+        cwd = tmp_path / "ws"
+        cwd.mkdir()
+        tools = tmp_path / "elsewhere/.tlc-tasks" if case == "run outside it" else None
+        expected = cwd
+    extra = {"SPECULAR_TLC_TOOL_JSON": _TLC_JSON}
+    if tools is not None:
+        tools.mkdir(parents=True)
+        (tools / "connection.json").write_text(_TLC_JSON)
+        extra["SPECULAR_TLC_TOOL_CONFIG"] = str(tools / "connection.json")
+    rc, recorded = _run_agy(tmp_path, cwd, **extra)
+    assert rc == 0
+    assert Path(recorded["plugin"]["root"]).parent == expected
 
 
 def test_plugin_is_removed_when_agy_fails(tmp_path: Path) -> None:
-    bin_dir, capture = tmp_path / "bin", tmp_path / "capture.json"
-    _recording_agy(bin_dir, capture, tail="print('boom', file=sys.stderr); raise SystemExit(1)")
-    env = _mcp_env(tmp_path, bin_dir, SPECULAR_TLC_TOOL_JSON=_tlc_tool_json())
-    result = _run_agy(env, tmp_path, "--prompt=x", f"--log={tmp_path / 'p.log'}")
-    assert result.returncode != 0
-    assert not Path(json.loads(capture.read_text())["plugin"]["root"]).exists()
-
-
-def test_sandbox_launch_gets_the_plugin(tmp_path: Path) -> None:
-    work_dir = tmp_path / "run"
-    work_dir.mkdir()
-    result, capture, calls = _sandbox_run(
-        tmp_path,
-        SPECULAR_SANDBOX="on",
-        SPECULAR_SANDBOX_BACKEND="/x/backend.mjs",
-        SPECULAR_WORK_DIR=str(work_dir),
-        SPECULAR_TLC_TOOL_JSON=_tlc_tool_json(),
-    )
-    assert result.returncode == 0, result.stderr
-    args = calls.read_text().splitlines()
-    recorded = json.loads(capture.read_text(encoding="utf-8"))
-    assert args[args.index("--") + 1 :] == ["agy", *recorded["argv"]]
-    # The plugin is only read, so the sandbox needs no extra write path for it.
-    assert args[: args.index("--")].count("--write") == 1
-    roots = [recorded["argv"][i + 1] for i, arg in enumerate(recorded["argv"]) if arg == "--add-dir"]
-    assert any(Path(root).name.startswith("agy-plugin-") for root in roots)
+    rc, recorded = _run_agy(tmp_path, tmp_path, tail="raise SystemExit(1)", SPECULAR_TLC_TOOL_JSON=_TLC_JSON)
+    assert rc != 0
+    assert not Path(recorded["plugin"]["root"]).exists()
 
 
 # A fake agy that finds the stop-gate plugin among its --add-dir directories

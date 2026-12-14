@@ -92,11 +92,11 @@ def _sandbox_state_dir(env: dict[str, str]) -> Path:
 # a resume, therefore gets a temporary plugin holding the run's servers, and
 # concurrent runs do not interact. agy names a plugin's servers
 # <plugin>_<server>, so the plugin name is fixed: a resumed conversation then
-# finds the tools under the names it used before. The plugin is created next
-# to the run's own TLC tool configuration, which holds the same entry: Specular
-# stops an interrupted agent with SIGKILL after a short grace period, before
-# the adapter can remove the plugin, and a plugin left behind then stays inside
-# the run directory.
+# finds the tools under the names it used before. Like the stop-gate plugin,
+# it goes inside the working directory (_plugin_parent); the run's own TLC tool
+# directory is preferred: Specular stops an interrupted agent with SIGKILL after
+# a short grace period, before the adapter can remove the plugin, and a plugin
+# left behind then stays inside the run directory.
 PLUGIN_NAME = "specular"
 # server name -> Specular's per-run MCP JSON variable
 _MCP_SOURCES = {"specular_tlc": "SPECULAR_TLC_TOOL_JSON", "specular_context": "SPECULAR_CONTEXT_MCP_JSON"}
@@ -126,12 +126,12 @@ def _run_servers(env: dict[str, str]) -> dict[str, dict[str, object]]:
     return servers
 
 
-def _plugin_location(env: dict[str, str]) -> str | None:
-    """The run's TLC tool directory when it exists, else the system temporary directory."""
+def _plugin_location(env: dict[str, str]) -> Path:
+    """The run's TLC tool directory when it exists, else the working directory."""
     config = env.get("SPECULAR_TLC_TOOL_CONFIG", "")
     if config and Path(config).parent.is_dir():
-        return str(Path(config).parent)
-    return None
+        return Path(config).parent.resolve()
+    return Path.cwd()
 
 
 def _write_plugin(root: Path, servers: dict[str, dict[str, object]]) -> None:
@@ -165,15 +165,29 @@ def _agy_cwd(env: dict[str, str]) -> str:
     return os.getcwd()
 
 
-def _arm_stop_gate(env: dict[str, str]) -> Path | None:
-    """Write the stop-gate plugin and return the directory to pass with --add-dir.
+def _plugin_parent(env: dict[str, str], preferred: Path) -> Path:
+    """Where a temporary plugin directory goes: inside the working directory.
 
     agy sorts its workspaces by path and runs shell commands in the first, so
     the directory goes inside the working directory, named the way agy names
-    it, where it sorts after it: in the gate's state directory when that is
+    it, where it sorts after it: in ``preferred`` (a resolved path) when that is
     inside the working directory, else in the working directory itself.
-    Returns None, and the launch runs without the gate, when the phase context
-    is missing, SPECULAR_STOP_GATE is off, or the setup fails.
+    """
+    cwd = Path.cwd()
+    parent = Path(_agy_cwd(env))
+    if preferred.is_relative_to(cwd):
+        parent = parent / preferred.relative_to(cwd)
+        parent.mkdir(parents=True, exist_ok=True)
+    return parent
+
+
+def _arm_stop_gate(env: dict[str, str]) -> Path | None:
+    """Write the stop-gate plugin and return the directory to pass with --add-dir.
+
+    The directory goes inside the working directory (_plugin_parent), in the
+    gate's state directory when that is inside it. Returns None, and the launch
+    runs without the gate, when the phase context is missing, SPECULAR_STOP_GATE
+    is off, or the setup fails.
     """
     work_dir = env.get("SPECULAR_WORK_DIR", "")
     gate_work_dir = env.get("SPECULAR_STOP_GATE_WORK_DIR", "") or work_dir
@@ -189,12 +203,7 @@ def _arm_stop_gate(env: dict[str, str]) -> Path | None:
     try:
         # Fresh fuse per agent run.
         subprocess.run([sys.executable, str(STOP_GATE), "reset", gate_work_dir], check=False)
-        state_dir = Path(gate_work_dir).resolve() / ".stop-gate"
-        cwd = Path.cwd()
-        parent = Path(_agy_cwd(env))
-        if state_dir.is_relative_to(cwd):
-            parent = parent / state_dir.relative_to(cwd)
-            parent.mkdir(parents=True, exist_ok=True)
+        parent = _plugin_parent(env, Path(gate_work_dir).resolve() / ".stop-gate")
         root = Path(tempfile.mkdtemp(prefix=".agy-stop-gate-", dir=parent))
         plugin = root / ".agents" / "plugins" / STOP_GATE_PLUGIN
         plugin.mkdir(parents=True)
@@ -289,7 +298,8 @@ def main(argv: list[str]) -> int:
         if gate_root is not None:
             command += ["--add-dir", str(gate_root)]
         if servers:
-            plugin_root = Path(tempfile.mkdtemp(prefix="agy-plugin-", dir=_plugin_location(child_env)))
+            parent = _plugin_parent(child_env, _plugin_location(child_env))
+            plugin_root = Path(tempfile.mkdtemp(prefix=".agy-plugin-", dir=parent))
             _write_plugin(plugin_root, servers)
             command += ["--add-dir", str(plugin_root)]
         if switch_on("SPECULAR_SANDBOX", child_env):
