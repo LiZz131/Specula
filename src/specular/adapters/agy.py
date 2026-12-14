@@ -20,7 +20,9 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import shlex
 import shutil
+import subprocess
 import sys
 import tempfile
 from dataclasses import replace
@@ -143,6 +145,71 @@ def _write_plugin(root: Path, servers: dict[str, dict[str, object]]) -> None:
         json.dump({"mcpServers": servers}, stream, indent=2)
 
 
+# The stop gate (src/specular/stop_gate.py) as an agy Stop hook. agy has no
+# flag that passes hooks to one invocation, and --settings rejects "hooks", but
+# it loads the plugins in .agents/plugins/ of every directory added with
+# --add-dir, for that invocation only. Each launch therefore gets a temporary
+# plugin holding the hook, and agy agents sharing a workspace do not share it.
+STOP_GATE = Path(__file__).resolve().parents[1] / "stop_gate.py"
+STOP_GATE_PLUGIN = "specular-stop-gate"
+
+
+def _agy_cwd(env: dict[str, str]) -> str:
+    """The working directory as agy names it: $PWD when it names the current
+    directory, as Go's os.Getwd does, so a symlink in it stays unresolved."""
+    pwd = env.get("PWD", "")
+    if os.path.isabs(pwd):
+        with contextlib.suppress(OSError):
+            if os.path.samefile(pwd, "."):
+                return os.path.normpath(pwd)
+    return os.getcwd()
+
+
+def _arm_stop_gate(env: dict[str, str]) -> Path | None:
+    """Write the stop-gate plugin and return the directory to pass with --add-dir.
+
+    agy sorts its workspaces by path and runs shell commands in the first, so
+    the directory goes inside the working directory, named the way agy names
+    it, where it sorts after it: in the gate's state directory when that is
+    inside the working directory, else in the working directory itself.
+    Returns None, and the launch runs without the gate, when the phase context
+    is missing, SPECULAR_STOP_GATE is off, or the setup fails.
+    """
+    work_dir = env.get("SPECULAR_WORK_DIR", "")
+    gate_work_dir = env.get("SPECULAR_STOP_GATE_WORK_DIR", "") or work_dir
+    if not (
+        work_dir
+        and env.get("SPECULAR_PHASE")
+        and switch_on("SPECULAR_STOP_GATE", env)
+        and os.path.isdir(work_dir)
+        and os.path.isdir(gate_work_dir)
+    ):
+        return None
+    root: Path | None = None
+    try:
+        # Fresh fuse per agent run.
+        subprocess.run([sys.executable, str(STOP_GATE), "reset", gate_work_dir], check=False)
+        state_dir = Path(gate_work_dir).resolve() / ".stop-gate"
+        cwd = Path.cwd()
+        parent = Path(_agy_cwd(env))
+        if state_dir.is_relative_to(cwd):
+            parent = parent / state_dir.relative_to(cwd)
+            parent.mkdir(parents=True, exist_ok=True)
+        root = Path(tempfile.mkdtemp(prefix=".agy-stop-gate-", dir=parent))
+        plugin = root / ".agents" / "plugins" / STOP_GATE_PLUGIN
+        plugin.mkdir(parents=True)
+        (plugin / "plugin.json").write_text(json.dumps({"name": STOP_GATE_PLUGIN}) + "\n", encoding="utf-8")
+        command = f"{shlex.quote(sys.executable)} {shlex.quote(str(STOP_GATE))} agy"
+        hooks = {STOP_GATE_PLUGIN: {"Stop": [{"type": "command", "command": command, "timeout": 60}]}}
+        (plugin / "hooks.json").write_text(json.dumps(hooks, indent=2) + "\n", encoding="utf-8")
+        return root
+    except OSError as exc:  # fail-open: a broken gate must never wedge the run
+        if root is not None:
+            shutil.rmtree(root, ignore_errors=True)
+        print(f"agy adapter: stop-gate setup failed ({exc}); continuing without the gate", file=sys.stderr)
+        return None
+
+
 def _write_stream_json_prompt(options: AdapterOptions) -> Path:
     """Wrap the task prompt as a single NDJSON user event for agy stdin."""
     prompt_text = options.prompt_path.read_text(encoding="utf-8", errors="replace")
@@ -215,9 +282,12 @@ def main(argv: list[str]) -> int:
         command += ["--effort", options.effort]
     for directory in _extra_workspace_dirs(child_env, Path.cwd()):
         command += ["--add-dir", directory]
+    gate_root = _arm_stop_gate(child_env)
     servers = _run_servers(child_env)
     plugin_root: Path | None = None
     try:
+        if gate_root is not None:
+            command += ["--add-dir", str(gate_root)]
         if servers:
             plugin_root = Path(tempfile.mkdtemp(prefix="agy-plugin-", dir=_plugin_location(child_env)))
             _write_plugin(plugin_root, servers)
@@ -248,6 +318,8 @@ def main(argv: list[str]) -> int:
         finally:
             options.cleanup()
     finally:
+        if gate_root is not None:
+            shutil.rmtree(gate_root, ignore_errors=True)
         if plugin_root is not None:
             shutil.rmtree(plugin_root, ignore_errors=True)
 

@@ -15,6 +15,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Antigravity CLI now gets the TLC task tools (`start_tlc` and `wait_tlc`) for each launch, as Claude Code, Codex, Copilot CLI, Cursor CLI, OpenCode and Pi do. TLC tasks it starts this way keep running through a rate-limit or policy interruption, and it waits for them inside the tool instead of polling; it used to run TLC only through shell scripts.
 - In `--incremental` and `--orchestration=single-session` runs, Antigravity CLI now requests bug confirmation with the `request_bug_confirmation` tool; it used to have only the shell fallback.
 - GitHub Copilot CLI has an opt-in usage check (`SPECULAR_COPILOT_QUOTA=on`): Specular asks the CLI for the account's Copilot quota before each phase and `specular batch` task and after a rate limit.
+- Antigravity CLI now runs with the stop gate, as Claude Code and Codex do: the agent cannot end its turn while a background job it started, such as TLC, is still running, or before the phase's deliverable is written.
 
 ### Changed
 
