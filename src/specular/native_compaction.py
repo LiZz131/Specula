@@ -169,6 +169,41 @@ async def claude(state: dict[str, Any], log: Path, alias: str) -> dict[str, Any]
                 }
 
 
+async def agy(state: dict[str, Any], log: Path) -> dict[str, Any]:
+    # Adapter launches pass --disable-slash-commands; this one runs agy's own
+    # /compact on the conversation, as a headless prompt.
+    argv = ["agy", "-p", "/compact", "--conversation", state["session_id"], "--output-format", "stream-json"]
+    argv += ["--dangerously-skip-permissions"]
+    if state.get("model"):
+        argv += ["--model", state["model"]]
+    if state.get("effort"):
+        argv += ["--effort", state["effort"]]
+    async with process(argv, log) as child:
+        child.stdin.close()
+        rpc = Lines(child)
+        checkpoint = None
+        usage: list[dict[str, Any]] = []
+        while True:
+            event = await rpc.receive()
+            body = event.get(str(event.get("event")))
+            body = body if isinstance(body, dict) else {}
+            if {event.get("conversation_id"), body.get("conversation_id")} - {None, state["session_id"]}:
+                raise RuntimeError("agy compaction changed conversation identity")
+            if event.get("event") == "step_update" and body.get("state") == "DONE":
+                if isinstance(body.get("usage"), dict):
+                    usage.append(event)
+                if body.get("step_type") == "checkpoint":
+                    checkpoint = event
+            if event.get("event") == "result":
+                if body.get("status") != "SUCCESS":
+                    raise RuntimeError("agy compaction failed: " + str(body.get("error", body.get("status"))))
+                return {
+                    "status": "completed" if checkpoint else "skipped",
+                    "evidence": checkpoint or event,
+                    "agy_usage": usage,
+                }
+
+
 async def pi(state: dict[str, Any], log: Path) -> dict[str, Any]:
     argv = ["pi", "--mode", "rpc", "--session", state["session_id"]]
     if state.get("model"):
@@ -292,7 +327,7 @@ async def compact(state: dict[str, Any], log: Path, alias: str = "") -> dict[str
     if not state.get("session_id") or not state.get("cwd"):
         raise ValueError("An existing native session is required")
     agent = state["adapter"]
-    functions = {"codex": codex, "pi": pi, "opencode": opencode, "copilot-cli": copilot}
+    functions = {"codex": codex, "pi": pi, "opencode": opencode, "copilot-cli": copilot, "agy": agy}
     if agent != "claude-code" and agent not in functions:
         raise ValueError(f"Native compaction is not available for {agent}")
     if runs_sandboxed(agent):

@@ -129,7 +129,7 @@ async def test_mcp_confirmation_returns_output_problems_as_the_tool_result(
     assert not (tmp_path / "request.json").exists()
 
 
-@pytest.mark.parametrize("agent", ["codex", "claude-code", "pi", "opencode", "copilot-cli", "cursor-cli"])
+@pytest.mark.parametrize("agent", ["codex", "claude-code", "pi", "opencode", "copilot-cli", "agy", "cursor-cli"])
 @pytest.mark.parametrize("outcome", ["completed", "failed"])
 @pytest.mark.parametrize("native_failure", [False, True])
 def test_internal_yield_compacts_and_continues_original_session(
@@ -400,7 +400,7 @@ def mock_process(monkeypatch: pytest.MonkeyPatch, handler: Any) -> tuple[list[li
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("sandbox", ["on", "On", "off", ""])
-@pytest.mark.parametrize("agent", ["claude-code", "codex", "copilot-cli", "opencode", "pi"])
+@pytest.mark.parametrize("agent", ["agy", "claude-code", "codex", "copilot-cli", "opencode", "pi"])
 async def test_compactor_never_starts_a_sandboxed_cli_outside_the_sandbox(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -416,14 +416,14 @@ async def test_compactor_never_starts_a_sandboxed_cli_outside_the_sandbox(
 
         return run
 
-    for name in ("claude", "codex", "copilot", "opencode", "pi"):
+    for name in ("agy", "claude", "codex", "copilot", "opencode", "pi"):
         monkeypatch.setattr(native, name, compactor(name))
     monkeypatch.setenv("SPECULAR_SANDBOX", sandbox)
     state = {"adapter": agent, "session_id": "original", "cwd": str(tmp_path)}
 
     result = await native.compact(state, tmp_path / "log")
 
-    if sandbox.lower() == "on" and agent in ("claude-code", "codex", "copilot-cli"):
+    if sandbox.lower() == "on" and agent in ("agy", "claude-code", "codex", "copilot-cli"):
         note = f"SPECULAR_SANDBOX=on, and compacting would start {agent} outside the sandbox"
         assert result == {"status": "skipped", "error": note}
         assert started == []
@@ -549,6 +549,80 @@ async def test_claude_compaction_receipt_keeps_restored_session_totals(
     record = runner.compaction_usage("claude-code", result)
     assert record is not None and record.complete
     assert record.cost_usd == 0.25 and record.total_tokens == 100
+
+
+def agy_stream(monkeypatch: pytest.MonkeyPatch, events: list[dict[str, Any]]) -> list[list[str]]:
+    """Make native.process start a fake agy that prints ``events`` and exits."""
+    commands: list[list[str]] = []
+
+    @contextlib.asynccontextmanager
+    async def fake(argv: list[str], _log: Path, _env: Any = None) -> Any:
+        commands.append(argv)
+        output = asyncio.StreamReader()
+        for event in events:
+            output.feed_data((json.dumps(event) + "\n").encode())
+        output.feed_eof()
+        yield SimpleNamespace(stdin=Input(output, lambda _m: []), stdout=output, returncode=None)
+
+    monkeypatch.setattr(native, "process", fake)
+    return commands
+
+
+AGY_CHECKPOINT = {
+    "event": "step_update",
+    "step_update": {
+        "conversation_id": "original",
+        "state": "DONE",
+        "step_type": "checkpoint",
+        "usage": {"input_tokens": 10, "output_tokens": 5, "cache_read_tokens": 2},
+    },
+}
+# The result's usage is the conversation's running total, not the compaction's.
+AGY_RESULT = {
+    "event": "result",
+    "result": {"conversation_id": "original", "status": "SUCCESS", "usage": {"input_tokens": 900}},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("checkpoint", [True, False])
+async def test_agy_compacts_with_its_own_compact_command(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    checkpoint: bool,
+) -> None:
+    commands = agy_stream(monkeypatch, [AGY_CHECKPOINT, AGY_RESULT] if checkpoint else [AGY_RESULT])
+    state = {"session_id": "original", "model": "selected-model", "effort": "high"}
+    result = await native.agy(state, tmp_path / "log")
+    argv = commands[0]
+    assert argv[:3] == ["agy", "-p", "/compact"] and "--disable-slash-commands" not in argv
+    assert argv[argv.index("--conversation") + 1] == "original"
+    assert argv[argv.index("--model") + 1] == "selected-model" and argv[argv.index("--effort") + 1] == "high"
+    assert result["status"] == ("completed" if checkpoint else "skipped")
+    if checkpoint:
+        record = runner.compaction_usage("agy", result)
+        # The checkpoint's 10 + 5 + 2 cached tokens, not the result's running total.
+        assert record is not None and (record.total_tokens, record.cached_input_tokens) == (17, 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("events", "message"),
+    [
+        ([AGY_CHECKPOINT, {"event": "result", "result": {"status": "ERROR"}}], "agy compaction failed"),
+        ([{"event": "init", "conversation_id": "other"}, AGY_RESULT], "changed conversation identity"),
+        ([AGY_CHECKPOINT], "exited before a completion response"),
+    ],
+)
+async def test_agy_compaction_failures_are_reported(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    events: list[dict[str, Any]],
+    message: str,
+) -> None:
+    agy_stream(monkeypatch, events)
+    with pytest.raises(RuntimeError, match=message):
+        await native.agy({"session_id": "original"}, tmp_path / "log")
 
 
 @pytest.mark.asyncio

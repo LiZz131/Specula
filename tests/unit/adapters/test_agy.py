@@ -9,6 +9,8 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from specular.adapters.utils.event_stream import stream_events
 from specular.adapters.utils.policy import POLICY_BLOCKED_RC
 from specular.adapters.utils.transient import TRANSIENT_FAILURE_RC
@@ -425,6 +427,99 @@ def test_sandbox_off_launches_agy_directly(tmp_path: Path) -> None:
         assert capture.exists()
     assert not calls.exists()
     assert not (tmp_path / "home" / ".gemini").exists()
+
+
+# ── Per-run MCP servers ─────────────────────────────────────────────────────
+# The cross-adapter tests in test_tlc_tasks.py and test_single_session.py check
+# which servers agy gets in which phase; these cover the temporary plugin itself.
+
+
+def _recording_agy(bin_dir: Path, capture: Path, tail: str = "") -> None:
+    """A fake agy that records its arguments and the Specular plugin among its --add-dir directories."""
+    bin_dir.mkdir(exist_ok=True)
+    _make_fake_agy(
+        bin_dir,
+        f"""
+import json, os, stat, sys
+args = sys.argv[1:]
+plugin = None
+for root in [args[i + 1] for i, arg in enumerate(args) if arg == "--add-dir"]:
+    mcp = os.path.join(root, ".agents", "plugins", "specular", "mcp_config.json")
+    if os.path.isfile(mcp):
+        plugin = {{"root": root, "mcp": json.load(open(mcp)), "mode": stat.S_IMODE(os.stat(mcp).st_mode)}}
+open({str(capture)!r}, "w", encoding="utf-8").write(json.dumps({{"argv": args, "plugin": plugin}}))
+{tail}
+print(json.dumps({{"event": "result", "result": {{"conversation_id": "c", "status": "SUCCESS", "response": "OK"}}}}))
+""",
+    )
+
+
+def _run_agy(tmp_path: Path, cwd: Path, tail: str = "", **extra: str) -> tuple[int, dict[str, Any]]:
+    bin_dir, capture = tmp_path / "bin", tmp_path / "capture.json"
+    _recording_agy(bin_dir, capture, tail)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("SPECULAR_")}
+    env.update(PATH=f"{bin_dir}:{env.get('PATH', '')}", HOME=str(tmp_path / "home"), PWD=str(cwd), **extra)
+    args = [str(ADAPTER_SH), "--prompt=x", f"--log={tmp_path / 'p.log'}"]
+    result = subprocess.run(args, env=env, cwd=cwd, capture_output=True, text=True, check=False)
+    return result.returncode, json.loads(capture.read_text())
+
+
+# Copilot CLI's "tools" field makes agy skip the server; "timeout" (ms) becomes agy's timeoutSeconds.
+_TLC = {"command": "/opt/python", "args": ["mcp_server.py"], "env": {"A": "1"}}
+_TLC_JSON = json.dumps({"mcpServers": {"specular_tlc": {**_TLC, "tools": ["*"], "timeout": 3720000}}})
+
+
+def test_tlc_server_is_passed_as_a_temporary_plugin(tmp_path: Path) -> None:
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    rc, recorded = _run_agy(tmp_path, workspace, SPECULAR_TLC_TOOL_JSON=_TLC_JSON)
+    assert rc == 0
+    plugin = recorded["plugin"]
+    assert plugin["mcp"] == {"mcpServers": {"specular_tlc": {**_TLC, "timeoutSeconds": 3720}}}
+    assert plugin["mode"] == 0o600  # the context server's entry carries the run's request token
+    # Removed after the launch; nothing is left in the workspace or agy's configuration.
+    assert list(workspace.iterdir()) == []
+    assert not (tmp_path / "home/.gemini").exists()
+
+
+@pytest.mark.parametrize("tlc_json", [None, "{not json"])
+def test_runs_without_specular_servers_get_no_plugin(tmp_path: Path, tlc_json: str | None) -> None:
+    extra = {"SPECULAR_TLC_TOOL_JSON": tlc_json} if tlc_json else {}
+    rc, recorded = _run_agy(tmp_path, tmp_path, **extra)
+    assert rc == 0 and recorded["plugin"] is None
+    assert not any(".agy-plugin-" in arg for arg in recorded["argv"])
+
+
+@pytest.mark.parametrize("case", ["symlinked working directory", "run outside it", "no TLC configuration"])
+def test_plugin_sorts_after_the_working_directory(tmp_path: Path, case: str) -> None:
+    # agy runs shell commands in the workspace whose path sorts first and names its
+    # working directory by $PWD, so the plugin goes inside that name. The run's TLC
+    # tool directory (a resolved path) is preferred when it is inside it.
+    if case == "symlinked working directory":
+        (tmp_path / "a-real/ws").mkdir(parents=True)
+        (tmp_path / "z-link").symlink_to(tmp_path / "a-real")
+        cwd = tmp_path / "z-link/ws"
+        tools: Path | None = (tmp_path / "a-real/ws/.tlc-tasks").resolve()
+        expected = cwd / ".tlc-tasks"
+    else:
+        cwd = tmp_path / "ws"
+        cwd.mkdir()
+        tools = tmp_path / "elsewhere/.tlc-tasks" if case == "run outside it" else None
+        expected = cwd
+    extra = {"SPECULAR_TLC_TOOL_JSON": _TLC_JSON}
+    if tools is not None:
+        tools.mkdir(parents=True)
+        (tools / "connection.json").write_text(_TLC_JSON)
+        extra["SPECULAR_TLC_TOOL_CONFIG"] = str(tools / "connection.json")
+    rc, recorded = _run_agy(tmp_path, cwd, **extra)
+    assert rc == 0
+    assert Path(recorded["plugin"]["root"]).parent == expected
+
+
+def test_plugin_is_removed_when_agy_fails(tmp_path: Path) -> None:
+    rc, recorded = _run_agy(tmp_path, tmp_path, tail="raise SystemExit(1)", SPECULAR_TLC_TOOL_JSON=_TLC_JSON)
+    assert rc != 0
+    assert not Path(recorded["plugin"]["root"]).exists()
 
 
 # A fake agy that finds the stop-gate plugin among its --add-dir directories

@@ -92,6 +92,9 @@ def compaction_usage(agent: str, receipt: dict[str, Any]) -> UsageRecord | None:
         accumulate_usage(
             "pi", {"type": "message_end", "message": {"role": "assistant", "usage": receipt["pi_usage"]}}, totals
         )
+    elif agent == "agy" and isinstance(receipt.get("agy_usage"), list):
+        for event in receipt["agy_usage"]:
+            accumulate_usage("agy", event, totals)
     elif agent == "opencode" and isinstance(receipt.get("opencode_usage"), list):
         for info in receipt["opencode_usage"]:
             accumulate_usage("opencode", {"type": "step_finish", "part": info}, totals)
