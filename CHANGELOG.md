@@ -12,8 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The optional agent sandbox (`SPECULAR_SANDBOX=on`) now also supports Antigravity CLI.
 - The optional agent sandbox now also supports GitHub Copilot CLI.
 - Antigravity CLI now has a usage check: before each phase and `specular batch` task, and after a rate limit, Specular reads its quota with `agy -p /usage` and waits for the weekly reset when the quota is over the threshold.
-- Antigravity CLI now gets the TLC task tools (`start_tlc` and `wait_tlc`) for each launch, as Claude Code, Codex, Copilot CLI, Cursor CLI, OpenCode and Pi do. TLC tasks it starts this way keep running through a rate-limit or policy interruption, and it waits for them inside the tool instead of polling; it used to run TLC only through shell scripts.
-- In `--incremental` and `--orchestration=single-session` runs, Antigravity CLI now requests bug confirmation with the `request_bug_confirmation` tool; it used to have only the shell fallback.
+- Antigravity CLI now gets Specular's per-run tools, as the other agents do: the TLC task tools on every launch, and the context tools in `--incremental` and `--orchestration=single-session` runs. Specular also compacts its conversation with agy's own `/compact`, when the agent asks for it or during policy recovery; it used to resume without compacting.
 - GitHub Copilot CLI has an opt-in usage check (`SPECULAR_COPILOT_QUOTA=on`): Specular asks the CLI for the account's Copilot quota before each phase and `specular batch` task and after a rate limit.
 - Antigravity CLI now runs with the stop gate, as Claude Code and Codex do: the agent cannot end its turn while a background job it started, such as TLC, is still running, or before the phase's deliverable is written.
 

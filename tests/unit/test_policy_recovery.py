@@ -160,19 +160,19 @@ class TestLadder(unittest.TestCase):
         self.assertEqual(restored, Ladder())
 
     def test_only_native_compactors_are_eligible(self) -> None:
-        for agent in ("claude-code", "codex", "copilot-cli", "opencode", "pi"):
+        for agent in ("agy", "claude-code", "codex", "copilot-cli", "opencode", "pi"):
             self.assertTrue(policy_recovery.can_compact(agent))
-        self.assertFalse(policy_recovery.can_compact("agy"))
+        self.assertFalse(policy_recovery.can_compact("cursor-cli"))
 
     def test_sandboxed_agents_are_not_compacted(self) -> None:
         for sandbox in ("on", "ON", "On", "off", ""):
             with self.subTest(sandbox=sandbox), mock.patch.dict(os.environ, {"SPECULAR_SANDBOX": sandbox}):
                 sandboxed = sandbox.lower() == "on"
-                for agent in ("claude-code", "codex", "copilot-cli"):
+                for agent in ("agy", "claude-code", "codex", "copilot-cli"):
                     self.assertEqual(policy_recovery.can_compact(agent), not sandboxed, agent)
                 for agent in ("opencode", "pi"):
                     self.assertTrue(policy_recovery.can_compact(agent), agent)
-                for agent in ("agy", "cursor-cli", "kiro-cli"):
+                for agent in ("cursor-cli", "kiro-cli"):
                     self.assertFalse(policy_recovery.can_compact(agent), agent)
 
 
