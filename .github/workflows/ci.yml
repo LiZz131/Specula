@@ -91,6 +91,13 @@ jobs:
       # Single source of truth for deps: the dev extra in pyproject.toml.
       - name: Install deps
         run: uv sync --locked --extra dev
+      - name: Platform facts (experiment only)
+        run: |
+          uname -a; sw_vers || true
+          echo "bash: $BASH_VERSION; /bin/bash: $(/bin/bash -c 'echo $BASH_VERSION')"
+          for c in timeout gtimeout tail lsof fuser java brew; do printf '%-9s %s\n' "$c" "$(command -v $c || echo MISSING)"; done
+          tail --pid=$$ -n 0 /dev/null && echo "tail --pid: supported" || echo "tail --pid: NOT supported"
+          echo "PATH=$PATH"
       - name: Lite shared resources match their source files
         run: uv run python scripts/infra/bundle_lite.py --check
       - name: inv_checking_tool tests
