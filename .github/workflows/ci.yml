@@ -93,6 +93,7 @@ jobs:
         run: uv sync --locked --extra dev
       - name: Platform facts (experiment only)
         run: |
+          set +e
           uname -a; sw_vers || true
           echo "bash: $BASH_VERSION; /bin/bash: $(/bin/bash -c 'echo $BASH_VERSION')"
           for c in timeout gtimeout tail lsof fuser java brew; do printf '%-9s %s\n' "$c" "$(command -v $c || echo MISSING)"; done
