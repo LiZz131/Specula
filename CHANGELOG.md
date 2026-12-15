@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- The GitHub Actions template can resume an unfinished Specular CI check by its saved run ID without starting a fresh check.
 - Added Kiro CLI as a supported agent (`--agent=kiro-cli`), including per-phase selection with `--agent-config`, model and effort selection, exact session resume, rate-limit and transient-failure classification, credit usage reporting, and skills and MCP servers installed by `specular setup`. See [Kiro CLI](docs/agents/kiro-cli.md).
 - The optional agent sandbox (`SPECULAR_SANDBOX=on`) now also supports Antigravity CLI.
 - The optional agent sandbox now also supports GitHub Copilot CLI.
@@ -25,6 +26,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- A CI check whose Agent stopped before saving its session no longer offers a resume command; resuming it failed with `native session state is unavailable`.
 - In the agent sandbox on macOS, Go programs such as `gh` can now verify TLS certificates; they failed with `x509: OSStatus -26276`.
 - Codex now runs in the agent sandbox when `SPECULAR_SANDBOX` is set to `ON` or `On`; it ran without the sandbox and without a warning.
 - `SPECULAR_STOP_GATE=OFF` (or `Off`) now turns the stop gate off for Codex, as it already did for Claude Code; the Codex adapter only recognised lowercase `off`.
