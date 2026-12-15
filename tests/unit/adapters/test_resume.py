@@ -179,6 +179,41 @@ class TestResumeState(unittest.TestCase):
                 "ses-one",
             )
 
+    def test_only_a_manual_resume_with_the_check_off_moves_to_the_new_session(self) -> None:
+        for manual, check, moves in (
+            ("1", "off", True),
+            ("1", "OFF", True),
+            ("1", "", False),
+            ("1", "on", False),
+            ("", "off", False),
+        ):
+            env = {"SPECULAR_MANUAL_RESUME": manual, "SPECULAR_RESUME_SESSION_CHECK": check}
+            with self.subTest(**env), tempfile.TemporaryDirectory() as raw, patch.dict(os.environ, env):
+                root = Path(raw)
+                state = root / "turn.resume.json"
+                capture_session_id(state, adapter="opencode", session_id="ses-one", cwd=str(root))
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    if moves:
+                        capture_session_id(state, adapter="opencode", session_id="ses-two", cwd=str(root))
+                        # The next event of the same session is accepted without a second warning.
+                        capture_session_id(state, adapter="opencode", session_id="ses-two", cwd=str(root))
+                    else:
+                        with self.assertRaisesRegex(ResumeStateError, "changed session ID"):
+                            capture_session_id(state, adapter="opencode", session_id="ses-two", cwd=str(root))
+
+                self.assertEqual(
+                    read_session_id(state, adapter="opencode", cwd=str(root)),
+                    "ses-two" if moves else "ses-one",
+                )
+                warning = (
+                    "adapter resume state: the agent CLI continued session ses-two instead of ses-one; "
+                    "SPECULAR_RESUME_SESSION_CHECK=off, so the turn goes on in ses-two. "
+                    "Check that ses-two holds the earlier conversation.\n"
+                )
+                self.assertEqual(stderr.getvalue(), warning if moves else "")
+                self.assertEqual([p.name for p in root.iterdir()], ["turn.resume.json"])
+
     def test_concurrent_first_capture_cannot_silently_replace_another_id(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)

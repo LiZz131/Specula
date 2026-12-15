@@ -36,6 +36,14 @@ class SessionChangedError(ResumeStateError):
     """The agent CLI reported a different session than the one recorded."""
 
 
+def _session_change_accepted() -> bool:
+    """Whether a manual resume may go on in a new session: the user set SPECULAR_RESUME_SESSION_CHECK=off."""
+    from .switches import on  # here, not at the top: `resume.py read` runs by path, outside the package
+
+    # SPECULAR_MANUAL_RESUME=1 is set by `specular run --run-id` (resumelib.MANUAL_ENV).
+    return os.environ.get("SPECULAR_MANUAL_RESUME") == "1" and not on("SPECULAR_RESUME_SESSION_CHECK")
+
+
 def _text(value: str | None) -> str:
     return value or ""
 
@@ -148,14 +156,18 @@ def capture_session_id(
     """Atomically bind ``path`` to one exact native session.
 
     Re-observing the same ID is harmless.  A different ID is an integrity
-    failure: continuing would merge independent agent histories.
+    failure: continuing would merge independent agent histories.  Only a
+    manual resume with SPECULAR_RESUME_SESSION_CHECK=off rebinds ``path`` to
+    the new ID instead, and warns that the user must check the new session.
     """
     if path is None or not str(path):
         return
     state_path = Path(path)
     session_id = _validate_session_id(session_id)
+    rebind = False
 
     def accept_existing() -> bool:
+        nonlocal rebind
         existing = _load_payload(state_path)
         if existing is None:
             return False
@@ -169,7 +181,18 @@ def capture_session_id(
             codex_profile=codex_profile,
         )
         if bound != session_id:
-            raise SessionChangedError(f"resume state {state_path} changed session ID from {bound!r} to {session_id!r}")
+            if not _session_change_accepted():
+                raise SessionChangedError(
+                    f"resume state {state_path} changed session ID from {bound!r} to {session_id!r}"
+                )
+            print(
+                f"adapter resume state: the agent CLI continued session {session_id} instead of {bound}; "
+                f"SPECULAR_RESUME_SESSION_CHECK=off, so the turn goes on in {session_id}. "
+                f"Check that {session_id} holds the earlier conversation.",
+                file=sys.stderr,
+            )
+            rebind = True
+            return False
         return True
 
     if accept_existing():
@@ -200,7 +223,10 @@ def capture_session_id(
             # fully fsynced temporary inode with create-if-absent semantics.
             # The loser then validates the winner's exact binding below.
             try:
-                os.link(temporary, state_path, follow_symlinks=False)
+                if rebind:
+                    os.replace(temporary, state_path)
+                else:
+                    os.link(temporary, state_path, follow_symlinks=False)
             except FileExistsError:
                 if not accept_existing():  # pragma: no cover - EEXIST guarantees an entry
                     raise ResumeStateError(f"resume state disappeared during capture: {state_path}") from None
