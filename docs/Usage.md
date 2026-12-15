@@ -427,11 +427,25 @@ After the resumed phase finishes, later phases follow the skip options on the cu
 
 If the previous phase or agent is still running, Specular refuses the attach. Wait for it to finish or stop it before retrying.
 
+Stopping the `specular` command does not always stop the phase and agent processes it started. When the attach is refused, the error lists the processes that still hold the run (on Linux) and the unfinished agent conversations with their logs. Stop the listed processes, then attach again.
+
 Only unfinished conversations can be resumed. If resume state is unavailable, Specular stops instead of silently starting a new conversation. To keep the run's files but start with a fresh agent context, add `--fresh-context` and use skip flags to choose where to restart:
 
 ```bash
 specular run --run-id=my-run --fresh-context --skip-analysis --skip-specgen --skip-harness
 ```
+
+`--fresh-context` keeps every file the run has written, such as the modeling brief, specifications and traces, and drops only the unfinished agent conversations: a new agent starts the phase from those files, without the earlier agent's reasoning. Without skip options the run starts again from code analysis. To start at a later phase, skip the phases before it:
+
+| Start at | Add |
+|---|---|
+| Specification generation | `--skip-analysis` |
+| Harness generation | `--skip-analysis --skip-specgen` |
+| Validation | `--skip-analysis --skip-specgen --skip-harness` |
+| Bug confirmation | `--skip-analysis --skip-specgen --skip-harness --skip-validate` |
+| Bug classification | `--skip-analysis --skip-specgen --skip-harness --skip-validate --skip-confirmation` |
+
+Some agent CLIs open a new session when asked to resume one. Specular cannot continue the recorded conversation in that case: it stops the agent at once and prints the `--fresh-context` command that restarts the phase.
 
 ## Individual Steps
 
