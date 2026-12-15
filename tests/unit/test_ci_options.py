@@ -235,6 +235,17 @@ class FailureResult(unittest.TestCase):
                 )
                 self.assertIsNone(record["usage"])
 
+    def test_session_change_names_the_command_that_attaches_with_the_ci_directory(self) -> None:
+        p = CIPipeline()
+        p.ci_dir = Path("/ci")
+        p.run_id = "r1"
+        p._resource_phase_key = "incremental"
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            p._explain_session_change()
+        self.assertIn("  SPECULAR_RESUME_SESSION_CHECK=off specular run --ci-dir=/ci --run-id=r1\n", out.getvalue())
+        self.assertNotIn("--fresh-context", out.getvalue())  # persistent CI does not support it
+
     def test_failure_records_the_usage_spent_before_stopping(self) -> None:
         usage = {"complete": True, "runtime_seconds": 3.0, "cost_usd": 0.02}
         record = failure_result("r1", 75, candidate=False, resume=None, usage=usage)

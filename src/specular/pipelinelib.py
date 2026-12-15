@@ -3611,9 +3611,19 @@ class Pipeline:
             self._explain_session_change()
         raise SystemExit(code)
 
+    def _attach_command(self) -> str:
+        """The command that attaches to this run again."""
+        return f"specular run --run-id={self.run_id}"
+
     def _explain_session_change(self) -> None:
-        """Name the way out when the agent CLI cannot continue the recorded session."""
-        log("The agent CLI did not continue the recorded session, so this phase cannot be resumed.")
+        """Name the ways on when the agent CLI did not continue the recorded session."""
+        log("The agent CLI did not continue the recorded session.")
+        if self.run_id:
+            log(
+                "If the CLI opened a new session that holds the earlier conversation "
+                "(as `claude --resume --fork-session` does), go on in that session:"
+            )
+            log(f"  SPECULAR_RESUME_SESSION_CHECK=off {self._attach_command()}")
         skips = FRESH_START_SKIPS.get(self._resource_phase_key or "")
         if (
             self.run_id
@@ -3622,7 +3632,9 @@ class Pipeline:
             and not self.ci_init
             and not self.byom_path
         ):
-            log("To restart the phase in a new agent session (files are kept; the agent's conversation is lost), run:")
+            log(
+                "Otherwise restart the phase in a new agent session (files are kept; the agent's conversation is lost):"
+            )
             log("  " + " ".join(["specular run", f"--run-id={self.run_id}", "--fresh-context", *skips]))
         log('See "Resuming a Run" in docs/Usage.md.')
 

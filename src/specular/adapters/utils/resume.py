@@ -188,7 +188,8 @@ def capture_session_id(
             print(
                 f"adapter resume state: the agent CLI continued session {session_id} instead of {bound}; "
                 f"SPECULAR_RESUME_SESSION_CHECK=off, so the turn goes on in {session_id}. "
-                f"Check that {session_id} holds the earlier conversation.",
+                f"If {session_id} does not hold the earlier conversation, "
+                "stop the run and restart the phase with --fresh-context.",
                 file=sys.stderr,
             )
             rebind = True

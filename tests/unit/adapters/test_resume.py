@@ -209,7 +209,8 @@ class TestResumeState(unittest.TestCase):
                 warning = (
                     "adapter resume state: the agent CLI continued session ses-two instead of ses-one; "
                     "SPECULAR_RESUME_SESSION_CHECK=off, so the turn goes on in ses-two. "
-                    "Check that ses-two holds the earlier conversation.\n"
+                    "If ses-two does not hold the earlier conversation, "
+                    "stop the run and restart the phase with --fresh-context.\n"
                 )
                 self.assertEqual(stderr.getvalue(), warning if moves else "")
                 self.assertEqual([p.name for p in root.iterdir()], ["turn.resume.json"])

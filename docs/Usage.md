@@ -445,7 +445,7 @@ specular run --run-id=my-run --fresh-context --skip-analysis --skip-specgen --sk
 | Bug confirmation | `--skip-analysis --skip-specgen --skip-harness --skip-validate` |
 | Bug classification | `--skip-analysis --skip-specgen --skip-harness --skip-validate --skip-confirmation` |
 
-Some agent CLIs open a new session when asked to resume one. Specular cannot continue the recorded conversation in that case: it stops the agent at once and prints the `--fresh-context` command that restarts the phase.
+Some agent CLIs open a new session when asked to resume one. By default, Specular then stops the agent at once and prints how to go on: in the new session, or, for most phases, by restarting the phase with `--fresh-context`.
 
 If your agent CLI always opens a new session on resume, you can let a manual resume go on in the new session instead: set `SPECULAR_RESUME_SESSION_CHECK=off` on the command that attaches to the run, for example `SPECULAR_RESUME_SESSION_CHECK=off specular run --run-id=<id>`. Specular then records the new session and prints a warning with both session IDs. Check that the new session holds the earlier conversation: if the CLI started an empty session, the agent goes on without it. Runs started without `--run-id` always keep the check.
 
