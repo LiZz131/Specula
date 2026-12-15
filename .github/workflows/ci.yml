@@ -5,7 +5,7 @@ name: CI
 # TLC runs) are intentionally left for a follow-up; the LLM pipeline never runs here.
 on:
   push:
-    branches: [main]
+    branches: [main, ci/macos-tests]  # experiment only: run on the fork branch
   pull_request:
 
 concurrency:
@@ -15,6 +15,7 @@ concurrency:
 
 jobs:
   lint:
+    if: false  # experiment only
     name: Python lint (ruff)
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -32,6 +33,7 @@ jobs:
         run: git ls-files -z '*.py' | xargs -0 -r ruff format --check
 
   shell:
+    if: false  # experiment only
     name: Shell lint
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -74,7 +76,7 @@ jobs:
       fail-fast: false
       matrix:
         # macOS is a supported platform: run the same suites there.
-        os: [ubuntu-latest, macos-latest]
+        os: [macos-latest]  # experiment only: macOS alone
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -105,6 +107,7 @@ jobs:
         run: uv run pytest tests/ -q -rs -n 4 --dist worksteal --durations=20
 
   typecheck:
+    if: false  # experiment only
     name: Type check (mypy)
     runs-on: ubuntu-latest
     timeout-minutes: 10
