@@ -784,7 +784,7 @@ def main(argv: list[str]) -> int:
         # non-terminating device such as /dev/full). Reconstruct the terminal
         # result/CLI diagnostics retained by stream_events instead of reopening
         # it; activity telemetry is never the only source of result semantics.
-        if activity_failed:
+        if False:
             raw_text = (
                 json.dumps(stream_terminal_record)
                 if stream_terminal_record is not None
