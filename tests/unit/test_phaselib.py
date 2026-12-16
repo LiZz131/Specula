@@ -84,11 +84,11 @@ def _running_tlc_task(case: unittest.TestCase, work: Path, owner: Path) -> tuple
 
 
 def _is_running(pid: int) -> bool:
-    """Whether ``pid`` exists and is not a zombie; the process may exit while its status is read."""
-    try:
-        return "State:\tZ" not in Path(f"/proc/{pid}/status").read_text(errors="replace")
-    except (FileNotFoundError, ProcessLookupError):
-        return False
+    """Whether ``pid`` exists and is not a zombie (``ps`` prints nothing, not even an error, for a missing pid)."""
+    ps = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
+    if ps.stderr:
+        raise RuntimeError(ps.stderr)
+    return ps.stdout.strip()[:1] not in ("", "Z")
 
 
 def _finish_after(trigger: Path, finish: Callable[[], None], delay: float = 2.0) -> threading.Thread:
