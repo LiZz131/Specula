@@ -7,7 +7,6 @@ import sqlite3
 import subprocess
 import sys
 import time
-import unittest
 from pathlib import Path
 
 from .harness import (
@@ -15,6 +14,7 @@ from .harness import (
     REPO_ROOT,
     AdapterCase,
     AdapterRun,
+    failing_sink,
 )
 
 EVENT_STREAM_COMMAND = [
@@ -1045,13 +1045,13 @@ class CopilotAdapter(AdapterCase):
                     )
                     self.assertEqual(r["returncode"], 9, r["stderr"])
 
-    @unittest.skipUnless(Path("/dev/full").exists(), "requires /dev/full")
     def test_readable_log_failure_keeps_raw_stream_and_fails_adapter(self) -> None:
         for cli_rc, expected in (("0", 1), ("9", 9)):
             with self.subTest(cli_rc=cli_rc):
                 base = self.sandbox()
+                sink, fd = failing_sink(self)
                 log = base / "out.log"
-                log.symlink_to("/dev/full")
+                log.symlink_to(sink)
                 activity = base / "out.activity.jsonl"
                 first = json.dumps({"type": "assistant.message", "data": {"content": "first"}})
                 final = json.dumps({"type": "assistant.message", "data": {"content": "final"}})
@@ -1066,6 +1066,7 @@ class CopilotAdapter(AdapterCase):
                         "COPILOT_HELP_TEXT": "--autopilot\n--output-format\n--stream",
                         "ADAPTER_EXIT_CODE": cli_rc,
                     },
+                    pass_fds=(fd,),
                 )
                 self.assertEqual(r["returncode"], expected, r["stderr"])
                 self.assertIn("readable log", r["stderr"])

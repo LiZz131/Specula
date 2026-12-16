@@ -22,6 +22,7 @@ from .harness import (
     CLAUDE_PY,
     AdapterCase,
     AdapterRun,
+    failing_sink,
 )
 
 # Claude Code 2.1.316's final result for a real-time cyber safeguard block
@@ -1451,11 +1452,11 @@ class ClaudeCodeAdapter(AdapterCase):
         )
         self.assertEqual(r["returncode"], 0, r["stderr"])
 
-    @unittest.skipUnless(Path("/dev/full").exists(), "requires /dev/full")
     def test_readable_log_failure_does_not_drop_stream_but_fails_adapter(self) -> None:
         base = self.sandbox()
+        sink, fd = failing_sink(self)
         log = base / "out.log"
-        log.symlink_to("/dev/full")
+        log.symlink_to(sink)
         activity = base / "out.activity.jsonl"
         assistant = json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "working"}]}})
         result = json.dumps({"type": "result", **CLAUDE_JSON})
@@ -1467,6 +1468,7 @@ class ClaudeCodeAdapter(AdapterCase):
             fixture_text=fixture,
             record_extra=True,
             env_extra={"SPECULAR_ACTIVITY_LOG": str(activity)},
+            pass_fds=(fd,),
         )
         self.assertEqual(r["returncode"], 1, r["stderr"])
         self.assertIn("readable log", r["stderr"])
@@ -1529,9 +1531,9 @@ class ClaudeCodeAdapter(AdapterCase):
                 )
                 self.assertEqual(r["returncode"], 75, r["stderr"])
 
-    @unittest.skipUnless(Path("/dev/full").exists(), "requires /dev/full")
     def test_failed_raw_device_is_not_reopened(self) -> None:
         base = self.sandbox()
+        sink, fd = failing_sink(self)
         log = base / "out.log"
         r = self.run_adapter(
             self.CMD,
@@ -1539,13 +1541,15 @@ class ClaudeCodeAdapter(AdapterCase):
             fake_name="claude",
             fixture_text=json.dumps({"type": "result", **CLAUDE_JSON}),
             record_extra=True,
-            env_extra={"SPECULAR_ACTIVITY_LOG": "/dev/full"},
+            env_extra={"SPECULAR_ACTIVITY_LOG": str(sink)},
             timeout=3,
+            pass_fds=(fd,),
         )
         self.assertEqual(r["returncode"], 0, r["stderr"])
         self.assertEqual(log.read_text(), "done\n")
+        # The capture must come from the stream, not from reading the failed sink back.
+        self.assertEqual(json.loads((base / "out.raw.json").read_text())["result"], "done")
 
-    @unittest.skipUnless(Path("/proc").is_dir(), "requires procfs")
     def test_postprocess_failure_preserves_cli_status(self) -> None:
         for cli_rc, expected in (("0", 1), ("9", 9), ("75", 75)):
             with self.subTest(cli_rc=cli_rc):
@@ -1554,7 +1558,7 @@ class ClaudeCodeAdapter(AdapterCase):
                 fixture = json.dumps({"type": "result", **CLAUDE_JSON})
                 r = self.run_adapter(
                     self.CMD,
-                    [self.with_prompt_file(base), "--log=/proc/specular-adapter.log"],
+                    [self.with_prompt_file(base), f"--log={self.unwritable_log(base)}"],
                     fake_name="claude",
                     fixture_text=fixture,
                     record_extra=True,
