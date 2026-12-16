@@ -46,6 +46,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Bug confirmation now works when the source has no Git history of its own: a plain directory, a repository subdirectory copied by `--keep-original`, or a repository without commits. It used to stop every finding with `worktree isolation requested but '<path>' is not a git checkout`. For a directory that its repository ignores, each finding's isolated checkout now contains the directory's files; it used to contain only the rest of the repository.
 - On macOS, `codex.sh --help` and `copilot-cli.sh --help` print their usage; they exited 1 with a `sed` error and no output.
 - `specular setup` now stops at once when the `python3` on `PATH` is older than 3.10, the version Specular requires, and says so; it went on although the MCP tools it installs need 3.10. When such a `python3` is first on `PATH` anyway, as `/usr/bin/python3` 3.9 is on a stock Mac, the Claude Code adapter now starts and Codex keeps its stop gate; both failed with a `TypeError`.
+- When a run is still locked by a live phase or agent, the error now names the processes holding the lock on macOS too, such as an orphaned agent; it named them only on Linux.
+- When a resumed Claude Code conversation comes back in a different session, as with a compatible CLI that opens a new session on resume, Specular now stops the agent at once and prints the `--fresh-context` command that restarts the phase. The agent used to work through the whole turn before the phase failed with `changed session ID`, and nothing said how to continue.
+- On macOS without GNU coreutils on `PATH`, `wait_for_pid.sh` now waits for a background job such as TLC; it exited at once, so the stop gate could let the agent stop while the job still ran.
 
 ## [1.6.0] - 2026-12-03
 
