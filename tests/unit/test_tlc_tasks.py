@@ -890,14 +890,16 @@ def prepare_task_environment(runtime: wrappers.RunModelCheckTests) -> dict[str, 
     return env
 
 
-@pytest.mark.linux_only("PID namespaces through bubblewrap")
-@pytest.mark.parametrize("isolated", [False, True])
+@pytest.mark.parametrize(
+    "isolated", [False, pytest.param(True, marks=pytest.mark.linux_only("PID namespaces through bubblewrap"))]
+)
 def test_launcher_liveness_across_pid_namespace(
     runtime: wrappers.RunModelCheckTests,
     monkeypatch: pytest.MonkeyPatch,
-    bubblewrap: str,
+    request: pytest.FixtureRequest,
     isolated: bool,
 ) -> None:
+    bubblewrap = request.getfixturevalue("bubblewrap") if isolated else ""
     monkeypatch.setenv("FAKE_JAVA_SECONDS", "1")
     env = prepare_task_environment(runtime)
     code = (
