@@ -105,6 +105,7 @@ _VOLATILE = (
     "ADAPTER_PROVIDER_PID_FILE",
     "ADAPTER_READY_FILE",
     "ADAPTER_WAIT_SECONDS",
+    "ADAPTER_LINGER_SECONDS",
     "SPECULAR_RUN_LOCK_FD",
 )
 
@@ -261,6 +262,8 @@ class AdapterCase(unittest.TestCase):
             "fi",
         ]
         lines.append(f"cat {json.dumps(str(fixture))}")
+        # Keep working after the output, as one process, so only stopping it ends the stream.
+        lines.append('if [[ -n "${ADAPTER_LINGER_SECONDS:-}" ]]; then exec sleep "$ADAPTER_LINGER_SECONDS"; fi')
         lines.append('exit "${ADAPTER_EXIT_CODE:-0}"')
         stub = bindir / name
         stub.write_text("\n".join(lines) + "\n")

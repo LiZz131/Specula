@@ -680,7 +680,41 @@ class CodexAdapter(AdapterCase):
             record_extra=True,
             run_dir=base,
         )
-        self.assertEqual(result["returncode"], 1, result["stderr"])
+        self.assertEqual(result["returncode"], 79, result["stderr"])
+        self.assertIn("changed session ID", result["stderr"])
+        self.assertEqual(json.loads(state.read_text())["session_id"], original_id)
+
+    def test_session_change_on_resume_stops_the_cli_at_once(self) -> None:
+        base = self.sandbox()
+        state = base / "resume.json"
+        original_id = "019f0000-0000-7000-8000-000000000010"
+        changed_id = "019f0000-0000-7000-8000-000000000011"
+        state.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "adapter": "codex",
+                    "session_id": original_id,
+                    "cwd": str(base),
+                    "model": "",
+                    "effort": "",
+                }
+            )
+        )
+        # A new thread on the first event, then work that would outlast the test
+        # unless the adapter stops it.
+        started = time.monotonic()
+        result = self.run_adapter(
+            self.CMD,
+            [*self.base_flags(base), f"--resume-state={state}"],
+            fake_name="codex",
+            fixture_text=json.dumps({"type": "thread.started", "thread_id": changed_id}) + "\n",
+            env_extra={"ADAPTER_LINGER_SECONDS": "60", "TMPDIR": str(base)},
+            timeout=30,
+            run_dir=base,
+        )
+        self.assertLess(time.monotonic() - started, 20)
+        self.assertEqual(result["returncode"], 79, result["stderr"])
         self.assertIn("changed session ID", result["stderr"])
         self.assertEqual(json.loads(state.read_text())["session_id"], original_id)
 

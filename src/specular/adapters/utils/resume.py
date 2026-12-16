@@ -21,11 +21,14 @@ from typing import Any
 SCHEMA_VERSION = 1
 MAX_STATE_BYTES = 64 * 1024
 MAX_SESSION_ID_CHARS = 1024
-# Event-stream status for a resume-state failure; it must never be confused
-# with native rate-limit (75) or policy (76) statuses. The Claude Code adapter
-# returns it to the phase runner when the CLI continued another session
-# (SessionChangedError); shell adapters still normalize it to a generic failure.
+# Adapter status when the CLI continued another session (SessionChangedError):
+# every adapter returns it to the phase runner, which does not retry it and
+# names the ways on. It must never be confused with native rate-limit (75) or
+# policy (76) statuses.
 RESUME_STATE_FAILURE_RC = 79
+# Event-stream status for any other resume-state failure; the shell adapters
+# turn it into a generic failure, ahead of any retryable status.
+RESUME_STATE_ERROR_RC = 80
 
 
 class ResumeStateError(ValueError):
