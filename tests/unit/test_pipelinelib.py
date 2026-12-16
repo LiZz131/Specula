@@ -4448,7 +4448,10 @@ class TestMainTeeTeardown(TmpCwd):
     @unittest.skipUnless(os.name == "posix", "surrogateescaped paths are a POSIX behavior")
     def test_terminal_guide_preserves_undecodable_path_bytes(self) -> None:
         raw_cwd = os.fsencode(self.tmp) + b"/bad-\xff"
-        os.mkdir(raw_cwd)
+        try:
+            os.mkdir(raw_cwd)
+        except OSError as error:
+            self.skipTest(f"the file system refuses a non-UTF-8 file name: {error}")
         driver = self.tmp / "byte-driver.py"
         driver.write_text(
             "import sys\n"
