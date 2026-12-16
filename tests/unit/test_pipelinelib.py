@@ -4079,7 +4079,7 @@ class TestRunLauncherExitCodes(TmpCwd):
         run_dir = self.tmp / "run"
         run_dir.mkdir()
         p = self._pipeline(
-            f'lock_state=$(test -e "/proc/self/fd/$SPECULAR_RUN_LOCK_FD" && printf open)\n'
+            f'lock_state=$(test -e "/dev/fd/$SPECULAR_RUN_LOCK_FD" && printf open)\n'
             f'printf \'%s\\n\' "$PWD" "$SPECULAR_RESOURCE_ROOT" "$SPECULAR_RESOURCE_INVOCATION" '
             f'"$SPECULAR_RESOURCE_PHASE" "$lock_state" > "{captured}"\n'
         )
