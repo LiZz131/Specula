@@ -116,10 +116,9 @@ def start_background_job() -> None:
 
 
 def job_alive(pid: int) -> bool:
-    try:
-        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
-    except OSError:
-        return False
+    """A live, non-zombie process (``ps`` prints nothing for a missing pid)."""
+    state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout
+    return state.strip()[:1] not in ("", "Z")
 
 
 def harvest_job() -> None:
