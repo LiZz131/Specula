@@ -16,7 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Antigravity CLI now gets Specular's per-run tools, as the other agents do: the TLC task tools on every launch, and the context tools in `--incremental` and `--orchestration=single-session` runs. Specular also compacts its conversation with agy's own `/compact`, when the agent asks for it or during policy recovery; it used to resume without compacting.
 - GitHub Copilot CLI has an opt-in usage check (`SPECULAR_COPILOT_QUOTA=on`): Specular asks the CLI for the account's Copilot quota before each phase and `specular batch` task and after a rate limit.
 - Antigravity CLI now runs with the stop gate, as Claude Code and Codex do: the agent cannot end its turn while a background job it started, such as TLC, is still running, or before the phase's deliverable is written.
-- `SPECULAR_RESUME_SESSION_CHECK=off` lets a manual resume (`specular run --run-id`) go on when the agent CLI comes back in a new session, for CLIs that open a new session on every resume. Specular records the new session and prints a warning with both session IDs, so that you can check it holds the earlier conversation. The check stays on by default, and always on for runs started without `--run-id`. When the check stops a resume, the error now names this setting next to the `--fresh-context` command.
+- On macOS, commands that start agents now warn when GNU `timeout` is not on `PATH` and suggest `brew install coreutils`.
 
 ### Changed
 
@@ -45,7 +45,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - In an incremental CI or single-session run, when the agent asks for compaction and its next launch writes no usage, the usage summary no longer counts the launch before it twice; it marks that run's usage as incomplete.
 - A TLC process that exits at the moment Specular checks it is now read as exited. Where pidfd is not available (a Python build without `os.pidfd_open`, a Linux kernel before 5.3, or a container that blocks it), the check could fail with `cannot inspect the managed TLC process state`.
 - Bug confirmation now works when the source has no Git history of its own: a plain directory, a repository subdirectory copied by `--keep-original`, or a repository without commits. It used to stop every finding with `worktree isolation requested but '<path>' is not a git checkout`. For a directory that its repository ignores, each finding's isolated checkout now contains the directory's files; it used to contain only the rest of the repository.
+- On macOS, `codex.sh --help` and `copilot-cli.sh --help` print their usage; they exited 1 with a `sed` error and no output.
+- `specular setup` now stops at once when the `python3` on `PATH` is older than 3.10, the version Specular requires, and says so; it went on although the MCP tools it installs need 3.10. When such a `python3` is first on `PATH` anyway, as `/usr/bin/python3` 3.9 is on a stock Mac, the Claude Code adapter now starts and Codex keeps its stop gate; both failed with a `TypeError`.
+- When a run is still locked by a live phase or agent, the error now names the processes holding the lock on macOS too, such as an orphaned agent; it named them only on Linux.
 - When a resumed Claude Code conversation comes back in a different session, as with a compatible CLI that opens a new session on resume, Specular now stops the agent at once and prints the `--fresh-context` command that restarts the phase. The agent used to work through the whole turn before the phase failed with `changed session ID`, and nothing said how to continue.
+- On macOS without GNU coreutils on `PATH`, `wait_for_pid.sh` now waits for a background job such as TLC; it exited at once, so the stop gate could let the agent stop while the job still ran.
 
 ## [1.6.0] - 2026-12-03
 

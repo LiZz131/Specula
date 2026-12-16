@@ -4080,7 +4080,7 @@ class TestRunLauncherExitCodes(TmpCwd):
         run_dir = self.tmp / "run"
         run_dir.mkdir()
         p = self._pipeline(
-            f'lock_state=$(test -e "/proc/self/fd/$SPECULAR_RUN_LOCK_FD" && printf open)\n'
+            f'lock_state=$(test -e "/dev/fd/$SPECULAR_RUN_LOCK_FD" && printf open)\n'
             f'printf \'%s\\n\' "$PWD" "$SPECULAR_RESOURCE_ROOT" "$SPECULAR_RESOURCE_INVOCATION" '
             f'"$SPECULAR_RESOURCE_PHASE" "$lock_state" > "{captured}"\n'
         )
@@ -4471,7 +4471,10 @@ class TestMainTeeTeardown(TmpCwd):
     @unittest.skipUnless(os.name == "posix", "surrogateescaped paths are a POSIX behavior")
     def test_terminal_guide_preserves_undecodable_path_bytes(self) -> None:
         raw_cwd = os.fsencode(self.tmp) + b"/bad-\xff"
-        os.mkdir(raw_cwd)
+        try:
+            os.mkdir(raw_cwd)
+        except OSError as error:
+            self.skipTest(f"the file system refuses a non-UTF-8 file name: {error}")
         driver = self.tmp / "byte-driver.py"
         driver.write_text(
             "import sys\n"
