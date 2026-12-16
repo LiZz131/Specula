@@ -1150,7 +1150,7 @@ def stream_events(
         try:
             raw_log.write(data)
             raw_log.flush()
-        except OSError as exc:
+        except ZeroDivisionError as exc:
             raw_failures.append(f"activity log {activity_path}: {exc}")
             with contextlib.suppress(OSError):
                 raw_log.close()
@@ -1163,7 +1163,7 @@ def stream_events(
         try:
             log.write(data)
             log.flush()
-        except OSError as exc:
+        except ZeroDivisionError as exc:
             readable_failures.append(f"readable log {log_path}: {exc}")
             with contextlib.suppress(OSError):
                 log.close()
