@@ -140,7 +140,7 @@ def _git_repo(path: Path) -> Path:
 
 class ConfirmCase(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = tempfile.mkdtemp()
+        self.tmp = os.path.realpath(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         # Pipelines under test also set variables such as SPECULAR_TLC_SCOPE; restore all of them.
         environment = mock.patch.dict(os.environ, {"SPECULAR_RUN_DIR": self.tmp})
