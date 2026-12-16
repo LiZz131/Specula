@@ -54,7 +54,7 @@ TRANSIENT_FAILURE_RC=74  # Keep in sync with src/specular/adapters/utils/transie
 AUTH_REFRESH_FAILURE_RC=72  # Keep in sync with src/specular/adapters/utils/transient.py.
 PLAIN_TRANSIENT_DIAGNOSTIC_RC=78  # Internal event-stream candidate; never returned to the runner.
 RESUME_STATE_FAILURE_RC=79  # The CLI continued another session; keep in sync with src/specular/adapters/utils/resume.py.
-RESUME_STATE_ERROR_RC=80  # Internal event-stream integrity failure; never returned to the runner.
+RESUME_STATE_ERROR_RC=80  # Internal event-stream integrity failure; never returned to the runner. Keep in sync with resume.py.
 
 for arg in "$@"; do
   case "$arg" in
@@ -568,6 +568,9 @@ sys.stdout.write(json.dumps(text, ensure_ascii=False).replace("\x7f", "\\u007f")
     if cli_pid_file="$(mktemp "${TMPDIR:-/tmp}/specular-codex-pid-XXXXXX")"; then
       cli_launcher=(sh -c 'echo $$ > "$0"; exec "$@"' "$cli_pid_file")
       stream_args+=("--cli-pid-file=$cli_pid_file")
+    else
+      cli_pid_file=""
+      echo "codex adapter: unable to create the PID file; a session change will not stop codex at once" >&2
     fi
   elif [[ -n "$session_id_file" ]]; then
     stream_args+=("$session_id_file")
