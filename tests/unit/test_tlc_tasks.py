@@ -845,8 +845,8 @@ def test_lost_worker_is_not_success(runtime: wrappers.RunModelCheckTests) -> Non
 @pytest.fixture(scope="module")
 def bubblewrap() -> str:
     binary = shutil.which("bwrap")
-    if sys.platform != "linux" or not binary:
-        pytest.skip("requires Linux and bubblewrap")
+    if not binary:
+        pytest.skip("requires bubblewrap")
     probe = subprocess.run(
         [binary, "--unshare-pid", "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev", "--", "true"],
         capture_output=True,
@@ -890,6 +890,7 @@ def prepare_task_environment(runtime: wrappers.RunModelCheckTests) -> dict[str, 
     return env
 
 
+@pytest.mark.linux_only("PID namespaces through bubblewrap")
 @pytest.mark.parametrize("isolated", [False, True])
 def test_launcher_liveness_across_pid_namespace(
     runtime: wrappers.RunModelCheckTests,
@@ -971,6 +972,7 @@ def sandbox_job(
             process.stderr.close()
 
 
+@pytest.mark.linux_only("PID namespaces through bubblewrap")
 def test_host_can_observe_worker_and_cancelled_wait_keeps_tlc_running(
     runtime: wrappers.RunModelCheckTests,
     monkeypatch: pytest.MonkeyPatch,
@@ -988,6 +990,7 @@ def test_host_can_observe_worker_and_cancelled_wait_keeps_tlc_running(
         assert task["status"] == "exited" and task["exit_code"] == 0
 
 
+@pytest.mark.linux_only("PID namespaces through bubblewrap")
 def test_host_stops_only_owned_sandbox_tasks_without_using_pids(
     runtime: wrappers.RunModelCheckTests,
     monkeypatch: pytest.MonkeyPatch,
@@ -1008,6 +1011,7 @@ def test_host_stops_only_owned_sandbox_tasks_without_using_pids(
         assert (tasks.task_path(ready["task_id"]) / "stop.json").is_file()
 
 
+@pytest.mark.linux_only("PID namespaces through bubblewrap")
 @pytest.mark.parametrize("crash", [False, True])
 def test_real_launcher_exit_releases_lock_across_namespace(
     runtime: wrappers.RunModelCheckTests,
