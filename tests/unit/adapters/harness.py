@@ -423,7 +423,7 @@ class AdapterCase(unittest.TestCase):
             self.assertTrue(acquired, "provider process group did not release the run lock")
         finally:
             if adapter is not None:
-                with contextlib.suppress(ProcessLookupError):
+                with contextlib.suppress(ProcessLookupError, PermissionError):
                     os.killpg(adapter.pid, signal.SIGKILL)
                 if adapter.poll() is None:
                     with contextlib.suppress(subprocess.TimeoutExpired):
