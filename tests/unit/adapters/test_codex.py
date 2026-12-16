@@ -1563,6 +1563,7 @@ class CodexAdapter(AdapterCase):
                     pass_fds=(fd,),
                 )
                 self.assertEqual(r["returncode"], expected, r["stderr"])
+                print("DEBUG-STDERR", repr(r["stderr"]))
                 self.assertIn("readable log", r["stderr"])
                 self.assertEqual(activity.read_text(), fixture)
 

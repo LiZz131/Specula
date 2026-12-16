@@ -1471,6 +1471,7 @@ class ClaudeCodeAdapter(AdapterCase):
             pass_fds=(fd,),
         )
         self.assertEqual(r["returncode"], 1, r["stderr"])
+        print("DEBUG-STDERR", repr(r["stderr"]))
         self.assertIn("readable log", r["stderr"])
         self.assertEqual(activity.read_text(), fixture)
         self.assertEqual(json.loads((base / "out.raw.json").read_text())["result"], "done")
