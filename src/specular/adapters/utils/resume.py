@@ -37,7 +37,7 @@ class SessionChangedError(ResumeStateError):
 
 
 def _session_change_accepted() -> bool:
-    """Whether a manual resume may go on in a new session: the user set SPECULAR_RESUME_SESSION_CHECK=off."""
+    """Whether a manual resume may go on in a new session: yes, unless SPECULAR_RESUME_SESSION_CHECK=on."""
     from .switches import on  # here, not at the top: `resume.py read` runs by path, outside the package
 
     # SPECULAR_MANUAL_RESUME=1 is set by `specular run --run-id` (resumelib.MANUAL_ENV).
@@ -157,8 +157,9 @@ def capture_session_id(
 
     Re-observing the same ID is harmless.  A different ID is an integrity
     failure: continuing would merge independent agent histories.  Only a
-    manual resume with SPECULAR_RESUME_SESSION_CHECK=off rebinds ``path`` to
-    the new ID instead, and warns that the user must check the new session.
+    manual resume rebinds ``path`` to the new ID instead, and warns that the
+    user must check the new session; SPECULAR_RESUME_SESSION_CHECK=on turns
+    that off.
     """
     if path is None or not str(path):
         return
@@ -186,10 +187,10 @@ def capture_session_id(
                     f"resume state {state_path} changed session ID from {bound!r} to {session_id!r}"
                 )
             print(
-                f"adapter resume state: the agent CLI continued session {session_id} instead of {bound}; "
-                f"SPECULAR_RESUME_SESSION_CHECK=off, so the turn goes on in {session_id}. "
-                f"If {session_id} does not hold the earlier conversation, "
-                "stop the run and restart the phase with --fresh-context.",
+                f"adapter resume state: the agent CLI continued session {session_id} instead of {bound}, "
+                f"so the turn goes on in {session_id}. If {session_id} does not hold the earlier conversation, "
+                "stop the run and restart the phase with --fresh-context. "
+                "Set SPECULAR_RESUME_SESSION_CHECK=on to stop at such a change instead.",
                 file=sys.stderr,
             )
             rebind = True

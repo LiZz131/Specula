@@ -58,6 +58,7 @@ from specular.adapters.utils.resume import RESUME_STATE_FAILURE_RC
 from specular.adapters.utils.run_lock import inherited_run_lock_fds
 from specular.adapters.utils.sandbox import warn_unsupported as warn_unsandboxed_agents
 from specular.adapters.utils.switches import exit_on_invalid as exit_on_invalid_switches
+from specular.adapters.utils.switches import on as switch_on
 from specular.agent_config import (
     AgentConfigError,
     AgentRouting,
@@ -3623,7 +3624,8 @@ class Pipeline:
                 "If the CLI opened a new session that holds the earlier conversation "
                 "(as `claude --resume --fork-session` does), go on in that session:"
             )
-            log(f"  SPECULAR_RESUME_SESSION_CHECK=off {self._attach_command()}")
+            check_off = "SPECULAR_RESUME_SESSION_CHECK=off " if switch_on("SPECULAR_RESUME_SESSION_CHECK") else ""
+            log(f"  {check_off}{self._attach_command()}")
         skips = FRESH_START_SKIPS.get(self._resource_phase_key or "")
         if (
             self.run_id

@@ -179,12 +179,13 @@ class TestResumeState(unittest.TestCase):
                 "ses-one",
             )
 
-    def test_only_a_manual_resume_with_the_check_off_moves_to_the_new_session(self) -> None:
+    def test_a_manual_resume_moves_to_the_new_session_unless_the_check_is_on(self) -> None:
         for manual, check, moves in (
+            ("1", "", True),
             ("1", "off", True),
-            ("1", "OFF", True),
-            ("1", "", False),
             ("1", "on", False),
+            ("1", "ON", False),
+            ("", "", False),
             ("", "off", False),
         ):
             env = {"SPECULAR_MANUAL_RESUME": manual, "SPECULAR_RESUME_SESSION_CHECK": check}
@@ -207,10 +208,10 @@ class TestResumeState(unittest.TestCase):
                     "ses-two" if moves else "ses-one",
                 )
                 warning = (
-                    "adapter resume state: the agent CLI continued session ses-two instead of ses-one; "
-                    "SPECULAR_RESUME_SESSION_CHECK=off, so the turn goes on in ses-two. "
-                    "If ses-two does not hold the earlier conversation, "
-                    "stop the run and restart the phase with --fresh-context.\n"
+                    "adapter resume state: the agent CLI continued session ses-two instead of ses-one, "
+                    "so the turn goes on in ses-two. If ses-two does not hold the earlier conversation, "
+                    "stop the run and restart the phase with --fresh-context. "
+                    "Set SPECULAR_RESUME_SESSION_CHECK=on to stop at such a change instead.\n"
                 )
                 self.assertEqual(stderr.getvalue(), warning if moves else "")
                 self.assertEqual([p.name for p in root.iterdir()], ["turn.resume.json"])

@@ -218,7 +218,7 @@ class ClaudeCodeAdapter(AdapterCase):
         self.assertIn("changed session ID from 'recorded' to 'forked'", result["stderr"])
         self.assertEqual(json.loads(state.read_text())["session_id"], "recorded")
 
-    def test_manual_resume_with_the_session_check_off_goes_on_in_the_new_session(self) -> None:
+    def test_manual_resume_goes_on_in_the_new_session(self) -> None:
         base = self.sandbox()
         state = base / "resume.json"
         capture_session_id(state, adapter="claude-code", session_id="recorded", cwd=str(base), effort="max")
@@ -234,7 +234,7 @@ class ClaudeCodeAdapter(AdapterCase):
             [*self.base_flags(base), f"--resume-state={state}"],
             fake_name="claude",
             fixture_text=fixture,
-            env_extra={"SPECULAR_MANUAL_RESUME": "1", "SPECULAR_RESUME_SESSION_CHECK": "off"},
+            env_extra={"SPECULAR_MANUAL_RESUME": "1"},
             run_dir=base,
         )
         self.assertEqual(result["returncode"], 0, result["stderr"])
