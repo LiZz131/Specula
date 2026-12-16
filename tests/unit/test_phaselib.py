@@ -111,7 +111,7 @@ def _finish_after(trigger: Path, finish: Callable[[], None], delay: float = 2.0)
 # changes the workspace or writes a usage file, and is always policy-blocked.
 LADDER_ADAPTER = (
     'printf x >> "$COUNT_FILE"\n'
-    'attempt=$(wc -c < "$COUNT_FILE")\n'
+    'attempt=$(wc -c < "$COUNT_FILE" | tr -d " ")\n'
     'for arg do case "$arg" in --prompt-file=*) prompt=${arg#*=} ;; --resume-state=*) resume=${arg#*=} ;; esac; done\n'
     'for arg do case "$arg" in --log=*) log=${arg#*=} ;; esac; done\n'
     'cp "$prompt" "$CAPTURE_DIR/prompt-$attempt.md"\n'
@@ -985,7 +985,7 @@ class TestRulePinning(PhaseCase):
 
     RECORDING_ADAPTER = (
         'printf x >> "$COUNT_FILE"\n'
-        'attempt=$(wc -c < "$COUNT_FILE")\n'
+        'attempt=$(wc -c < "$COUNT_FILE" | tr -d " ")\n'
         "prompt= log= resume= system=\n"
         'for arg do case "$arg" in '
         "--prompt-file=*) prompt=${arg#*=} ;; "
@@ -1621,7 +1621,7 @@ class TestHandoffGate(PhaseCase):
         self.set_env("CAPTURE_DIR", str(captures))
         self.write_adapter(
             'printf x >> "$COUNT_FILE"\n'
-            'attempt=$(wc -c < "$COUNT_FILE")\n'
+            'attempt=$(wc -c < "$COUNT_FILE" | tr -d " ")\n'
             'for arg do case "$arg" in --prompt-file=*) prompt=${arg#*=} ;; esac; done\n'
             'cp "$prompt" "$CAPTURE_DIR/prompt-$attempt.md"\n'
             'printf "%s\\n" "$SPECULAR_WORK_DIR" >> "$CAPTURE_DIR/workspaces"\n'
@@ -1848,7 +1848,7 @@ class TestHandoffGate(PhaseCase):
         self.patch_attr(phaselib, "_transient_resume_delay", lambda _attempt: 0.0)
         self.write_adapter(
             'printf x >> "$COUNT_FILE"\n'
-            'attempt=$(wc -c < "$COUNT_FILE")\n'
+            'attempt=$(wc -c < "$COUNT_FILE" | tr -d " ")\n'
             'for arg do case "$arg" in '
             "--prompt-file=*) prompt=${arg#*=} ;; "
             "--log=*) log=${arg#*=} ;; "
@@ -1897,7 +1897,7 @@ class TestHandoffGate(PhaseCase):
         extra.write_text("Original priority\n")
         self.write_adapter(
             'printf x >> "$COUNT_FILE"\n'
-            'attempt=$(wc -c < "$COUNT_FILE")\n'
+            'attempt=$(wc -c < "$COUNT_FILE" | tr -d " ")\n'
             'for arg do case "$arg" in '
             "--prompt-file=*) prompt=${arg#*=} ;; "
             "--log=*) log=${arg#*=} ;; "
@@ -1949,7 +1949,7 @@ class TestHandoffGate(PhaseCase):
             "--resume-state=*) resume=${arg#*=} ;; "
             "esac; done\n"
             'printf x >> "$count"\n'
-            'attempt=$(wc -c < "$count")\n'
+            'attempt=$(wc -c < "$count" | tr -d " ")\n'
             'if [ "$attempt" -eq 1 ]; then\n'
             '  printf "%s-session\n" "$RESUME_CASE" > "$resume"\n'
             '  printf "interrupted\n" > "$log"\n'
@@ -2035,7 +2035,7 @@ class TestHandoffGate(PhaseCase):
         self.write_adapter(
             'name=$(basename "$(dirname "$SPECULAR_WORK_DIR")")\n'
             'printf x >> "$CAPTURE_DIR/$name-count"\n'
-            'attempt=$(wc -c < "$CAPTURE_DIR/$name-count")\n'
+            'attempt=$(wc -c < "$CAPTURE_DIR/$name-count" | tr -d " ")\n'
             'for arg do case "$arg" in '
             "--log=*) log=${arg#*=} ;; "
             "--resume-state=*) resume=${arg#*=} ;; "
@@ -2127,7 +2127,7 @@ class TestHandoffGate(PhaseCase):
         self.patch_attr(phaselib, "_transient_resume_delay", lambda _attempt: 0.0)
         self.write_adapter(
             'printf x >> "$COUNT_FILE"\n'
-            'attempt=$(wc -c < "$COUNT_FILE")\n'
+            'attempt=$(wc -c < "$COUNT_FILE" | tr -d " ")\n'
             'for arg do case "$arg" in '
             "--prompt-file=*) prompt=${arg#*=} ;; "
             "--log=*) log=${arg#*=} ;; "
@@ -2181,7 +2181,7 @@ class TestHandoffGate(PhaseCase):
         self.patch_attr(phaselib, "_transient_resume_delay", lambda _attempt: 0.0)
         self.write_adapter(
             'printf x >> "$COUNT_FILE"\n'
-            'attempt=$(wc -c < "$COUNT_FILE")\n'
+            'attempt=$(wc -c < "$COUNT_FILE" | tr -d " ")\n'
             'for arg do case "$arg" in --log=*) log=${arg#*=} ;; esac; done\n'
             'printf "failure-%s\\n" "$attempt" > "$log"\n'
             "exit 74\n"
@@ -2201,7 +2201,7 @@ class TestHandoffGate(PhaseCase):
         self.set_env("COUNT_FILE", str(count))
         self.write_adapter(
             'printf x >> "$COUNT_FILE"\n'
-            'attempt=$(wc -c < "$COUNT_FILE")\n'
+            'attempt=$(wc -c < "$COUNT_FILE" | tr -d " ")\n'
             '[ "$attempt" -ne 1 ] || exit 76\n'
             '[ "$attempt" -ne 2 ] || exit 75\n'
             '[ "$attempt" -ne 3 ] || exit 76\n'
@@ -2223,7 +2223,7 @@ class TestHandoffGate(PhaseCase):
         self.set_env("COUNT_FILE", str(count))
         self.write_adapter(
             'printf x >> "$COUNT_FILE"\n'
-            'attempt=$(wc -c < "$COUNT_FILE")\n'
+            'attempt=$(wc -c < "$COUNT_FILE" | tr -d " ")\n'
             '[ "$attempt" -ne 1 ] || exit 75\n'
             '[ "$attempt" -ne 2 ] || exit 76\n'
             '[ "$attempt" -ne 3 ] || exit 75\n'
@@ -2246,7 +2246,7 @@ class TestHandoffGate(PhaseCase):
         self.write_adapter(
             'name=$(basename "$(dirname "$SPECULAR_WORK_DIR")")\n'
             'printf x >> "$COUNT_DIR/$name"\n'
-            'attempt=$(wc -c < "$COUNT_DIR/$name")\n'
+            'attempt=$(wc -c < "$COUNT_DIR/$name" | tr -d " ")\n'
             'if [ "$name" = a ] && [ "$attempt" -le 2 ]; then exit 76; fi\n'
             'if [ "$name" = b ] && [ "$attempt" -le 1 ]; then exit 76; fi\n'
             'printf "brief\\n" > "$SPECULAR_WORK_DIR/modeling-brief.md"\n'
@@ -2684,7 +2684,7 @@ class TestBugClassificationOutputs(PhaseCase):
         self.set_env("COUNT_FILE", str(count))
         self.write_adapter(
             'printf x >> "$COUNT_FILE"\n'
-            'attempt=$(wc -c < "$COUNT_FILE")\n'
+            'attempt=$(wc -c < "$COUNT_FILE" | tr -d " ")\n'
             'if [ "$attempt" -eq 1 ]; then\n'
             + self.write_output("bug-severity.md", self.SEVERITY)
             + "  exit 76\n"
@@ -2707,7 +2707,7 @@ class TestBugClassificationOutputs(PhaseCase):
         self.set_env(resumelib.INVOCATION_ENV, "classify-invocation-1")
         self.write_adapter(
             'printf x >> "$COUNT_FILE"\n'
-            'attempt=$(wc -c < "$COUNT_FILE")\n'
+            'attempt=$(wc -c < "$COUNT_FILE" | tr -d " ")\n'
             'for arg do case "$arg" in --resume-state=*) resume=${arg#*=} ;; esac; done\n'
             'if [ "$attempt" -eq 1 ]; then\n'
             + self.write_output("bug-severity.md", self.SEVERITY)
@@ -3127,7 +3127,7 @@ class TestRunAgentBlocking(PhaseCase):
         adapter.write_text(
             "#!/bin/sh\n"
             'printf x >> "$COUNT_FILE"\n'
-            'attempt=$(wc -c < "$COUNT_FILE")\n'
+            'attempt=$(wc -c < "$COUNT_FILE" | tr -d " ")\n'
             'for arg do case "$arg" in --log=*) log=${arg#*=} ;; esac; done\n'
             "usage=${log%.log}.usage.json\n"
             'printf "attempt-%s\\n" "$attempt" > "$log"\n'
@@ -3235,7 +3235,7 @@ class TestRunAgentBlocking(PhaseCase):
         adapter.write_text(
             "#!/bin/sh\n"
             'printf x >> "$COUNT_FILE"\n'
-            'attempt=$(wc -c < "$COUNT_FILE")\n'
+            'attempt=$(wc -c < "$COUNT_FILE" | tr -d " ")\n'
             'for arg do case "$arg" in --prompt-file=*) prompt=${arg#*=} ;; --log=*) log=${arg#*=} ;; esac; done\n'
             'cp "$prompt" "$CAPTURE_DIR/prompt-$attempt.md"\n'
             '[ "$attempt" -gt 2 ] || exit 76\n'
@@ -3680,7 +3680,7 @@ class TestRunAgentBlocking(PhaseCase):
             "#!/bin/sh\n"
             "set -eu\n"
             'printf x >> "$COUNT_FILE"\n'
-            'attempt=$(wc -c < "$COUNT_FILE")\n'
+            'attempt=$(wc -c < "$COUNT_FILE" | tr -d " ")\n'
             'for arg do case "$arg" in '
             "--prompt-file=*) prompt=${arg#*=} ;; "
             "--log=*) log=${arg#*=} ;; "
@@ -3731,7 +3731,7 @@ class TestRunAgentBlocking(PhaseCase):
         adapter.write_text(
             "#!/bin/sh\n"
             'printf x >> "$COUNT_FILE"\n'
-            'attempt=$(wc -c < "$COUNT_FILE")\n'
+            'attempt=$(wc -c < "$COUNT_FILE" | tr -d " ")\n'
             'for arg do case "$arg" in --log=*) log=${arg#*=} ;; esac; done\n'
             'printf "attempt-%s\\n" "$attempt" > "$log"\n'
             "set -- $ADAPTER_CODES\n"
@@ -3776,7 +3776,7 @@ class TestRunAgentBlocking(PhaseCase):
             "#!/bin/sh\n"
             "set -eu\n"
             'printf x >> "$COUNT_FILE"\n'
-            'attempt=$(wc -c < "$COUNT_FILE")\n'
+            'attempt=$(wc -c < "$COUNT_FILE" | tr -d " ")\n'
             'for arg do case "$arg" in '
             "--prompt-file=*) prompt=${arg#*=} ;; "
             "--log=*) log=${arg#*=} ;; "
@@ -3851,7 +3851,7 @@ class TestRunAgentBlocking(PhaseCase):
             "#!/bin/sh\n"
             "set -eu\n"
             'printf x >> "$COUNT_FILE"\n'
-            'attempt=$(wc -c < "$COUNT_FILE")\n'
+            'attempt=$(wc -c < "$COUNT_FILE" | tr -d " ")\n'
             'for arg do case "$arg" in '
             "--prompt-file=*) prompt=${arg#*=} ;; "
             "--log=*) log=${arg#*=} ;; "
@@ -5019,7 +5019,7 @@ class TestProgressReporting(PhaseCase):
         self.patch_attr(phaselib.Phase, "_wait_for_rate_limit", lambda _self: None)
         self.write_adapter(
             'printf x >> "$COUNT_FILE"\n'
-            'attempt=$(wc -c < "$COUNT_FILE")\n'
+            'attempt=$(wc -c < "$COUNT_FILE" | tr -d " ")\n'
             'for arg do case "$arg" in --log=*) log=${arg#*=} ;; esac; done\n'
             "usage=${log%.log}.usage.json\n"
             'if [ "$attempt" -eq 1 ]; then\n'
@@ -5728,7 +5728,7 @@ class TestReviewPhase(PhaseCase):
             'stem=$(basename "$log" .log)\n'
             'count="$CAPTURE_DIR/$stem.count"\n'
             'printf x >> "$count"\n'
-            'attempt=$(wc -c < "$count")\n'
+            'attempt=$(wc -c < "$count" | tr -d " ")\n'
             'if [ "$attempt" -eq 1 ]; then\n'
             '  printf "%s-session\n" "$stem" > "$resume"\n'
             '  printf "interrupted\n" > "$log"\n'
@@ -5783,7 +5783,7 @@ class TestReviewPhase(PhaseCase):
             "fake",
             'name=$(basename "$(dirname "$SPECULAR_WORK_DIR")")\n'
             'printf x >> "$CAPTURE_DIR/$name-count"\n'
-            'attempt=$(wc -c < "$CAPTURE_DIR/$name-count")\n'
+            'attempt=$(wc -c < "$CAPTURE_DIR/$name-count" | tr -d " ")\n'
             "log= resume=\n"
             'for arg do case "$arg" in '
             "--log=*) log=${arg#*=} ;; "
@@ -5993,7 +5993,7 @@ class TestReviewPhase(PhaseCase):
         self.install_adapter(
             "fake",
             'printf x >> "$COUNT_FILE"\n'
-            'attempt=$(wc -c < "$COUNT_FILE")\n'
+            'attempt=$(wc -c < "$COUNT_FILE" | tr -d " ")\n'
             'for arg do case "$arg" in --prompt=*) prompt=${arg#*=} ;; esac; done\n'
             'printf "%s" "$prompt" > "$PROMPT_DIR/prompt-$attempt.md"\n'
             '[ "$attempt" -gt 2 ] || exit 76\n',
@@ -6044,7 +6044,7 @@ class TestReviewPhase(PhaseCase):
         self.install_adapter(
             "fake",
             'printf x >> "$COUNT_FILE"\n'
-            'attempt=$(wc -c < "$COUNT_FILE")\n'
+            'attempt=$(wc -c < "$COUNT_FILE" | tr -d " ")\n'
             'for arg do case "$arg" in --prompt=*) prompt=${arg#*=} ;; esac; done\n'
             'printf "%s" "$prompt" > "$PROMPT_DIR/prompt-$attempt.md"\n'
             "exit 76\n",
@@ -6111,7 +6111,7 @@ class TestReviewPhase(PhaseCase):
         self.install_adapter(
             "fake",
             'printf x >> "$COUNT_FILE"\n'
-            'attempt=$(wc -c < "$COUNT_FILE")\n'
+            'attempt=$(wc -c < "$COUNT_FILE" | tr -d " ")\n'
             'for arg do case "$arg" in --log=*) log=${arg#*=} ;; --resume-state=*) resume=${arg#*=} ;; esac; done\n'
             'test -f "$resume" || printf "review-session\n" > "$resume"\n'
             'printf "attempt-%s\n" "$attempt" > "$log"\n'
@@ -6159,7 +6159,7 @@ class TestReviewPhase(PhaseCase):
         self.install_adapter(
             "fake",
             'printf x >> "$COUNT_FILE"\n'
-            'attempt=$(wc -c < "$COUNT_FILE")\n'
+            'attempt=$(wc -c < "$COUNT_FILE" | tr -d " ")\n'
             '[ "$attempt" -ne 1 ] || exit 75\n'
             '[ "$attempt" -ne 2 ] || exit 76\n'
             '[ "$attempt" -ne 3 ] || exit 75\n',
