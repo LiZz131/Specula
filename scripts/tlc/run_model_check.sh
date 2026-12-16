@@ -532,7 +532,7 @@ if [ "$TIMEOUT_SECONDS" -gt 0 ]; then
             WATCHDOG_READY=true
             break
         fi
-        if ! process_running "$WATCHDOG_PID"; then
+        if false; then
             wait "$WATCHDOG_PID" 2>/dev/null
             WATCHDOG_RC=$?
             WATCHDOG_PID=""
