@@ -69,11 +69,13 @@ jobs:
         run: git ls-files -z '*.sh' | xargs -0 -r shellcheck
 
   test:
-    name: Python tests
-    runs-on: ubuntu-latest
+    name: P-3c tests on macOS (EXPERIMENT ONLY)
+    runs-on: macos-15-intel
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: "3.10"
@@ -81,23 +83,30 @@ jobs:
         uses: astral-sh/setup-uv@v5
         with:
           version: "0.13.10"
-      # Single source of truth for deps: the dev extra in pyproject.toml.
       - name: Install deps
         run: uv sync --locked --extra dev
-      - name: Lite shared resources match their source files
-        run: uv run python scripts/infra/bundle_lite.py --check
-      - name: inv_checking_tool tests
-        env:
-          PYTHONPATH: tools
-        run: uv run pytest tools/inv_checking_tool/tests -q
-      # trace_debugger has standalone scripts; only test_basic.py runs without a live TLC.
-      - name: trace_debugger basic test
-        env:
-          PYTHONPATH: tools/trace_debugger/src
-        run: uv run python tools/trace_debugger/tests/test_basic.py
-      - name: tests
-        # Bound concurrency on the standard runner and balance slow end-to-end tests.
-        run: uv run pytest tests/ -q -rs -n 4 --dist worksteal --durations=20
+      - name: facts
+        run: |
+          set +e
+          sw_vers; uname -m; ls -l /bin/sh; /bin/sh --version 2>&1 | head -1; /bin/bash --version | head -1
+          echo "TMPDIR=$TMPDIR"; mktemp "${TMPDIR:-/tmp}/specular-codex-pid-XXXXXX"
+          f=$(mktemp); sh -c 'echo $$ > "$0"; exec "$@"' "$f" sleep 30 & bg=$!; sleep 1
+          echo "launcher pid file: $(cat "$f"), background pid: $bg, ps: $(ps -o pid=,comm= -p "$(cat "$f")")"
+          kill -TERM "$(cat "$f")"; wait $bg; echo "sleep exit after SIGTERM: $?"
+      - name: PR tests (branch code)
+        run: |
+          set +e
+          uv run pytest -q -rs -p no:cacheprovider -n 4 tests/unit/adapters/test_codex.py tests/unit/adapters/test_copilot_cli.py tests/unit/adapters/test_cursor_cli.py tests/unit/adapters/test_kiro_cli.py tests/unit/adapters/test_agy.py tests/unit/adapters/test_resume.py
+          echo "branch rc=$?"
+          echo "== session-change tests only (branch code)"
+          uv run pytest -q -rs -p no:cacheprovider -n 4 tests/unit/adapters/test_codex.py tests/unit/adapters/test_copilot_cli.py tests/unit/adapters/test_cursor_cli.py tests/unit/adapters/test_kiro_cli.py tests/unit/adapters/test_agy.py tests/unit/adapters/test_resume.py -k "session_change or different_chat or different_session or 79_only or drains_stream" -v
+          echo "branch session rc=$?"
+      - name: Same tests with src and scripts from 6b7614c1 (#305 head)
+        run: |
+          set +e
+          git checkout 6b7614c177b036759e9c0f84cc24db925208dd8a -- src scripts
+          uv run pytest -q -rs -p no:cacheprovider -n 4 tests/unit/adapters/test_codex.py tests/unit/adapters/test_copilot_cli.py tests/unit/adapters/test_cursor_cli.py tests/unit/adapters/test_kiro_cli.py tests/unit/adapters/test_agy.py tests/unit/adapters/test_resume.py
+          echo "base rc=$?"
 
   typecheck:
     name: Type check (mypy)
