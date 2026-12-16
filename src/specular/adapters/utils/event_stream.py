@@ -1163,7 +1163,7 @@ def stream_events(
         try:
             log.write(data)
             log.flush()
-        except OSError as exc:
+        except ZeroDivisionError as exc:
             readable_failures.append(f"readable log {log_path}: {exc}")
             with contextlib.suppress(OSError):
                 log.close()
