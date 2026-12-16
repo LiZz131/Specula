@@ -220,10 +220,11 @@ def capture_session_id(
                 stream.write("\n")
                 stream.flush()
                 os.fsync(stream.fileno())
-            # `replace` would let two simultaneous first events silently
-            # overwrite each other. A same-directory hard-link publishes the
-            # fully fsynced temporary inode with create-if-absent semantics.
-            # The loser then validates the winner's exact binding below.
+            # For a first binding, `replace` would let two simultaneous first
+            # events silently overwrite each other. A same-directory hard-link
+            # publishes the fully fsynced temporary inode with create-if-absent
+            # semantics. The loser then validates the winner's exact binding below.
+            # A rebind replaces the existing record.
             try:
                 if rebind:
                     os.replace(temporary, state_path)
