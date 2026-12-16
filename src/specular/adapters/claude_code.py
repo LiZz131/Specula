@@ -48,7 +48,7 @@ if __package__:
         refusal_policy_block,
     )
     from .utils.resume import (
-        RESUME_STATE_FAILURE_RC,
+        SESSION_CHANGED_RC,
         ResumeStateError,
         SessionChangedError,
         capture_session_id,
@@ -81,7 +81,7 @@ else:
         refusal_policy_block,
     )
     from utils.resume import (  # type: ignore[import-not-found, no-redef]
-        RESUME_STATE_FAILURE_RC,
+        SESSION_CHANGED_RC,
         ResumeStateError,
         SessionChangedError,
         capture_session_id,
@@ -892,7 +892,7 @@ def main(argv: list[str]) -> int:
             print(f"claude-code adapter: usage write failed: {e}", file=sys.stderr)
 
         if session_changed:
-            return RESUME_STATE_FAILURE_RC
+            return SESSION_CHANGED_RC
         if stream_resume_failed or resume_postprocess_failed:
             return 1
         if rate_limited:

@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, TypedDict
 
 from specular.adapters import claude_code
-from specular.adapters.utils.resume import RESUME_STATE_FAILURE_RC, capture_session_id
+from specular.adapters.utils.resume import SESSION_CHANGED_RC, capture_session_id
 from specular.adapters.utils.transient import TRANSIENT_FAILURE_RC
 
 from .harness import (
@@ -213,7 +213,7 @@ class ClaudeCodeAdapter(AdapterCase):
             run_dir=base,
         )
         self.assertLess(time.monotonic() - started, 20)
-        self.assertEqual(result["returncode"], RESUME_STATE_FAILURE_RC, result["stderr"])
+        self.assertEqual(result["returncode"], SESSION_CHANGED_RC, result["stderr"])
         self.assertEqual(result["argv"][result["argv"].index("--resume") + 1], "recorded")
         self.assertIn("changed session ID from 'recorded' to 'forked'", result["stderr"])
         self.assertEqual(json.loads(state.read_text())["session_id"], "recorded")

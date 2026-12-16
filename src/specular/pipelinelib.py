@@ -54,7 +54,7 @@ from specular import (
     rules,
 )
 from specular import quota as _quota
-from specular.adapters.utils.resume import RESUME_STATE_FAILURE_RC
+from specular.adapters.utils.resume import SESSION_CHANGED_RC
 from specular.adapters.utils.run_lock import inherited_run_lock_fds
 from specular.adapters.utils.sandbox import warn_unsupported as warn_unsandboxed_agents
 from specular.adapters.utils.switches import exit_on_invalid as exit_on_invalid_switches
@@ -3608,7 +3608,7 @@ class Pipeline:
         # launcher would also re-run successful targets and can starve later
         # targets forever when each quota window only covers a batch prefix.
         code = 128 - returncode if returncode < 0 else returncode
-        if code == RESUME_STATE_FAILURE_RC:
+        if code == SESSION_CHANGED_RC:
             self._explain_session_change()
         raise SystemExit(code)
 

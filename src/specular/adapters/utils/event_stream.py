@@ -30,7 +30,7 @@ from .policy import (
 )
 from .resume import (
     RESUME_STATE_ERROR_RC,
-    RESUME_STATE_FAILURE_RC,
+    SESSION_CHANGED_RC,
     ResumeStateError,
     SessionChangedError,
     capture_session_id,
@@ -1546,7 +1546,7 @@ def main(argv: list[str]) -> int:
             # failure; resume-state persistence remains fail-closed above.
             print(f"adapter event stream warning: session ID file {session_id_path}: {exc}", file=sys.stderr)
     if status.session_changed:
-        return RESUME_STATE_FAILURE_RC
+        return SESSION_CHANGED_RC
     if not status.resume_ok:
         return RESUME_STATE_ERROR_RC
     if status.rate_limit_error is not None:

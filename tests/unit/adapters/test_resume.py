@@ -19,7 +19,7 @@ from unittest.mock import patch
 from specular.adapters.utils.event_stream import stream_events
 from specular.adapters.utils.resume import (
     RESUME_STATE_ERROR_RC,
-    RESUME_STATE_FAILURE_RC,
+    SESSION_CHANGED_RC,
     ResumeStateError,
     capture_session_id,
     read_session_id,
@@ -414,7 +414,7 @@ class TestEventStreamSessionCapture(unittest.TestCase):
             state = root / "turn.resume.json"
             bound = {"version": 1, "adapter": "codex", "cwd": os.path.realpath(root), "model": "", "effort": ""}
             for contents, status in (
-                (json.dumps({**bound, "session_id": "019f0000-0000-7000-8000-000000000010"}), RESUME_STATE_FAILURE_RC),
+                (json.dumps({**bound, "session_id": "019f0000-0000-7000-8000-000000000010"}), SESSION_CHANGED_RC),
                 ("not json", RESUME_STATE_ERROR_RC),
             ):
                 with self.subTest(status=status):

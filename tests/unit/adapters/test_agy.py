@@ -14,7 +14,7 @@ import pytest
 
 from specular.adapters.utils.event_stream import stream_events
 from specular.adapters.utils.policy import POLICY_BLOCKED_RC
-from specular.adapters.utils.resume import RESUME_STATE_FAILURE_RC
+from specular.adapters.utils.resume import SESSION_CHANGED_RC
 from specular.adapters.utils.transient import TRANSIENT_FAILURE_RC
 from specular.adapters.utils.usage import UsageTotals
 from specular.skill_refs import materialize_skill_refs, prompt_skill_ids
@@ -283,7 +283,7 @@ time.sleep(60)
         timeout=30,
     )
     assert time.monotonic() - started < 20
-    assert result.returncode == RESUME_STATE_FAILURE_RC, result.stderr
+    assert result.returncode == SESSION_CHANGED_RC, result.stderr
     assert "changed session ID" in result.stderr
     assert json.loads(resume_state.read_text())["session_id"] == "conv-abc"
 

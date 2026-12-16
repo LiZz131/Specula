@@ -53,7 +53,7 @@ PLAIN_POLICY_DIAGNOSTIC_RC=77  # Internal event-stream candidate; never returned
 TRANSIENT_FAILURE_RC=74  # Keep in sync with src/specular/adapters/utils/transient.py.
 AUTH_REFRESH_FAILURE_RC=72  # Keep in sync with src/specular/adapters/utils/transient.py.
 PLAIN_TRANSIENT_DIAGNOSTIC_RC=78  # Internal event-stream candidate; never returned to the runner.
-RESUME_STATE_FAILURE_RC=79  # The CLI continued another session; keep in sync with src/specular/adapters/utils/resume.py.
+SESSION_CHANGED_RC=79  # The CLI continued another session; keep in sync with src/specular/adapters/utils/resume.py.
 RESUME_STATE_ERROR_RC=80  # Internal event-stream integrity failure; never returned to the runner. Keep in sync with resume.py.
 
 for arg in "$@"; do
@@ -582,10 +582,10 @@ sys.stdout.write(json.dumps(text, ensure_ascii=False).replace("\x7f", "\\u007f")
   codex_rc="${pipeline_status[1]}"
   stream_rc="${pipeline_status[2]}"
   [[ -n "$cli_pid_file" ]] && rm -f "$cli_pid_file"
-  if (( stream_rc == RESUME_STATE_FAILURE_RC )); then
+  if (( stream_rc == SESSION_CHANGED_RC )); then
     # Codex continued another session; the phase runner names the ways on.
     # This outranks a retryable native status: never resume a changed ID.
-    codex_rc="$RESUME_STATE_FAILURE_RC"
+    codex_rc="$SESSION_CHANGED_RC"
   elif (( stream_rc == RESUME_STATE_ERROR_RC )); then
     # Session-integrity failure is fail-closed even when the native CLI also
     # reports a retryable status.
