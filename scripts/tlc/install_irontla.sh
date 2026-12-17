@@ -3,7 +3,7 @@
 # from GitHub Releases into $IRONTLA_DIR (default: <repo>/lib).
 #
 # Select any release without modifying Specular:
-#   IRONTLA_VERSION=v0.20.0 ./scripts/tlc/install_irontla.sh
+#   IRONTLA_VERSION=v1.0.0 ./scripts/tlc/install_irontla.sh
 #   ./scripts/tlc/install_irontla.sh --version latest
 
 set -euo pipefail
@@ -21,7 +21,7 @@ usage() {
 Usage: install_irontla.sh [--version TAG|latest] [--dir DIR] [--no-gpu-runner]
 
 Options:
-  --version TAG      Release tag to install (e.g. v0.20.0 or latest; default: $IRONTLA_VERSION or latest)
+  --version TAG      Release tag to install (e.g. v1.0.0 or latest; default: $IRONTLA_VERSION or latest)
   --dir DIR          Destination directory (default: $IRONTLA_DIR or <repo>/lib)
   --repo OWNER/REPO  GitHub repository (default: $IRONTLA_REPO or miolini/irontla)
   --no-gpu-runner    Skip downloading the companion irontla-gpu-runner on Linux
@@ -54,16 +54,24 @@ fetch_file() {
 
 resolve_latest_tag() {
     local url="https://github.com/${REPO}/releases/latest"
-    local loc=""
+    local api_url="https://api.github.com/repos/${REPO}/releases/latest"
+    local loc="" tag=""
     if command -v curl >/dev/null 2>&1; then
-        loc="$(curl -fsSI "$url" | awk 'tolower($1)=="location:"{print $2}' | tr -d '\r' | tail -n 1)"
+        loc="$(curl -fsSI "$url" 2>/dev/null | awk 'tolower($1)=="location:"{print $2}' | tr -d '\r' | tail -n 1 || true)"
+        tag="${loc##*/}"
+        if [ -z "$tag" ] || [ "$tag" = "latest" ]; then
+            tag="$(curl -fsSL "$api_url" 2>/dev/null | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
+        fi
     elif command -v wget >/dev/null 2>&1; then
         loc="$(wget --max-redirect=0 --server-response "$url" 2>&1 | awk 'tolower($1)=="location:"{print $2}' | tr -d '\r' | tail -n 1 || true)"
+        tag="${loc##*/}"
+        if [ -z "$tag" ] || [ "$tag" = "latest" ]; then
+            tag="$(wget -qO- "$api_url" 2>/dev/null | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
+        fi
     else
         echo "Error: curl or wget is required to resolve the latest IronTLA release." >&2
         exit 1
     fi
-    local tag="${loc##*/}"
     if [ -z "$tag" ] || [ "$tag" = "latest" ]; then
         echo "Error: could not resolve latest release tag from $url" >&2
         exit 1
