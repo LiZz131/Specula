@@ -880,7 +880,7 @@ class CodexAdapter(AdapterCase):
                 self.assertEqual(usage["session_file"], session_file.stem)
                 self.assertIsNone(usage["total_cost_usd"])
                 self.assertEqual(usage["usage"], {})
-                self.assertEqual(list(base.glob("specular-codex-session-*.id")), [])
+                self.assertEqual(list(base.glob("specular-codex-session-*")), [])
 
     def test_usage_uses_exact_thread_and_aggregates_descendants(self) -> None:
         base = self.sandbox()
@@ -1052,7 +1052,7 @@ class CodexAdapter(AdapterCase):
             (base / "npx-argv.txt").read_text().splitlines(),
             ["--yes", "ccusage@20.0.19", "codex", "session", "--json"],
         )
-        self.assertEqual(list(base.glob("specular-codex-session-*.id")), [])
+        self.assertEqual(list(base.glob("specular-codex-session-*")), [])
 
     def test_usage_treats_ccusage_omitted_descendant_as_zero(self) -> None:
         base = self.sandbox()
@@ -1181,7 +1181,7 @@ class CodexAdapter(AdapterCase):
                 self.assertIsNone(usage["total_cost_usd"])
                 self.assertEqual(usage["usage"], {})
                 self.assertFalse(sentinel.exists())
-                self.assertEqual(list(base.glob("specular-codex-session-*.id")), [])
+                self.assertEqual(list(base.glob("specular-codex-session-*")), [])
 
     def test_large_prompt_uses_stdin_with_activity_stream(self) -> None:
         base = self.sandbox()
@@ -1545,6 +1545,23 @@ class CodexAdapter(AdapterCase):
                 self.assertEqual(activity.read_text(), fixture)
 
     @unittest.skipUnless(Path("/dev/full").exists(), "requires /dev/full")
+    def test_session_id_file_name_is_unique(self) -> None:
+        # macOS mktemp replaces only trailing Xs: a template with a suffix names one fixed file,
+        # so a file left by an earlier run would stop every later run from capturing usage.
+        base = self.sandbox()
+        (base / "specular-codex-session-XXXXXX.id").write_text("")
+        fixture = json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "done"}})
+        r = self.run_adapter(
+            self.CMD,
+            self.base_flags(base),
+            fake_name="codex",
+            fixture_text=fixture,
+            env_extra={"TMPDIR": str(base)},
+            run_dir=base,
+        )
+        self.assertEqual(r["returncode"], 0, r["stderr"])
+        self.assertNotIn("unable to create session ID file", r["stderr"])
+
     def test_readable_log_failure_keeps_raw_stream_and_fails_adapter(self) -> None:
         for cli_rc, expected in (("0", 1), ("9", 9)):
             with self.subTest(cli_rc=cli_rc):
