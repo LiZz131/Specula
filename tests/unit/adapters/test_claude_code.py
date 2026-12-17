@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, TypedDict
 
 from specular.adapters import claude_code
-from specular.adapters.utils.resume import RESUME_STATE_FAILURE_RC
+from specular.adapters.utils.resume import RESUME_STATE_FAILURE_RC, capture_session_id
 from specular.adapters.utils.transient import TRANSIENT_FAILURE_RC
 
 from .harness import (
@@ -218,6 +218,30 @@ class ClaudeCodeAdapter(AdapterCase):
         self.assertEqual(result["argv"][result["argv"].index("--resume") + 1], "recorded")
         self.assertIn("changed session ID from 'recorded' to 'forked'", result["stderr"])
         self.assertEqual(json.loads(state.read_text())["session_id"], "recorded")
+
+    def test_manual_resume_goes_on_in_the_new_session(self) -> None:
+        base = self.sandbox()
+        state = base / "resume.json"
+        capture_session_id(state, adapter="claude-code", session_id="recorded", cwd=str(base), effort="max")
+        fixture = "\n".join(
+            json.dumps(event)
+            for event in (
+                {"type": "system", "subtype": "init", "session_id": "forked"},
+                {"type": "result", **CLAUDE_JSON, "session_id": "forked"},
+            )
+        )
+        result = self.run_adapter(
+            self.CMD,
+            [*self.base_flags(base), f"--resume-state={state}"],
+            fake_name="claude",
+            fixture_text=fixture,
+            env_extra={"SPECULAR_MANUAL_RESUME": "1"},
+            run_dir=base,
+        )
+        self.assertEqual(result["returncode"], 0, result["stderr"])
+        self.assertEqual(result["argv"][result["argv"].index("--resume") + 1], "recorded")
+        self.assertIn("continued session forked instead of recorded", result["stderr"])
+        self.assertEqual(json.loads(state.read_text())["session_id"], "forked")
 
     def test_resume_state_binding_mismatch_fails_before_claude_launch(self) -> None:
         base = self.sandbox()
