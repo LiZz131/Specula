@@ -1197,6 +1197,8 @@ class CodexAdapter(AdapterCase):
             env_extra={"TMPDIR": str(base)},
             run_dir=base,
         )
+        with open("/tmp/codex-dbg.txt", "a") as dbg:
+            dbg.write(repr((r["returncode"], sorted(x.name for x in base.iterdir()), r["stderr"])) + "\n")
         print(
             "CODEX DEBUG rc",
             r["returncode"],
