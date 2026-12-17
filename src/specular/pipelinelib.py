@@ -3564,7 +3564,8 @@ class Pipeline:
         def forward(signum: int, _frame: Any) -> None:
             received.append((signum, time.monotonic()))
             if proc is not None:
-                _signal_group(proc.pid, signum)
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signum)
 
         installed: list[tuple[int, Any]] = []
         for name in ("SIGINT", "SIGTERM", "SIGHUP"):
@@ -3583,24 +3584,29 @@ class Pipeline:
                 pass_fds=pass_fds,
             )
             if received:
-                _signal_group(proc.pid, received[-1][0])
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, received[-1][0])
             while True:
                 try:
                     returncode = proc.wait(timeout=0.1)
                     break
                 except subprocess.TimeoutExpired:
                     if received and time.monotonic() >= received[0][1] + PHASE_TERMINATION_GRACE_SECONDS:
-                        _signal_group(proc.pid, signal.SIGKILL)
+                        with contextlib.suppress(ProcessLookupError):
+                            os.killpg(proc.pid, signal.SIGKILL)
                         returncode = proc.wait()
                         break
             if received:
                 deadline = received[0][1] + PHASE_TERMINATION_GRACE_SECONDS
                 while time.monotonic() < deadline:
-                    if not _signal_group(proc.pid, 0):
+                    try:
+                        os.killpg(proc.pid, 0)
+                    except ProcessLookupError:
                         break
                     time.sleep(0.05)
                 else:
-                    _signal_group(proc.pid, signal.SIGKILL)
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(proc.pid, signal.SIGKILL)
                 forwarded_exit = 128 + received[0][0]
         finally:
             for signum, previous in installed:
