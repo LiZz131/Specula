@@ -1197,6 +1197,14 @@ class CodexAdapter(AdapterCase):
             env_extra={"TMPDIR": str(base)},
             run_dir=base,
         )
+        print(
+            "CODEX DEBUG rc",
+            r["returncode"],
+            "files",
+            sorted(x.name for x in base.iterdir()),
+            "stderr",
+            repr(r["stderr"]),
+        )
         self.assertEqual(r["returncode"], 0, r["stderr"])
         self.assertNotIn("unable to create session ID file", r["stderr"])
 
