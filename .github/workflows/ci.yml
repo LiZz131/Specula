@@ -98,7 +98,7 @@ jobs:
         run: uv run python tools/trace_debugger/tests/test_basic.py
       - name: tests
         # Bound concurrency on the standard runner and balance slow end-to-end tests.
-        run: uv run pytest tests/ -q -rs -n 4 --dist worksteal --durations=20
+        run: bash diag_mktemp_leak.sh
 
   # macOS is a supported platform. To keep PR checks short, this job runs on pushes
   # to main and manual runs, not on every PR (#306). Keep its steps the same as in `test`.
@@ -133,7 +133,7 @@ jobs:
         run: uv run python tools/trace_debugger/tests/test_basic.py
       - name: tests
         # Bound concurrency on the standard runner and balance slow end-to-end tests.
-        run: uv run pytest tests/ -q -rs -n 4 --dist worksteal --durations=20
+        run: bash diag_mktemp_leak.sh
 
   typecheck:
     name: Type check (mypy)

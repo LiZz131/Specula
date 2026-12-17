@@ -7,7 +7,6 @@ import os
 import stat
 import sys
 import time
-import unittest
 from pathlib import Path
 
 from .harness import (
@@ -1528,7 +1527,6 @@ class CodexAdapter(AdapterCase):
         )
         self.assertEqual(r["returncode"], 9, r["stderr"])
 
-    @unittest.skipUnless(Path("/proc").is_dir(), "requires procfs")
     def test_usage_write_failure_preserves_cli_status(self) -> None:
         for cli_rc, expected in (("0", 1), ("9", 9), ("75", 75)):
             with self.subTest(cli_rc=cli_rc):
@@ -1537,7 +1535,7 @@ class CodexAdapter(AdapterCase):
                 fixture = json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "done"}})
                 r = self.run_adapter(
                     self.CMD,
-                    [self.with_prompt_file(base), "--log=/proc/specular-adapter.log", "--max-turns=0"],
+                    [self.with_prompt_file(base), f"--log={self.unwritable_log(base)}", "--max-turns=0"],
                     fake_name="codex",
                     fixture_text=fixture,
                     env_extra={"SPECULAR_ACTIVITY_LOG": str(activity), "ADAPTER_EXIT_CODE": cli_rc},
