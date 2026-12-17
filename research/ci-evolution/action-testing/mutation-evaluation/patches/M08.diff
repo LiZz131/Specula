@@ -1,0 +1,11 @@
+--- a/base.tla
++++ b/base.tla
+@@ -446,7 +446,7 @@
+       [] m.type="MsgHeartbeat" -> HandleHeartbeat(BecomeFollower(r,m.term,m.from,timeout),m)
+       [] m.type="MsgSnap" -> HandleSnapshot(BecomeFollower(r,m.term,m.from,timeout),m,timeout)
+       [] m.type=(IF r.role="PreCandidate" THEN "MsgPreVoteResp" ELSE "MsgVoteResp") ->
+-         LET a==IF m.from\in r.yes\cup r.no THEN r
++         LET a==IF m.from\in r.yes THEN r
+                 ELSE IF m.reject THEN [r EXCEPT !.no=@\cup {m.from}]
+                 ELSE [r EXCEPT !.yes=@\cup {m.from}]
+          IN IF JointWon(a.config,a.yes) THEN

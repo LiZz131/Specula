@@ -1,0 +1,11 @@
+--- a/base.tla
++++ b/base.tla
+@@ -578,7 +578,7 @@
+            IN [r EXCEPT !.config=cfg, !.prs=[n \in members |-> changed[n]]]
+     IN IF a.fatal#"" \/ r.role#"Leader" \/ ~Promotable(a) \/ cfg.voters={} THEN a ELSE
+        LET b==MaybeCommit(a)
+-           c==IF b.commit>a.commit THEN BcastAppend(b) ELSE b
++           c==b
+        IN IF c.fatal#"" THEN c ELSE IF c.transfer#0 /\ c.transfer\notin members THEN [c EXCEPT !.transfer=0] ELSE c
+
+ (***************************************************************************

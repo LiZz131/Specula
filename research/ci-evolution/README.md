@@ -1,6 +1,33 @@
-# Specula-CI research prototypes
+# Incremental modeling prototypes
 
-Prototypes for #188 §3. This branch is not merged into main.
+Use the `ci-development` branch for these research prototypes. Start with the question you need to answer. Each entry links to the implementation, an evaluation procedure and the available results.
+
+| Question | Entry point | What to inspect |
+|---|---|---|
+| Which actions and stored facts does a code change affect? | [Scope V5](model-update/scope/) | A single update prompt with boundary checks and worked examples |
+| How can a reviewer check an edit against a plan fixed in advance? | [Delta contract v5.3](model-update/delta-contract/) | Separate planning, editing, audit and repair prompts |
+| When does an old assumption first need to hold? | [Assumption maintenance](assumption-maintenance/) | Source evidence and a worked OpenRaft example |
+| Which guarantees should change? | [Invariant evolution](invariant-evolution/) | First-pass property decisions and a separate review of individual clauses |
+| Does one model step match the code? | [Action testing](action-testing/) | Go and TLC adapters, paired observations and 13 model mutations |
+| Do the checking configurations exercise changed actions with related properties enabled? | [Update coverage](update-coverage/) | Coverage matrix and configuration gaps |
+| Can a recorded execution reach a useful starting state? | [Prefix branching](prefix-branch/) | Replay a prefix and explore alternative continuations |
+| Can omitted actions affect an update property? | [Environment summary](env-update/) | Generate and check an `EnvUpdate` relation |
+
+## Try a local check
+
+From the repository root, run the following with Python 3 and Git. The first command checks the comparator. The second applies each mutation to a temporary copy of the archived V02 model and summarizes the recorded detections.
+
+```sh
+cd research/ci-evolution
+python3 etcd-v0-v3/agent-runs/action-framework-final/out/framework/test_runner.py
+python3 action-testing/mutation-evaluation/check.py
+```
+
+For a new update, start with the prior specification, the two source revisions and the intended abstraction boundary. Give each method a fresh copy. Keep reviewer notes, recorded results and comparison criteria outside the editing workspace. The examples below use different inputs and scoring rules. The full model-update corpus and some recorded traces are external to this branch.
+
+## Earlier studies and storage
+
+See [issue #188, section 3](https://github.com/specular-org/Specular/issues/188) for the research questions.
 
 `etcd-v0-v3/` includes the experiment results: reports, per-run summaries and verdicts, comparison results, invariant decisions and scores, the bug-A reproduction, and TLC logs. Omitted: build caches, TLC state directories, per-test raw outputs (aggregated in each `comparison.json`), copied inputs and spec suites, input traces, and agent transcripts. TLC logs keep the statistics and the counterexample action sequence but not the per-state dumps; `events.json`/`summary.json` next to each log hold the condensed counterexample, and rerunning the command in `run.json`/`receipt.json` regenerates the full dump. `blind-incremental-bugs/` has no run outputs; its `blind-incremental-v0/` holds the V0 suites verbatim, since they are the prior input of `inv-e2e/`.
 
@@ -19,4 +46,4 @@ Prototypes for #188 §3. This branch is not merged into main.
 - `inv-e2e/`: end-to-end blind test of the §3.2 invariant evidence in the full incremental workflow (v0 base skill, v1 divergence evidence, v2 plus the requirement-evidence ledger); epoch 1 is 7 cases × 3 arms, ungraded; its analysis of misses and invariant-evolution quality is in `inv-e2e/analysis/epoch-1/`.
 - `blind-incremental-bugs/`: blind study of historical bug-introducing updates (§2.2): protocol, neutral cohort, runner tools.
 
-Scripts still use the original absolute paths.
+Some archived scripts still use the original absolute paths.

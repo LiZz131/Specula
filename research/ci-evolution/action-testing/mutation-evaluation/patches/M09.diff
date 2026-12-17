@@ -1,0 +1,11 @@
+--- a/base.tla
++++ b/base.tla
+@@ -479,7 +479,7 @@
+     IF m.term>r.term /\ m.type\in {"MsgVote","MsgPreVote"} /\
+        ~m.forced /\ r.checkQuorum /\ r.lead#0 /\ r.elapsed<ElectionTick THEN r
+     ELSE IF m.term#0 /\ m.term<r.term THEN
+-        IF (r.checkQuorum \/ r.preVote) /\ m.type\in {"MsgHeartbeat","MsgApp"}
++        IF r.checkQuorum /\ m.type\in {"MsgHeartbeat","MsgApp"}
+         THEN Send(r,Message("MsgAppResp",r.id,m.from,r.term))
+         ELSE IF m.type="MsgPreVote" THEN
+              Send(r,[Message("MsgPreVoteResp",r.id,m.from,r.term) EXCEPT !.reject=TRUE]) ELSE r

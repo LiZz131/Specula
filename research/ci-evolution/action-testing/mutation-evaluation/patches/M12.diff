@@ -1,0 +1,11 @@
+--- a/base.tla
++++ b/base.tla
+@@ -842,7 +842,7 @@
+ \* node.go:339-351: proposal channel re-enables on a later leader change, even
+ \* after a removal callback disabled it. This wrapper-local state is observable.
+ WrapperLoop(r) == IF r.id\in RawNodes THEN r ELSE
+-    [r EXCEPT !.propcEnabled=IF r.nodeLead#r.lead THEN r.lead#0 ELSE @, !.nodeLead=r.lead]
++    [r EXCEPT !.propcEnabled=r.lead#0, !.nodeLead=r.lead]
+ Live(n) == raft[n].alive /\ raft[n].fatal=""
+ \* CommittedHistory records overwritten commitments within a live incarnation.
+ SetCore(n,a,event) ==

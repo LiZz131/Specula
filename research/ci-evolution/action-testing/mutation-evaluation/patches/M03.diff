@@ -1,0 +1,11 @@
+--- a/base.tla
++++ b/base.tla
+@@ -1108,7 +1108,7 @@
+         stable==b.entries# <<>> /\ last.index>=b1.uoff /\ last.index<=Last(b1) /\
+                  Term(b1,last.index)=last.term
+     IN [b1 EXCEPT
+-        !.quota=Max(0,@-Weight(b.committed)),
++        !.quota=Max(0,@-Weight(b.entries)),
+         !.unstable=IF stable THEN Suffix(@,last.index+2-r.uoff) ELSE @,
+         !.uoff=IF stable THEN last.index+1 ELSE @,
+         !.usnap=IF b.snapshot.index>0 /\ r.usnap.index=b.snapshot.index THEN EmptySnapshot ELSE @,

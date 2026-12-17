@@ -1,0 +1,11 @@
+--- a/base.tla
++++ b/base.tla
+@@ -516,7 +516,7 @@
+            LET a==[cfg EXCEPT !.voters=@\{ch.target},
+                               !.learners=@\{ch.target}, !.learnersNext=@\{ch.target}]
+            IN IF ch.target\in cfg.outgoing
+-              THEN [a EXCEPT !.learnersNext=@\cup {ch.target}]
++              THEN a
+               ELSE [a EXCEPT !.learners=@\cup {ch.target}]
+       [] ch.kind="Remove" ->
+            [cfg EXCEPT !.voters=@\{ch.target},

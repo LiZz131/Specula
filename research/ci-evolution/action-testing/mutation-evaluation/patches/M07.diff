@@ -1,0 +1,11 @@
+--- a/base.tla
++++ b/base.tla
+@@ -175,7 +175,7 @@
+ \* raft.go:565-594; reset leaves log, readStates, outgoing messages intact.
+ Reset(r,t,timeout) == [r EXCEPT
+     !.term=t, !.vote=IF t#r.term THEN 0 ELSE @, !.lead=0,
+-    !.elapsed=0, !.heartbeat=0, !.timeout=timeout, !.transfer=0,
++    !.elapsed=0, !.heartbeat=0, !.timeout=timeout,
+     !.yes={}, !.no={}, !.pendingConf=0, !.quota=0, !.readQueue= <<>>,
+     !.prs=[n \in Members(r) |-> Progress(IF n=r.id THEN Last(r) ELSE 0,Last(r)+1,FALSE)]]
+ BecomeFollower(r,t,leader,timeout) ==

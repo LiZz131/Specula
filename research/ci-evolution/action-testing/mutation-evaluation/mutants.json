@@ -1,0 +1,132 @@
+[
+  {
+    "id": "M01",
+    "category": "weakened guard",
+    "action": "StepLeaderProposal/RewriteConf",
+    "v03": "touched (V03 rewrites this admission gate)",
+    "desc": "Pending-conf admission gate applies only to legacy ConfChange kinds; a second ConfChangeV2 proposed while one is pending is admitted instead of being rewritten to an empty Normal entry.",
+    "old": "    ELSE IF r.pendingConf>r.applied THEN\n        RewriteConf(",
+    "new": "    ELSE IF r.pendingConf>r.applied /\\ es[k].kind\\in LegacyConfKinds THEN\n        RewriteConf(",
+    "line": 339
+  },
+  {
+    "id": "M02",
+    "category": "strengthened guard",
+    "action": "StepHup (campaign config scan)",
+    "v03": "interacts (V03 campaign change; bug-A mechanism)",
+    "desc": "Hup refuses to campaign while any ConfChange (including V2) is committed-but-unapplied; code only scans legacy ConfChange entries.",
+    "old": "Hist(r)[k].kind\\in LegacyConfKinds THEN r",
+    "new": "Hist(r)[k].kind\\in ConfKinds THEN r",
+    "line": 267
+  },
+  {
+    "id": "M03",
+    "category": "wrong variable update",
+    "action": "AdvanceCore (uncommitted-size quota release)",
+    "v03": "touched (V03 moves quota release)",
+    "desc": "Advance releases the uncommitted-size quota by the weight of the persisted (unstable) entries of the Ready instead of the committed entries.",
+    "old": "!.quota=Max(0,@-Weight(b.committed)),",
+    "new": "!.quota=Max(0,@-Weight(b.entries)),",
+    "line": 1111
+  },
+  {
+    "id": "M04",
+    "category": "missing message",
+    "action": "ApplyConfCore (leader commit after conf change)",
+    "v03": "touched (V03 replaces this branch with ProbeConfig)",
+    "desc": "When applying a configuration change lets the leader advance its commit index, the model no longer broadcasts MsgApp to followers.",
+    "old": "           c==IF b.commit>a.commit THEN BcastAppend(b) ELSE b\n",
+    "new": "           c==b\n",
+    "line": 581
+  },
+  {
+    "id": "M05",
+    "category": "extra message",
+    "action": "CampaignElection (vote requests)",
+    "v03": "interacts (V03 campaign change)",
+    "desc": "A candidate also sends MsgVote to learners (Members instead of VoterIDs).",
+    "old": "       ELSE BroadcastVotes(a,VoterIDs(a.config)\\{a.id},FALSE,forced)",
+    "new": "       ELSE BroadcastVotes(a,Members(a)\\{a.id},FALSE,forced)",
+    "line": 256
+  },
+  {
+    "id": "M06",
+    "category": "off-by-one (index)",
+    "action": "Restore (snapshot restore Progress init)",
+    "v03": "touched (V03 changes exactly this Next init)",
+    "desc": "After restoring a snapshot, every Progress gets Next=index instead of index+1 (V03 semantics leaked into V02 model).",
+    "old": "Progress(IF n=r.id THEN s.index ELSE 0,s.index+1,TRUE)]]\nHandleSnapshot",
+    "new": "Progress(IF n=r.id THEN s.index ELSE 0,s.index,TRUE)]]\nHandleSnapshot",
+    "line": 329
+  },
+  {
+    "id": "M07",
+    "category": "missed reset (term change)",
+    "action": "Reset (becomeFollower/Candidate/Leader)",
+    "v03": "interacts (V03 abortLeaderTransfer / transfer abort on conf change)",
+    "desc": "Reset no longer clears the leader-transfer target, so a pending transfer survives a term change / role change.",
+    "old": "!.timeout=timeout, !.transfer=0,\n",
+    "new": "!.timeout=timeout,\n",
+    "line": 178
+  },
+  {
+    "id": "M08",
+    "category": "duplicate message handling",
+    "action": "StepCandidate (vote responses)",
+    "v03": "interacts (campaign path)",
+    "desc": "Duplicate-vote filter only ignores repeat responses from nodes already counted as granting; a node that rejected and later grants is counted in both yes and no.",
+    "old": "LET a==IF m.from\\in r.yes\\cup r.no THEN r",
+    "new": "LET a==IF m.from\\in r.yes THEN r",
+    "line": 449
+  },
+  {
+    "id": "M09",
+    "category": "stale message handling",
+    "action": "Step (lower-term MsgApp/MsgHeartbeat)",
+    "v03": "unrelated",
+    "desc": "A lower-term MsgApp/MsgHeartbeat is answered with a MsgAppResp only under CheckQuorum, not under PreVote.",
+    "old": "IF (r.checkQuorum \\/ r.preVote) /\\ m.type\\in {\"MsgHeartbeat\",\"MsgApp\"}",
+    "new": "IF r.checkQuorum /\\ m.type\\in {\"MsgHeartbeat\",\"MsgApp\"}",
+    "line": 482
+  },
+  {
+    "id": "M10",
+    "category": "abstraction: state dropped",
+    "action": "ApplySingle AddLearner (staged learnersNext)",
+    "v03": "interacts (joint config / auto-leave path)",
+    "desc": "Model does not track staged learners: demoting an outgoing voter to learner just drops it, so \"staged learner (becomes learner on leave)\" and \"removed\" are the same model state.",
+    "old": "              THEN [a EXCEPT !.learnersNext=@\\cup {ch.target}]",
+    "new": "              THEN a",
+    "line": 519
+  },
+  {
+    "id": "M11",
+    "category": "abstraction: states merged",
+    "action": "MaybeSendAppend (Progress Snapshot state)",
+    "v03": "interacts (V03 initProgress / ProbeConfig)",
+    "desc": "Progress Snapshot state merged into Probe: sending a snapshot leaves the peer in (unpaused) Probe with pending=index, so \"snapshot in flight\" and \"probing\" are indistinguishable.",
+    "old": "Send([r EXCEPT !.prs[to]=[ResetProgress(p,\"Snapshot\") EXCEPT",
+    "new": "Send([r EXCEPT !.prs[to]=[ResetProgress(p,\"Probe\") EXCEPT",
+    "line": 217
+  },
+  {
+    "id": "M12",
+    "category": "abstraction: state merged",
+    "action": "WrapperLoop (Node propc channel state)",
+    "v03": "touched (V03 changes the removal-callback propc rule)",
+    "desc": "Node proposal-channel enablement is derived from lead#0 on every loop instead of being separate state; \"removed itself, proposals disabled\" and \"has leader\" collapse.",
+    "old": "!.propcEnabled=IF r.nodeLead#r.lead THEN r.lead#0 ELSE @,",
+    "new": "!.propcEnabled=r.lead#0,",
+    "line": 845
+  },
+  {
+    "id": "M13",
+    "category": "abstraction: state dropped",
+    "action": "StepCandidate (vote rejections)",
+    "v03": "interacts (campaign path)",
+    "desc": "Model does not track rejections (only granted votes); a lost election and an undecided one are the same model state, so a candidate never steps down on a lost vote.",
+    "old": "ELSE IF m.reject THEN [r EXCEPT !.no=@\\cup {m.from}]",
+    "new": "ELSE IF m.reject THEN r",
+    "line": 450
+  }
+]

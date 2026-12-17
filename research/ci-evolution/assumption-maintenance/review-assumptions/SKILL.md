@@ -1,0 +1,8 @@
+---
+name: review-assumptions
+description: Recheck assumptions behind TLA+ safety properties when reviewing a software update. Use with the previous specification and available source evidence, with or without prior maintenance notes.
+---
+
+Apply the old reasoning to this revision. For each relevant prior premise, identify which guarantee depends on it and why the old check was sufficient. If no note is given, infer the premise from the prior model and its supporting material. Test whether the change preserves that premise. Consider a permitted history and the nearest history violating the intended condition. If the existing checks accept both, add the missing distinction and ensure your predicate accepts the permitted one. A premise to be verified must not be assumed true or used to exclude the very behavior being checked. In the short comment for each new check, name the premise it protects.
+
+Use a maintenance note as a lead. Follow its references back to the original evidence. For each fact in question, find the code that relies on it, including ordinary callers outside the changed path. Read their entry conditions, assertions and documented obligations. Determine the earliest point at which the condition is actually required. If a later visible outcome can be skipped, test whether the obligation already applies without that outcome. Compare this with the exact antecedent of the proposed formula. Keep a check at its justified scope. Where the observation is unavailable or the sources conflict, say so in a comment instead of inventing a stronger rule. Identify the source of the decisive condition in the comment.

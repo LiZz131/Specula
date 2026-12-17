@@ -1,0 +1,11 @@
+--- a/base.tla
++++ b/base.tla
+@@ -214,7 +214,7 @@
+            IF ~p.active \/ (r.usnap.index=0 /\ ~r.snapAvailable) THEN r
+            ELSE LET snap==IF r.usnap.index>0 THEN r.usnap ELSE r.store.snapshot IN
+                 IF snap.index=0 THEN Fatal(r,"need non-empty snapshot") ELSE
+-                Send([r EXCEPT !.prs[to]=[ResetProgress(p,"Snapshot") EXCEPT !.pending=snap.index]],
++                Send([r EXCEPT !.prs[to]=[ResetProgress(p,"Probe") EXCEPT !.pending=snap.index]],
+                      [Message("MsgSnap",r.id,to,r.term) EXCEPT !.snapshot=snap])
+        ELSE IF p.next>Last(r)+1 THEN Fatal(r,"append next out of bounds")
+        ELSE LET p2==IF es= <<>> THEN p

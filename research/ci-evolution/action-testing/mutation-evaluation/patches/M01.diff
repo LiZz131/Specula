@@ -1,0 +1,11 @@
+--- a/base.tla
++++ b/base.tla
+@@ -336,7 +336,7 @@
+ RECURSIVE RewriteConf(_,_,_)
+ RewriteConf(r,es,k) == IF k>Len(es) THEN [state |-> r, entries |-> es] ELSE
+     IF es[k].kind\notin ConfKinds THEN RewriteConf(r,es,k+1)
+-    ELSE IF r.pendingConf>r.applied THEN
++    ELSE IF r.pendingConf>r.applied /\ es[k].kind\in LegacyConfKinds THEN
+         RewriteConf(r,[es EXCEPT ![k]=Entry(0,0,"Normal",0,0,0,EmptyEncoded)],k+1)
+     ELSE RewriteConf([r EXCEPT !.pendingConf=Last(r)+k],es,k+1)
+ \* raft.go:962-994; preserve admission, rewrite, quota drop as observations.

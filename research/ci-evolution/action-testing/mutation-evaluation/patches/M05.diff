@@ -1,0 +1,11 @@
+--- a/base.tla
++++ b/base.tla
+@@ -253,7 +253,7 @@
+     LET a==[Reset(r,r.term+1,timeout) EXCEPT !.role="Candidate", !.vote=r.id, !.yes={r.id},
+              !.campaigns=@ \cup {[node |-> r.id, learner |-> r.id\in r.config.learners]}]
+     IN IF JointWon(a.config,a.yes) THEN BecomeLeader(a,timeout)
+-       ELSE BroadcastVotes(a,VoterIDs(a.config)\{a.id},FALSE,forced)
++       ELSE BroadcastVotes(a,Members(a)\{a.id},FALSE,forced)
+ CampaignPreElection(r,timeout) ==
+     IF r.role="Leader" THEN Fatal(r,"leader to pre-candidate") ELSE
+     LET a==[r EXCEPT !.role="PreCandidate", !.lead=0, !.yes={r.id}, !.no={},

@@ -1,0 +1,11 @@
+--- a/base.tla
++++ b/base.tla
+@@ -326,7 +326,7 @@
+            !.config=cfg, !.cfgHist=s.hist,
+            !.yes={}, !.no={},
+            !.prs=[n \in VoterIDs(cfg)\cup cfg.learners |->
+-                     Progress(IF n=r.id THEN s.index ELSE 0,s.index+1,TRUE)]]
++                     Progress(IF n=r.id THEN s.index ELSE 0,s.index,TRUE)]]
+ HandleSnapshot(r,m,timeout) == LET a==Restore(r,m.snapshot,timeout) IN
+     Send(a,[Message("MsgAppResp",r.id,m.from,a.term) EXCEPT
+             !.index=IF a.usnap=m.snapshot /\ m.snapshot.index>r.commit THEN Last(a) ELSE a.commit,
