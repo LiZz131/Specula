@@ -936,6 +936,7 @@ class TestManagedSupervisor(ResourceCase):
         self.assertEqual(owner.wait(timeout=2), -signal.SIGTERM)
 
     @pytest.mark.linux_only("signals through a pidfd")
+    @unittest.skipUnless(hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"), "requires pidfd")
     def test_bound_pidfd_does_not_signal_a_replacement(self) -> None:
         owner = subprocess.Popen(["sleep", "60"])
         self.addCleanup(owner.wait)
