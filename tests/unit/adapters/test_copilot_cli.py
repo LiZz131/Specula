@@ -7,7 +7,6 @@ import sqlite3
 import subprocess
 import sys
 import time
-import unittest
 from pathlib import Path
 
 from .harness import (
@@ -15,6 +14,7 @@ from .harness import (
     REPO_ROOT,
     AdapterCase,
     AdapterRun,
+    failing_sink,
 )
 
 EVENT_STREAM_COMMAND = [
@@ -488,7 +488,45 @@ class CopilotAdapter(AdapterCase):
             },
             run_dir=base,
         )
-        self.assertEqual(result["returncode"], 1, result["stderr"])
+        self.assertEqual(result["returncode"], 79, result["stderr"])
+        self.assertIn("changed session ID", result["stderr"])
+        self.assertEqual(json.loads(state.read_text())["session_id"], original_id)
+
+    def test_session_change_on_resume_stops_the_cli_at_once(self) -> None:
+        base = self.sandbox()
+        state = base / "resume.json"
+        original_id = "55555555-5555-4555-8555-555555555555"
+        changed_id = "66666666-6666-4666-8666-666666666666"
+        state.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "adapter": "copilot-cli",
+                    "session_id": original_id,
+                    "cwd": str(base),
+                    "model": "",
+                    "effort": "",
+                }
+            )
+        )
+        # A new session on the first event, then work that would outlast the test
+        # unless the adapter stops it.
+        started = time.monotonic()
+        result = self.run_adapter(
+            self.CMD,
+            [*self.base_flags(base), f"--resume-state={state}"],
+            fake_name="copilot",
+            fixture_text=json.dumps({"type": "session.start", "data": {"sessionId": changed_id}}) + "\n",
+            env_extra={
+                "ADAPTER_LINGER_SECONDS": "60",
+                "COPILOT_HELP_TEXT": "--autopilot\n--output-format\n--stream\n--session-id\n--resume",
+                "TMPDIR": str(base),
+            },
+            timeout=30,
+            run_dir=base,
+        )
+        self.assertLess(time.monotonic() - started, 20)
+        self.assertEqual(result["returncode"], 79, result["stderr"])
         self.assertIn("changed session ID", result["stderr"])
         self.assertEqual(json.loads(state.read_text())["session_id"], original_id)
 
@@ -1067,13 +1105,13 @@ class CopilotAdapter(AdapterCase):
                     )
                     self.assertEqual(r["returncode"], 9, r["stderr"])
 
-    @unittest.skipUnless(Path("/dev/full").exists(), "requires /dev/full")
     def test_readable_log_failure_keeps_raw_stream_and_fails_adapter(self) -> None:
         for cli_rc, expected in (("0", 1), ("9", 9)):
             with self.subTest(cli_rc=cli_rc):
                 base = self.sandbox()
+                sink, fd = failing_sink(self)
                 log = base / "out.log"
-                log.symlink_to("/dev/full")
+                log.symlink_to(sink)
                 activity = base / "out.activity.jsonl"
                 first = json.dumps({"type": "assistant.message", "data": {"content": "first"}})
                 final = json.dumps({"type": "assistant.message", "data": {"content": "final"}})
@@ -1088,6 +1126,7 @@ class CopilotAdapter(AdapterCase):
                         "COPILOT_HELP_TEXT": "--autopilot\n--output-format\n--stream",
                         "ADAPTER_EXIT_CODE": cli_rc,
                     },
+                    pass_fds=(fd,),
                 )
                 self.assertEqual(r["returncode"], expected, r["stderr"])
                 self.assertIn("readable log", r["stderr"])
