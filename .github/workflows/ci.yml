@@ -85,6 +85,14 @@ jobs:
       # Single source of truth for deps: the dev extra in pyproject.toml.
       - name: Install deps
         run: uv sync --locked --extra dev
+      # lib/ is not in the repository; without these jars the TLC and SANY tests skip.
+      # Same URLs as scripts/infra/setup.sh: keep them in sync.
+      - name: Download the TLA+ tools
+        run: |
+          mkdir -p lib
+          curl -fsSL --retry 3 -o lib/tla2tools.jar https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+          curl -fsSL --retry 3 -o lib/CommunityModules-deps.jar https://github.com/tlaplus/CommunityModules/releases/download/202505152026/CommunityModules-deps.jar
+          /usr/bin/java -cp lib/tla2tools.jar tla2sany.SANY -help > /dev/null
       - name: Lite shared resources match their source files
         run: uv run python scripts/infra/bundle_lite.py --check
       - name: inv_checking_tool tests
@@ -120,6 +128,14 @@ jobs:
       # Single source of truth for deps: the dev extra in pyproject.toml.
       - name: Install deps
         run: uv sync --locked --extra dev
+      # lib/ is not in the repository; without these jars the TLC and SANY tests skip.
+      # Same URLs as scripts/infra/setup.sh: keep them in sync.
+      - name: Download the TLA+ tools
+        run: |
+          mkdir -p lib
+          curl -fsSL --retry 3 -o lib/tla2tools.jar https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+          curl -fsSL --retry 3 -o lib/CommunityModules-deps.jar https://github.com/tlaplus/CommunityModules/releases/download/202505152026/CommunityModules-deps.jar
+          /usr/bin/java -cp lib/tla2tools.jar tla2sany.SANY -help > /dev/null
       - name: Lite shared resources match their source files
         run: uv run python scripts/infra/bundle_lite.py --check
       - name: inv_checking_tool tests
