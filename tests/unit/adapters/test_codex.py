@@ -14,6 +14,7 @@ from .harness import (
     CODEX_SH,
     AdapterCase,
     AdapterRun,
+    failing_sink,
 )
 
 
@@ -1578,13 +1579,13 @@ class CodexAdapter(AdapterCase):
                 self.assertEqual(r["returncode"], expected, r["stderr"])
                 self.assertEqual(activity.read_text(), fixture)
 
-    @unittest.skipUnless(Path("/dev/full").exists(), "requires /dev/full")
     def test_readable_log_failure_keeps_raw_stream_and_fails_adapter(self) -> None:
         for cli_rc, expected in (("0", 1), ("9", 9)):
             with self.subTest(cli_rc=cli_rc):
                 base = self.sandbox()
+                sink, fd = failing_sink(self)
                 log = base / "out.log"
-                log.symlink_to("/dev/full")
+                log.symlink_to(sink)
                 activity = base / "out.activity.jsonl"
                 first = json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "first"}})
                 final = json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "final"}})
@@ -1595,6 +1596,7 @@ class CodexAdapter(AdapterCase):
                     fake_name="codex",
                     fixture_text=fixture,
                     env_extra={"SPECULAR_ACTIVITY_LOG": str(activity), "ADAPTER_EXIT_CODE": cli_rc},
+                    pass_fds=(fd,),
                 )
                 self.assertEqual(r["returncode"], expected, r["stderr"])
                 self.assertIn("readable log", r["stderr"])
