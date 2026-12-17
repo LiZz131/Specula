@@ -1,0 +1,62 @@
+# Two-round model updates
+
+Run one behavior editor followed by an independent property reviewer on a single update. Python prepares the workspaces, loads the selected skills and runs optional checks. Neither round starts another session.
+
+| Round | Default skills | Writes |
+|---|---|---|
+| 1 · [Model](model.md) | [Scope](../model-update/scope/tla-update-scope/SKILL.md), [assumptions](../assumption-maintenance/review-assumptions/SKILL.md) | A revised `spec/` and short `assumptions.md` |
+| 2 · [Properties](properties.md) | [Property maintenance](../invariant-evolution/property-maintenance/SKILL.md), [clause review](../invariant-evolution/review-property/SKILL.md) | Changes to `spec/Update.tla` and `spec/Update*.cfg` when needed |
+
+Both sessions get the same old specification and source revisions. Round 2 also receives a copy of the proposed model and its assumptions. The runner keeps the first report and conversation out of that handoff. It rejects edits to protected files after each turn. The workspaces share a host and do not provide read isolation.
+
+## Start
+
+Use Python 3.10+ and a signed-in Codex CLI supporting `exec --json` and `exec resume`. Run from `research/ci-evolution/workflow`. Use a self-contained case directory without symlinks.
+
+```text
+case/
+  old-source/
+  new-source/
+  spec/base.tla      plus any wrappers and configurations
+  model-scope.md
+  update.patch       optional
+  assumptions.md     optional prior notes
+```
+
+```sh
+python3 run.py start /path/to/case /path/to/new-run
+```
+
+Choose a fresh output directory outside the case. Add `--model NAME` to select a model for both rounds. Set `TLA2TOOLS` to an absolute path to `tla2tools.jar` before starting to parse `base.tla` and any `Update.tla` with SANY.
+
+Read `model.md` and `properties.md` in the run directory. The combined candidate is in **`properties/spec/`**. For the next update, copy that suite and `properties/assumptions.md` into the next input case. Review unresolved items first.
+
+The run directory also holds the exact prompts, session IDs, command events and check logs. Keep it private. Exit 0 means the workflow completed. It makes no claim of model equivalence. Exit 2 on a completed run with `needs_review` indicates a failed check or an explicit request for model review. Inspect `run.json` and the corresponding log.
+
+## Swap components
+
+Copy [default.json](default.json) beside it and pass `--config experiment.json`. Replace a skill path to try a different method, or remove it to disable that guidance. Paths are relative to the configuration file. An empty list keeps the role instructions alone. The model role allows evidence-backed repairs and abstraction changes even when a historical skill assumes a fixed boundary.
+
+To add a tool, put an argument list under `checks`. For example, on a suite that defines `AffectedActions` and has checking configurations, use this entry for [update coverage](../update-coverage/).
+
+```json
+{
+  "coverage": ["python3", "{research}/update-coverage/check.py", "{spec}",
+               "--seconds", "10", "--retry-seconds", "0", "--out", "{out}"]
+}
+```
+
+Use a trusted configuration. Each command runs directly in the final spec directory. The runner expands `{research}` to this research tree, `{spec}` to the candidate directory and `{out}` to a fresh path for the tool. A nonzero exit requests review. Inspect the report for coverage gaps even when the command succeeds.
+
+## Repair
+
+Use the original machine and account. Supply the specific evidence and select the owner.
+
+```sh
+python3 run.py repair /path/to/new-run properties "Check whether a retry inherits an old acknowledgement."
+python3 run.py repair /path/to/new-run model "The current state merges two request identities. Separate them."
+```
+
+A property repair resumes only round 2. A model repair resumes round 1, archives the previous candidate in `previous-spec-*/` and resumes round 2 on the revised model. Both paths rerun the checks. Feedback is manual so a counterexample can be investigated before a property changes.
+
+Run `python3 test_run.py` for offline tests. Project-specific action and trace adapters, automatic assumption discovery, and automatic routing of counterexamples remain TODOs. The [contract experiment](../model-update/delta-contract/) uses a separate multi-step protocol.

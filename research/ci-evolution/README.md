@@ -2,6 +2,8 @@
 
 Use the `ci-development` branch for these research prototypes. Start with the question you need to answer. Each entry links to the implementation, an evaluation procedure and the available results.
 
+To apply the skills to one update, start with the [two-round workflow](workflow/). It runs the model editor and the property reviewer in separate sessions and accepts optional validation commands.
+
 | Question | Entry point | What to inspect |
 |---|---|---|
 | Which actions and stored facts does a code change affect? | [Scope V5](model-update/scope/) | A single update prompt with boundary checks and worked examples |
