@@ -148,4 +148,18 @@ if [ "$INSTALL_LINUX_GPU_RUNNER" = true ] && { [ "$PLATFORM" = "x86_64-linux" ] 
     fi
 fi
 
-echo "Installed: $("${DEST_DIR}/irontla" -version 2>&1 | head -n 1 || echo "${DEST_DIR}/irontla")"
+VERSION_OUT=""
+STATUS=0
+VERSION_OUT="$("${DEST_DIR}/irontla" -version 2>&1)" || STATUS=$?
+if [ "$STATUS" -ne 0 ]; then
+    rm -f "${DEST_DIR}/irontla"
+    echo "Error: installed irontla binary failed self-check (-version exited with status ${STATUS})." >&2
+    if [ -n "$VERSION_OUT" ]; then
+        echo "$VERSION_OUT" | head -n 5 >&2
+    fi
+    if [ "$STATUS" -eq 132 ]; then
+        echo "Hint: exit 132 (SIGILL) usually means this CPU lacks instructions required by the release binary (e.g. AVX2/x86-64-v3)." >&2
+    fi
+    exit 1
+fi
+echo "Installed: $(printf '%s\n' "$VERSION_OUT" | head -n 1)"

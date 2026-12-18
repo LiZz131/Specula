@@ -157,6 +157,98 @@ class TestIronTLAValidateAndInstaller(unittest.TestCase):
         self.assertEqual(res.returncode, 0)
         self.assertIn("IRONTLA_VERSION", res.stdout)
 
+    def test_tlc_tasks_forwards_irontla_env_vars(self) -> None:
+        import json
+        import sys
+
+        sys.path.insert(0, str(REPO_ROOT / "src"))
+        from specular import tlc_tasks
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_root = tmp_path / "root"
+            fake_py = fake_root / "tools/tlc_tools/.venv/bin/python"
+            fake_py.parent.mkdir(parents=True)
+            fake_py.write_text("")
+            env = {
+                "SPECULAR_WORK_DIR": str(tmp_path / "work"),
+                "SPECULAR_TLC_BACKEND": "irontla",
+                "SPECULAR_IRONTLA_BIN": "/opt/bin/irontla",
+                "SPECULAR_IRONTLA_GPU": "off",
+                "SPECULAR_IRONTLA_FLAGS": "--compact",
+                "UNRELATED_SECRET": "do-not-forward",
+            }
+            tlc_tasks.prepare_environment(env, tmp_path / "agent.log", fake_root)
+            saved = json.loads(Path(env["SPECULAR_TLC_TOOL_CONFIG"]).read_text())["mcpServers"]["specular_tlc"]["env"]
+            self.assertEqual(saved["SPECULAR_TLC_BACKEND"], "irontla")
+            self.assertEqual(saved["SPECULAR_IRONTLA_BIN"], "/opt/bin/irontla")
+            self.assertEqual(saved["SPECULAR_IRONTLA_GPU"], "off")
+            self.assertEqual(saved["SPECULAR_IRONTLA_FLAGS"], "--compact")
+            self.assertNotIn("UNRELATED_SECRET", saved)
+
+    def test_installer_fails_loudly_on_sigill_self_check(self) -> None:
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            srv_dir = tmp_path / "release"
+            srv_dir.mkdir()
+            fake_bin = srv_dir / "irontla-v1.0.1-arm64-darwin"
+            fake_bin.write_text("#!/bin/sh\nexit 132\n")
+            fake_bin.chmod(0o755)
+            sha = hashlib.sha256(fake_bin.read_bytes()).hexdigest()
+            (srv_dir / "SHA256SUMS.txt").write_text(f"{sha}  {fake_bin.name}\n")
+
+            fake_curl = tmp_path / "curl"
+            fake_curl.write_text(
+                "#!/bin/sh\n"
+                'out=""\n'
+                'url=""\n'
+                'while [ $# -gt 0 ]; do\n'
+                '  case "$1" in\n'
+                '    -o) out="$2"; shift 2 ;;\n'
+                '    -*) shift ;;\n'
+                '    *) url="$1"; shift ;;\n'
+                '  esac\n'
+                'done\n'
+                'cp "' + str(srv_dir) + '/$(basename "$url")" "$out"\n'
+            )
+            fake_curl.chmod(0o755)
+
+            dest = tmp_path / "dest"
+            env = os.environ.copy()
+            env["PATH"] = f"{tmp_path}:{env['PATH']}"
+            env["IRONTLA_VERSION"] = "v1.0.1"
+            env["IRONTLA_DEST"] = str(dest)
+            env["IRONTLA_INSTALL_GPU_RUNNER"] = "0"
+            if os.uname().sysname == "Darwin" and os.uname().machine == "arm64":
+                res = subprocess.run(["bash", str(INSTALL_SCRIPT)], env=env, capture_output=True, text=True, timeout=10, check=False)
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("132", res.stderr)
+                self.assertFalse((dest / "irontla").exists())
+
+    def test_backend_script_implements_shared_runner_interface(self) -> None:
+        backend_script = REPO_ROOT / "scripts/tlc/backends/irontla.sh"
+        self.assertTrue(backend_script.is_file())
+        cmd = (
+            f'source "{backend_script}" && '
+            'prepare_native() { CHECKER_CMD=("native-irontla" "$@"); } && '
+            'SPECULAR_IRONTLA_GPU=off CHECKPOINT_MINUTES=0 SIMULATE_MODE=false '
+            'prepare_backend && printf "%s\\n" "${CHECKER_CMD[@]}"'
+        )
+        res = subprocess.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=5, check=False)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(res.stdout.splitlines(), ["native-irontla", "--no-gpu"])
+
+        bad_cmd = (
+            f'source "{backend_script}" && '
+            'prepare_native() { CHECKER_CMD=("native-irontla" "$@"); } && '
+            'JSON_DUMPTRACE=trace.json prepare_backend'
+        )
+        bad_res = subprocess.run(["bash", "-c", bad_cmd], capture_output=True, text=True, timeout=5, check=False)
+        self.assertNotEqual(bad_res.returncode, 0)
+        self.assertIn("-dumptrace", bad_res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
