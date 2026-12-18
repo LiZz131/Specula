@@ -7,7 +7,7 @@ Use [review-property](review-property/SKILL.md) separately on a proposed clause.
 ## Compare first-pass decisions
 
 1. Place the old specification in `old/spec/`, the source revisions in `old/source/` and `new/source/`, and their diff in `update.patch`. Set aside the scoring criteria and old decisions.
-2. In [task.txt](task.txt), replace `{{SKILL}}` with the body of the first-pass skill, excluding the YAML header. For the baseline use only the material before the heading `Derive each obligation independently`. Use a fresh workspace for each decision.
+2. In [task.txt](task.txt), replace `{{SKILL}}` with the body of the first-pass skill, excluding the YAML header and the later section headed `Model repairs in the two-round workflow`. For the baseline use only the material before the heading `Derive each obligation independently`. Use a fresh workspace for each decision.
 3. Score each previously selected obligation independently. Require an explicit predicate or checkable condition. Count a case as complete when every selected obligation passes. Keep subsequent review separate from this score.
 
 | Updates | Baseline | V4 |

@@ -5,7 +5,7 @@ Run one behavior editor followed by an independent property reviewer on a single
 | Round | Default skills | Writes |
 |---|---|---|
 | 1 · [Model](model.md) | [Scope](../model-update/scope/tla-update-scope/SKILL.md), [assumptions](../assumption-maintenance/review-assumptions/SKILL.md) | A revised `spec/` and short `assumptions.md` |
-| 2 · [Properties](properties.md) | [Property maintenance](../invariant-evolution/property-maintenance/SKILL.md), [clause review](../invariant-evolution/review-property/SKILL.md) | Changes to `spec/Update.tla` and `spec/Update*.cfg` when needed |
+| 2 · [Properties](properties.md) | [Property maintenance](../invariant-evolution/property-maintenance/SKILL.md), [clause review](../invariant-evolution/review-property/SKILL.md) | Properties in `spec/Update.tla` and `spec/Update*.cfg`, plus justified model repairs in its own copy |
 
 Both sessions get the same old specification and source revisions. Round 2 also receives a copy of the proposed model and its assumptions. The runner keeps the first report and conversation out of that handoff. It rejects edits to protected files after each turn. The workspaces share a host and do not provide read isolation.
 
@@ -32,6 +32,12 @@ Choose a fresh output directory outside the case. Add `--model NAME` to select a
 Read `model.md` and `properties.md` in the run directory. The combined candidate is in **`properties/spec/`**. For the next update, copy that suite and `properties/assumptions.md` into the next input case. Review unresolved items first.
 
 The run directory also holds the exact prompts, session IDs, command events and check logs. Keep it private. Exit 0 means the workflow completed. It makes no claim of model equivalence. Exit 2 on a completed run with `needs_review` indicates a failed check or an explicit request for model review. Inspect `run.json` and the corresponding log.
+
+## Review a model repair
+
+Round 2 may repair top-level `.tla` and `.cfg` files in its copy of `spec/` under the same evidence standard as round 1. The original candidate stays in `model/spec/`. A failed property alone cannot justify a behavior change.
+
+Each property turn that edits the suite produces a separate diff such as `02-properties.diff`. For changes outside `Update.tla` and `Update*.cfg`, the runner also appends the report and diff links to `model-repairs.md`. Missing motivation, problem, evidence, changes or impact triggers `needs_review`. Use `repair … properties` to supply the missing explanation. The runner checks field presence. Reviewers judge the evidence and the actual diff.
 
 ## Swap components
 

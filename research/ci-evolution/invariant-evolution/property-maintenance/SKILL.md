@@ -38,3 +38,13 @@ For each affected row give the contract predicate and a distinguishing example. 
 - For each old clause show what is now allowed and what must still be rejected. Check each whole-value equality and each exception. Preserve untouched data, constrain new data only as promised, and give the replacement for every displaced check.
 
 Prefer these rows over speculative additions. A conflict with the implementation belongs in the evidence column. Keep the independently justified predicate intact.
+
+## Model repairs in the two-round workflow
+
+Use the same fidelity standard in both rounds. A property can reveal a missing
+distinction. For example, a vote count can hide whether a reply belongs to an
+earlier round. Compare two histories and follow the code that consumes the reply.
+When the evidence supports a repair, correct the model and its affected wrappers,
+then recheck both histories. Record the motivating property, problem, evidence,
+changed operators and behavioral impact. A failing check alone cannot justify
+changing the model. Preserve implementation behavior that violates a guarantee.

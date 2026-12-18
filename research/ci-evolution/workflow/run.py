@@ -1,6 +1,8 @@
 """Run two independent editing sessions on copies of an incremental TLA+ case."""
 
 import argparse
+import difflib
+import fnmatch
 import hashlib
 import json
 import os
@@ -10,6 +12,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROLES = ("model", "properties")
+REPAIR_FIELDS = ("Motivation", "Problem", "Evidence", "Changes", "Impact")
 
 
 def save(run, state):
@@ -76,14 +79,59 @@ def protected(work):
             continue
         if work.name == "model" and (path.parts[0] == "spec" or str(path) == "assumptions.md"):
             continue
-        if (
-            work.name == "properties"
-            and path.parent == Path("spec")
-            and (p.name == "Update.tla" or p.match("Update*.cfg"))
-        ):
+        if work.name == "properties" and path.parent == Path("spec") and p.suffix in {".tla", ".cfg"}:
             continue
         result[path] = hashlib.sha256(p.read_bytes()).digest()
     return result
+
+
+def snapshot(work):
+    return {
+        p.name: p.read_bytes()
+        for p in (work / "spec").iterdir()
+        if p.suffix in {".tla", ".cfg"} and p.is_file() and not p.is_symlink()
+    }
+
+
+def record_changes(run, state, turn, before, after):
+    """Keep the per-turn diff outside the editor's workspace, including on a failed turn."""
+    changed = sorted(name for name in before.keys() | after.keys() if before.get(name) != after.get(name))
+    if not changed:
+        return
+    with (run / f"{turn}.diff").open("x") as diff:
+        for name in changed:
+            lines = difflib.unified_diff(
+                before.get(name, b"").decode().splitlines(keepends=True),
+                after.get(name, b"").decode().splitlines(keepends=True),
+                fromfile=f"a/spec/{name}" if name in before else "/dev/null",
+                tofile=f"b/spec/{name}" if name in after else "/dev/null",
+            )
+            for line in lines:
+                diff.write(line if line.endswith("\n") else line + "\n\\ No newline at end of file\n")
+    if any(n != "Update.tla" and not fnmatch.fnmatchcase(n, "Update*.cfg") for n in changed):
+        state.setdefault("pending_repairs", []).append(turn)
+
+
+def record_reason(run, state, turn, report):
+    pending = state.get("pending_repairs", [])
+    if not pending:
+        return
+    fields = {}
+    for line in report.splitlines():
+        key, _, value = line.strip(" -*").partition(":")
+        if value.strip(" *"):
+            fields[key.strip("*")] = value.strip(" *")
+    missing = [key for key in REPAIR_FIELDS if key not in fields]
+    with (run / "model-repairs.md").open("a") as log:
+        log.write(f"## {turn}\n\n")
+        for name in pending:
+            log.write(f"- [{name}.diff]({name}.diff)\n")
+        log.write(f"\n{report}\n\n")
+        if missing:
+            log.write(f"Missing fields — {', '.join(missing)}\n\n")
+            print("Model repair needs review. Missing", ", ".join(missing))
+        else:
+            pending.clear()
 
 
 def edit(run, state, role, feedback=""):
@@ -115,8 +163,16 @@ def edit(run, state, role, feedback=""):
         prompt += "\n\nResume this role. Reread the current files before editing.\n" + feedback
     print(f"{turn} {'resume' if prior else 'start'}", flush=True)
     log = run / f"{turn}.jsonl"
-    with log.open("x") as stream:
-        subprocess.run([*command, "-"], input=prompt, text=True, cwd=work, stdout=stream, check=True)
+    if role == "properties":
+        original = snapshot(work)
+        if state.get("pending_repairs"):
+            prompt += "\nSupply the missing five-line repair record for the previous model changes."
+    try:
+        with log.open("x") as stream:
+            subprocess.run([*command, "-"], input=prompt, text=True, cwd=work, stdout=stream, check=True)
+    finally:
+        if role == "properties":
+            record_changes(run, state, turn, original, snapshot(work))
     sid, report, completed = None, "", False
     with log.open() as stream:
         for line in stream:
@@ -135,6 +191,8 @@ def edit(run, state, role, feedback=""):
         raise ValueError(f"{turn} modified files outside its role")
     if not (work / "spec/base.tla").read_text().strip() or not (work / "assumptions.md").read_text().strip():
         raise ValueError(f"{turn} left an empty model or assumptions file")
+    if role == "properties":
+        record_reason(run, state, turn, report)
     state["sessions"][role] = sid
     (run / f"{role}.md").write_text(report + "\n")
     save(run, state)
@@ -213,6 +271,7 @@ def main(argv=None):
             target = run / "properties/spec"
             if target.exists():
                 target.rename(run / f"previous-spec-{len(state['turns']):02}")
+                state.pop("pending_repairs", None)
             copy_input(run / "model/spec", target)
             copy_input(run / "model/assumptions.md", run / "properties/assumptions.md")
             feedback = "The behavior model was revised. Review the fresh copy and reapply all justified property edits."
@@ -221,7 +280,8 @@ def main(argv=None):
         save(run, state)
         validate(run, state)
         review = (run / "properties.md").read_text().lstrip("#* \n").startswith("NEEDS_MODEL_REVIEW")
-        state["status"] = "needs_review" if review or "failed" in state["checks"].values() else "completed"
+        review = review or state.get("pending_repairs") or "failed" in state["checks"].values()
+        state["status"] = "needs_review" if review else "completed"
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         state["status"] = "failed"
         raise SystemExit(f"{error} (see {run})") from error
