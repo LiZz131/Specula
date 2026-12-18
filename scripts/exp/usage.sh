@@ -24,6 +24,10 @@
 
 set -euo pipefail
 
+if [[ -n "${SPECULAR_PYTHON:-}" ]]; then
+  python3() { "$SPECULAR_PYTHON" -I "$@"; }
+fi
+
 if [[ -n "${CLAUDE_CREDENTIALS:-}" ]]; then
   CREDENTIALS="$CLAUDE_CREDENTIALS"
 elif [[ -n "${CLAUDE_CONFIG_DIR:-}" ]]; then

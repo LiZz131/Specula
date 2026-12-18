@@ -91,6 +91,13 @@ class CliE2E(unittest.TestCase):
         root = Path(d.name).resolve() / "specroot"
         (root / "src").mkdir(parents=True)
         shutil.copytree(REAL_PKG, root / "src" / "specular", ignore=shutil.ignore_patterns("__pycache__"))
+        # The hermetic specroot contains no JVM, Maven build or Python tool
+        # environments. Stub only the component probe, not the run/CI guards.
+        with (root / "src/specular/runtime.py").open("a") as fixture:
+            fixture.write("\nRuntime.inspect = lambda self, *args, **kwargs: {}\n")
+            fixture.write("prerequisites = lambda required: None\n")
+            # These tests replace adapter scripts, not native CLI binaries.
+            fixture.write("check_agents = lambda agents: None\n")
         shutil.copytree(REAL_LAUNCH, root / "scripts" / "launch", ignore=shutil.ignore_patterns("__pycache__"))
         (root / "scripts" / "exp").mkdir(parents=True, exist_ok=True)
         shutil.copy2(REAL_SCHEDULER, root / "scripts" / "exp" / "scheduler.sh")
@@ -512,6 +519,45 @@ class CliE2E(unittest.TestCase):
         self.assertIn("bug_confirmation_turn", phases)
         self.assertIn("bug_classification", phases)
         self.assertEqual(supplied.read_text(), "---- MODULE Model ----\n====\n")
+
+    def test_run_id_retries_blocked_instructions_without_a_phantom_session(self) -> None:
+        root, work = self.specroot(), self.workdir()
+        skill = root / "skills/code_analysis"
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text("---\nname: code-analysis\n---\n")
+        codex = work / "codex"
+        codex.write_text("""#!/bin/sh
+echo '{"installed": []}'
+""")
+        codex.chmod(0o755)
+        adapter = root / "scripts/launch/adapters/codex.sh"
+        adapter.write_text('#!/bin/sh\npwd > "$SPECULAR_WORK_DIR/modeling-brief.md"\n')
+        adapter.chmod(0o755)
+        env = {"CODEX_HOME": str(work), "PATH": f"{work}:{os.environ['PATH']}"}
+        args = ["run", "--run-id=blocked", "--agent=codex", *ALL_PHASE_SKIPS[1:], "--artifact=.", "footest"]
+        config = work / ".codex/config.toml"
+        config.parent.mkdir()
+        other = self.workdir()
+        for settings, error in (
+            ('[[skills.config]]\nname="code-analysis"\nenabled=false', "is disabled"),
+            ("[skills", "Cannot check Codex skill settings"),
+        ):
+            config.write_text(settings)
+            failed = self.run_cli(root, args, work, extra_env=env)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn(error, failed.stdout + failed.stderr)
+            run = self.sole_run_dir(root)
+            self.assertFalse(list((run / ".specular-resume/active").iterdir()))
+        retry_args = ["run", "--run-id=blocked", *ALL_PHASE_SKIPS[1:]]
+        still_blocked = self.run_cli(root, retry_args, other, extra_env=env)
+        self.assertIn("Cannot check Codex skill settings", still_blocked.stdout + still_blocked.stderr)
+        config.unlink()
+        retried = self.run_cli(root, retry_args, other, extra_env=env)
+        self.assertEqual(retried.returncode, 0, retried.stdout + retried.stderr)
+        self.assertEqual((run / "footest/.specular-output/modeling-brief.md").read_text().strip(), str(work.resolve()))
+        finished = self.run_cli(root, args, work, extra_env=env)
+        self.assertNotEqual(finished.returncode, 0)
+        self.assertIn("no unfinished agent conversation", finished.stderr)
 
     def test_run_id_resumes_interrupted_validation_without_phase_skip_flags(self) -> None:
         self._resume_interrupted_validation(enable_reviews=False)
@@ -1079,6 +1125,31 @@ class CliE2E(unittest.TestCase):
         self.assertIn("# beta Results", (work / "beta" / ".specular-output" / "index.md").read_text())
 
     # ── batch (scheduler) dry-run ────────────────────────────────────────────
+    def test_batch_preflight_keeps_single_session_defaults_out_of_phased_jobs(self) -> None:
+        for first, second in (("phased", "single-session"), ("single-session", "phased")):
+            with self.subTest(first=first):
+                root, work = self.specroot(case_dirs=()), self.workdir()
+                queue = work / "mixed.queue"
+                # Only the workers dry-run. The scheduler must check the queue and launch both.
+                with queue.open("w") as stream:
+                    for mode in (first, second):
+                        (root / "case-studies" / mode / "artifact/repo/.git").mkdir(parents=True)
+                        stream.write(f"{mode}|org/repo|Go|ref\t--agent=codex --dry-run --orchestration={mode}\n")
+                result = self.run_cli(
+                    root,
+                    ["batch", "--queue", str(queue), "--workers", "2"],
+                    cwd=work,
+                    stub_sleep=True,
+                    extra_env={"SPECULAR_RULES": "", "SPECULAR_NOTES": ""},
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                for mode in (first, second):
+                    (config,) = (root / "runs").glob(f"*-{mode}/.specular-resume/config.json")
+                    saved = json.loads(config.read_text())["configuration"]
+                    expected = mode == "single-session"
+                    self.assertEqual(saved.get("rules", False), expected)
+                    self.assertEqual(saved.get("notes", False), expected)
+
     def test_batch_dry_run_over_queue(self) -> None:
         # `specular batch` -> scheduler.sh -> schedulerlib.py. Dry-run logs the
         # per-task clone + pipeline command and never executes them (no network,

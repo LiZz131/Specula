@@ -8,9 +8,7 @@ verbatim to the underlying launch script via exec, so per-phase flags
 (--agent, --artifact, --max-parallel, --dry-run, ...) behave exactly as
 before and `specular <command> --help` shows that script's own help.
 
-Dispatch targets are the bash launch scripts under scripts/ — they need a
-repo checkout, so the console script works from an editable install (or the
-shim from any checkout), not from a plain wheel install.
+The wheel preserves the checkout layout inside the private CLI package.
 """
 
 from __future__ import annotations

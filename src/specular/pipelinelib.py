@@ -47,11 +47,13 @@ from specular import (
     ci_verdict,
     confirm_first,
     delegation,
+    layout,
     notes,
     output_contract,
     rename_check,
     resumelib,
     rules,
+    runtime,
 )
 from specular import quota as _quota
 from specular.adapters.utils.resume import SESSION_CHANGED_RC
@@ -418,6 +420,7 @@ class Pipeline:
         self._policy_retries_given = False
         self._transient_resumes_given = False
         self.dry_run = False
+        self._runtime_stack: contextlib.ExitStack | None = None
         self.skip_analysis = False
         self.skip_specgen = False
         self.skip_harness = False
@@ -508,8 +511,22 @@ class Pipeline:
 
     # ── argument parsing (runs before the tee starts, like the bash top level) ──
     def parse_args(self, argv: list[str]) -> int | None:
-        """Returns an exit code for the pre-tee exits (--help / unknown option),
-        None to proceed."""
+        rc = self.parse_options(argv)
+        if rc is not None:
+            return rc
+        if self._artifact_given:
+            # Batch setup may have just cloned the artifact. Resolve it before any chdir.
+            normalized_artifact = _normalize_artifact_dir(self.artifact)
+            if normalized_artifact is None:
+                print(f"ERROR: --artifact must be an existing directory: {self.artifact}", file=sys.stderr)
+                return 1
+            self.artifact = normalized_artifact
+        if self.orchestration == "single-session":
+            self._apply_single_session_prompt_defaults()
+        return None
+
+    def parse_options(self, argv: list[str]) -> int | None:
+        """Resolve options for preflight without changing the worker environment or requiring its clone."""
         self.argv = list(argv)  # recorded verbatim in run.json
         for arg in argv:
             if arg == "--dry-run":
@@ -735,15 +752,6 @@ class Pipeline:
         if self.keep_original and not self.isolate:
             print("ERROR: --keep-original conflicts with --no-isolate", file=sys.stderr)
             return 1
-        if self._artifact_given:
-            normalized_artifact = _normalize_artifact_dir(self.artifact)
-            if normalized_artifact is None:
-                print(f"ERROR: --artifact must be an existing directory: {self.artifact}", file=sys.stderr)
-                return 1
-            # The legacy single-target flow may chdir before launching phases.
-            # Stabilize a relative CLI path while it still refers to the caller's cwd.
-            self.artifact = normalized_artifact
-
         memory_limit = self.tlc_memory_limit
         if memory_limit is None:
             memory_limit = os.environ.get(MEMORY_LIMIT_ENV) or None
@@ -838,7 +846,6 @@ class Pipeline:
         if conflicts:
             return f"--orchestration=single-session does not support {'; '.join(conflicts)} yet; use --orchestration=phased"
         self.orchestration = "single-session"
-        self._apply_single_session_prompt_defaults()
         return None
 
     @staticmethod
@@ -1642,7 +1649,7 @@ class Pipeline:
         self._run_lock_fd = None
 
     def run_storage_root(self) -> Path:
-        return SPECULAR_ROOT / "runs"
+        return layout.data_root(SPECULAR_ROOT) / "runs"
 
     def _ci_initialization_complete(self) -> bool:
         """Standalone initialization finishes with a valid verdict for this run."""
@@ -1670,6 +1677,37 @@ class Pipeline:
             return f"CI verdict: {verdict}", ci_verdict.exit_code(verdict)
         return None, exit_code
 
+    def runtime_requirements(self) -> tuple[set[str], set[str]]:
+        skipped = {
+            "analyze": self.skip_analysis,
+            "specgen": self.skip_specgen,
+            "harness": self.skip_harness,
+            "validate": self.skip_validation,
+            "confirm": self.skip_confirmation,
+            "classify": self.skip_classification,
+            "repair": self.skip_repair_loop or self.skip_confirmation or self.confirm_first == "only",
+            "review:analysis": self.skip_reviews or self.skip_analysis,
+            "review:specgen": self.skip_reviews or self.skip_specgen,
+            "review:validation": self.skip_reviews or self.skip_validation,
+        }
+        routes = self._route_specs()
+        phases = {phase for phase in routes if not skipped.get(phase)}
+        if self._manual_resume_phase in routes:
+            phases.add(self._manual_resume_phase)
+        agents = {self._agent_selection(routes[p][0], fallback=routes[p][1]).agent for p in phases}
+        return phases, agents
+
+    def _check_runtime(self) -> None:
+        if self.dry_run or self._runtime_stack is None:
+            return
+        runtime.preflight(
+            self._runtime_stack,
+            *self.runtime_requirements(),
+            interactive=not (
+                self.ci_init or getattr(self, "incremental", False) or os.environ.get("SPECULAR_CI_RECEIPT")
+            ),
+        )
+
     def resolve_run_dir(self, *, acquire_lock: bool = False) -> int | None:
         """Establish the per-run root. Returns an exit code for an invalid
         --run-id (pre-tee, like the option errors), None to proceed.
@@ -1681,6 +1719,7 @@ class Pipeline:
         — the $PWD-derived legacy layout now needs --no-isolate).
         """
         if not self.isolate:
+            self._check_runtime()
             # explicit --no-isolate: guaranteed-legacy for the whole tree —
             # the phase children must not re-isolate off an ambient run dir
             os.environ.pop("SPECULAR_RUN_DIR", None)
@@ -1706,6 +1745,8 @@ class Pipeline:
             self.run_dir = self.run_storage_root() / self.run_id
 
         run_preexisting = self.run_dir.exists()
+        if not run_preexisting:
+            self._check_runtime()
         locked_here = False
 
         def fail(code: int = 1) -> int:
@@ -1787,6 +1828,7 @@ class Pipeline:
                         self._restore_resume_configuration(stored_configuration, allow_overrides=True)
                         if metadata is not None and metadata.get("ci_init", False) != self.ci_init:
                             raise resumelib.ResumeError("CI initialization mode disagrees with run metadata")
+                    self._check_runtime()
                     self._invalidate_fresh_context_summaries()
                     resumelib.initialize_run(self.run_dir, reset=True)
                     os.environ[resumelib.FRESH_ENV] = "1"
@@ -1798,6 +1840,7 @@ class Pipeline:
                     if metadata.get("ci_init", False) != self.ci_init:
                         raise resumelib.ResumeError("CI initialization mode disagrees with run metadata")
                     active = resumelib.active_entries(self.run_dir)
+                    launch_entries = active
                     if not active and self.orchestration == "single-session":
                         from specular.single_session import has_unfinished_work
 
@@ -1806,6 +1849,12 @@ class Pipeline:
                                 "this run has no unfinished agent conversation; pass --fresh-context to start over"
                             )
                         self._manual_resume_phase = "main"
+                    elif not active and (blocked := resumelib.blocked_launches(self.run_dir)):
+                        if not {entry["target"] for entry in blocked}.issubset(self.extract_names()):
+                            raise resumelib.ResumeError("blocked launch does not match the saved targets")
+                        self._manual_resume_phase = self._resume_phase(blocked)
+                        launch_entries = blocked
+                        self._position_at_manual_resume_phase(blocked)
                     elif not active:
                         if not self._can_resume_ci_post_confirmation():
                             if self.ci_init:
@@ -1822,30 +1871,14 @@ class Pipeline:
                         self._manual_resume_phase = self._resume_phase(active)
                         self._position_at_manual_resume_phase(active)
                     if not self.keep_original:
-                        launch_cwds = {entry.get("cwd") for entry in active if entry.get("kind") in {"phase", "review"}}
-                        if launch_cwds:
-                            raw_launch_cwd = next(iter(launch_cwds))
-                            if len(launch_cwds) != 1 or not isinstance(raw_launch_cwd, str):
-                                raise resumelib.ResumeError(
-                                    "unfinished conversations do not share one safe launch directory; "
-                                    "pass --fresh-context to start over"
-                                )
-                            launch_cwd = Path(raw_launch_cwd)
-                            try:
-                                launch_info = launch_cwd.lstat()
-                            except OSError as exc:
-                                raise resumelib.ResumeError(
-                                    f"recorded agent launch directory is unavailable: {launch_cwd}"
-                                ) from exc
-                            if not stat.S_ISDIR(launch_info.st_mode):
-                                raise resumelib.ResumeError(
-                                    f"recorded agent launch directory is not safe: {launch_cwd}"
-                                )
-                            self._manual_launch_cwd = launch_cwd
+                        self._manual_launch_cwd = resumelib.launch_directory(launch_entries)
                     os.environ[resumelib.MANUAL_ENV] = "1"
             except resumelib.ResumeError as exc:
                 print(f"ERROR: {exc}", file=sys.stderr)
                 return fail()
+
+        if run_preexisting and not (self._run_id_given and self.fresh_context):
+            self._check_runtime()
 
         if self.guidance_path is not None and self.guidance_text is None:
             try:
@@ -2032,6 +2065,7 @@ class Pipeline:
         model, effort = self._resolved_run_tuning(default_selection)
         resume_configuration = self._resume_configuration_document()
         meta: dict[str, object] = {
+            "cli_version": runtime.VERSION,
             "run_id": self.run_id,
             "created": _date_iseconds(),
             "argv": self.argv,
@@ -2215,7 +2249,7 @@ class Pipeline:
                 # .prompt-extra.md left by a previous invocation.
                 fallback = work_dir / ".prompt-extra.md"
                 if not fallback.is_file():
-                    fallback = SPECULAR_ROOT / "case-studies" / name / ".prompt-extra.md"
+                    fallback = layout.data_root(SPECULAR_ROOT) / "case-studies" / name / ".prompt-extra.md"
                 text = ci_init.fallback_guidance(self.run_dir, fallback)
             text, self._ci_init_inputs = ci_init.stage_inputs(self.run_dir, text)
             log(f"CI initialization guidance: {self._ci_init_inputs / 'effective-guidance.md'}")
@@ -4484,7 +4518,7 @@ class Pipeline:
             if not self.run_dir:
                 # string concat like the bash — a pathlib join would let an absolute
                 # name discard the case-studies prefix and cd anywhere
-                case_dir = Path(f"{SPECULAR_ROOT}/case-studies/{names[0]}")
+                case_dir = Path(f"{layout.data_root(SPECULAR_ROOT)}/case-studies/{names[0]}")
                 if case_dir.is_dir():
                     os.chdir(case_dir)
                     os.environ["PWD"] = str(case_dir)  # bash cd exports the new $PWD
@@ -4669,6 +4703,11 @@ def _invocation_boundary(invocation_id: str, status: str) -> str:
 
 
 def main(argv: list[str]) -> int:
+    with contextlib.ExitStack() as stack:
+        return _dispatch(argv, stack)
+
+
+def _dispatch(argv: list[str], stack: contextlib.ExitStack) -> int:
     rename_check.exit_on_legacy_settings()
     exit_on_invalid_switches()
     # bash echo flushed per line; python block-buffers when stdout is a pipe
@@ -4690,7 +4729,12 @@ def main(argv: list[str]) -> int:
         return rc
     if p.should_confirm_without_guidance_before_resolve() and not p.confirm_without_guidance():
         return 1
-    rc = p.resolve_run_dir(acquire_lock=True)
+    p._runtime_stack = stack
+    try:
+        rc = p.resolve_run_dir(acquire_lock=True)
+    except BaseException:
+        p._release_run_lock()
+        raise
     if rc is not None:
         return rc  # invalid --run-id: pre-tee exit, like the option errors
 

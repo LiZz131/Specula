@@ -21,6 +21,7 @@ from typing import Any
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from specular import layout
 from specular.context_control import write_json
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -96,6 +97,9 @@ def prepare_environment(env: dict[str, str], log: Path, root: Path = ROOT) -> No
     for key in list(env):
         if key.startswith("SPECULAR_TLC_TOOL_"):
             del env[key]
+    root = layout.runtime_root(root)
+    # Normal phases, confirmation workers and reviews must use the same tools.
+    env["SPECULAR_ROOT"] = str(root)
     python = root / "tools/tlc_tools/.venv/bin/python"
     if not python.is_file():
         print("WARNING: TLC task tools are not installed; run specular setup to enable them.", file=sys.stderr)
@@ -124,6 +128,7 @@ def prepare_environment(env: dict[str, str], log: Path, root: Path = ROOT) -> No
     tool_env.update(
         {
             "SPECULAR_ROOT": str(root),
+            "SPECULAR_PYTHON": str(python),
             "SPECULAR_TLC_TOOL_OWNER": str(log.resolve()),
             "SPECULAR_TLC_TOOL_PARENT_LOCK": str(_launcher_lock(Path(env["SPECULAR_WORK_DIR"]), log)),
         }

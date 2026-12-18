@@ -9,6 +9,8 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from specular import ci_init, ci_verdict
 from specular import persistent_findings as issues
 from specular.ci_store import CIError, read_json, write_json

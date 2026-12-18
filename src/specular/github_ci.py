@@ -21,7 +21,7 @@ from typing import Any
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from specular import ci_init, ci_verdict, rename_check, resumelib
+from specular import ci_init, ci_verdict, rename_check, resumelib, runtime
 from specular.adapters.utils.run_lock import CI_EVENT_LOCK_FD_ENV
 from specular.adapters.utils.switches import exit_on_invalid as exit_on_invalid_switches
 from specular.ci_identity import check_key
@@ -382,9 +382,17 @@ class GitHubCI:
         resume_run_id: str | None = None,
     ) -> int:
         result = {"commit": commit, "status": "incomplete", "complete": False}
-        if attempt_path is not None:
-            write_json(attempt_path, result)
-        code, receipt = self._invoke(candidate=candidate, resume_run_id=resume_run_id)
+        with contextlib.ExitStack() as stack:
+            if attempt_path is not None:
+                pipeline = CIPipeline()
+                if pipeline.parse_args(["--incremental", f"--ci-dir={self.store.root}", *self.options]) is not None:
+                    raise CIError("invalid incremental execution options")
+                try:
+                    runtime.preflight(stack, *pipeline.runtime_requirements(), interactive=False)
+                except SystemExit as exc:
+                    raise CIError(str(exc)) from exc
+                write_json(attempt_path, result)
+            code, receipt = self._invoke(candidate=candidate, resume_run_id=resume_run_id)
         run_id = receipt.get("run_id", resume_run_id)
         if resume_run_id is not None and run_id != resume_run_id:
             raise CIError("resume receipt does not match the requested run ID")

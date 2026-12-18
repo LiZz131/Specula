@@ -396,7 +396,7 @@ def test_idle_managed_job_does_not_spawn_ps(
 ) -> None:
     # Spawn the worker from the fixture too, so an installed TLC jar cannot
     # make it bypass the modified guard below.
-    for filename in ("__init__.py", "context_control.py", "tlc_tasks.py"):
+    for filename in ("__init__.py", "context_control.py", "layout.py", "tlc_tasks.py"):
         shutil.copy2(tasks.ROOT / "src/specular" / filename, runtime.root / "src/specular" / filename)
     monkeypatch.setattr(tasks, "__file__", str(runtime.root / "src/specular/tlc_tasks.py"))
     if portable:
@@ -692,12 +692,16 @@ def test_runtime_registration_is_local_and_preserves_budgets(tmp_path: Path) -> 
         "SPECULAR_PHASE": "spec_validation",
         "SPECULAR_TLC_MEMORY_LIMIT": "8G",
         "SPECULAR_TLC_WORKER_LIMIT": "4",
+        "SPECULAR_PYTHON": "/not/the/tool/python",
         "SECRET": "never copy me",
     }
     tasks.prepare_environment(env, tmp_path / "agent.log", tmp_path)
     saved = json.loads(Path(env["SPECULAR_TLC_TOOL_CONFIG"]).read_text())["mcpServers"]["specular_tlc"]
     assert saved["env"]["SPECULAR_TLC_MEMORY_LIMIT"] == "8G"
     assert saved["env"]["SPECULAR_TLC_WORKER_LIMIT"] == "4"
+    assert saved["env"]["SPECULAR_PYTHON"] == saved["command"] == str(tool / "python")
+    assert json.loads(env["SPECULAR_TLC_TOOL_JSON"])["mcpServers"]["specular_tlc"]["env"] == saved["env"]
+    assert f'"SPECULAR_PYTHON"={json.dumps(saved["command"])}' in env["SPECULAR_TLC_TOOL_CODEX"]
     assert "SECRET" not in saved["env"]
     assert "SPECULAR_TLC_TOOL_PARENT" not in saved["env"]
     assert tasks._lock_is_held(Path(saved["env"]["SPECULAR_TLC_TOOL_PARENT_LOCK"]))
@@ -746,6 +750,7 @@ def test_blocking_phase_registers_tools_automatically(
         "from specular.tlc_tasks import _lock_is_held\n"
         "config=json.loads(Path(os.environ['SPECULAR_TLC_TOOL_CONFIG']).read_text())\n"
         "assert 'specular_tlc' in config['mcpServers']\n"
+        "assert os.environ['SPECULAR_ROOT']==config['mcpServers']['specular_tlc']['env']['SPECULAR_ROOT']\n"
         "lock=Path(config['mcpServers']['specular_tlc']['env']['SPECULAR_TLC_TOOL_PARENT_LOCK'])\n"
         "assert _lock_is_held(lock)\n"
         f"previous=Path({str(tmp_path / 'previous-lock')!r})\n"

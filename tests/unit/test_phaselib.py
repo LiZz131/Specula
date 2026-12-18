@@ -566,12 +566,16 @@ class TestDryRunCommand(PhaseCase):
 
     def test_codex_prompt_materializes_exactly_one_installed_id(self) -> None:
         spec = BY_KEY["code_analysis"]
+        skills = self.root / ".agents/skills"
+        skills.mkdir(parents=True)
+        (skills / "code-analysis").symlink_to(Path(__file__).resolve().parents[2] / "skills/code_analysis")
         for plugin_enabled in (False, True):
             with (
                 self.subTest(plugin_enabled=plugin_enabled),
+                mock.patch.dict(os.environ, HOME=str(self.root), CODEX_HOME=str(self.root)),
                 mock.patch(
-                    "specular.skill_refs._codex_plugin_enabled",
-                    return_value=plugin_enabled,
+                    "specular.skill_refs.codex_plugin_status",
+                    return_value="enabled" if plugin_enabled else "absent",
                 ),
             ):
                 rc, out = self.dry_run(spec, extra=["--agent=codex"])
@@ -1470,6 +1474,29 @@ class TestHandoffGate(PhaseCase):
         self.assertIn("Checking handoff to spec_generation...", out)
         self.assertIn("MISSING modeling-brief.md", out)
         self.assertIn("Handoff validation failures:", out)
+
+    def test_disabled_skill_does_not_claim_a_session_or_archive_outputs(self) -> None:
+        self.adapter = self.adapter.with_name("codex.sh")
+        self.write_adapter('printf brief > "$SPECULAR_WORK_DIR/modeling-brief.md"\n')
+        config = self.root / "config.toml"
+        self.set_env("CODEX_HOME", str(self.root))
+        resumelib.initialize_run(self.run_dir)
+        self.set_env(resumelib.INVOCATION_ENV, "first")
+        self.seed(["agent.attempt-1.log", "agent.resume.json"])
+        with mock.patch("specular.skill_refs.codex_plugin_status", return_value="absent"):
+            for settings in ('[[skills.config]]\nname="code-analysis"\nenabled=false', "[skills"):
+                config.write_text(settings)
+                with self.assertRaisesRegex(SystemExit, "Cannot prepare the agent instructions"):
+                    self.run_analysis()
+                self.assertEqual(resumelib.active_entries(self.run_dir), [])
+                for filename in ("agent.attempt-1.log", "agent.resume.json"):
+                    self.assertEqual((self.work_dir() / filename).read_text(), "seeded\n")
+            config.unlink()
+            self.set_env(resumelib.INVOCATION_ENV, "second")
+            self.set_env(resumelib.MANUAL_ENV, "1")
+            rc, out = self.run_analysis()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(resumelib.active_entries(self.run_dir), [])
 
     def test_validation_requires_completion_but_standalone_confirmation_can_read_old_indexes(self) -> None:
         from specular import confirmlib
@@ -2490,6 +2517,18 @@ class TestBugClassificationOutputs(PhaseCase):
 
         self.assertEqual(rc, 0, out)
         self.assertEqual(summary.read_bytes(), before)
+
+    def test_instruction_error_does_not_remove_previous_classification(self) -> None:
+        self.seed_complete_summary()
+        self.write_adapter("exit 9\n")
+        files = [self.work_dir() / name for name in ("summary.md", ".summary-findings.md")]
+        before = [path.read_bytes() for path in files]
+        with (
+            mock.patch.object(phaselib, "materialize_skill_refs", side_effect=ValueError("missing skill")),
+            self.assertRaisesRegex(SystemExit, "missing skill"),
+        ):
+            self.run_classification()
+        self.assertEqual([path.read_bytes() for path in files], before)
 
     def test_unstarted_sibling_keeps_its_completed_summary(self) -> None:
         self.seed_complete_summary("ALPHA OLD", NAME)
@@ -6315,7 +6354,7 @@ class TestModelEffortForwarding(unittest.TestCase):
         with (
             tempfile.TemporaryDirectory() as d,
             mock.patch("specular.phaselib.subprocess.run", return_value=_Result()),
-            mock.patch("specular.skill_refs._codex_plugin_enabled", return_value=True),
+            mock.patch("specular.skill_refs.codex_plugin_status", return_value="enabled"),
         ):
             root = Path(d)
             prompt_file = root / "prompt.md"

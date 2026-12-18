@@ -17,4 +17,4 @@
 # active venv needed.
 set -euo pipefail
 SCRIPT_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-exec python3 "$SCRIPT_DIR/../../../src/specular/adapters/claude_code.py" "$@"
+exec "${SPECULAR_PYTHON:-python3}" -Es "$SCRIPT_DIR/../../../src/specular/adapters/claude_code.py" "$@"

@@ -19,7 +19,7 @@ from typing import Any
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from specular import stop_gate
+from specular import layout, stop_gate
 from specular.adapters.utils.claude_usage import invocation_usage
 from specular.adapters.utils.sandbox import runs_sandboxed
 from specular.adapters.utils.usage import UsageTotals, accumulate_usage
@@ -195,7 +195,7 @@ def run(adapter: Path, arguments: list[str]) -> int:
     phase = os.environ.get("SPECULAR_PHASE", "")
     if phase not in CONTEXT_CONTROL_PHASES:
         return subprocess.call([str(adapter), *arguments], pass_fds=inherited_run_lock_fds())
-    python = ROOT / "tools/context_control/.venv/bin/python"
+    python = layout.runtime_root(ROOT) / "tools/context_control/.venv/bin/python"
     mcp_available = python.is_file()
     if not mcp_available:
         python = Path(sys.executable)

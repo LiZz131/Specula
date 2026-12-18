@@ -300,6 +300,8 @@ def initialize_run(run_dir: Path, *, reset: bool = False) -> None:
         else:
             _atomic_write(marker, {"version": SCHEMA_VERSION})
         if reset:
+            for blocked in resume_dir(run_dir).glob("blocked.*.json"):
+                blocked.unlink(missing_ok=True)
             for directory in (active_dir(run_dir), completed_dir(run_dir)):
                 for path in directory.iterdir():
                     if path.name.endswith(".json") or path.is_symlink():
@@ -307,6 +309,80 @@ def initialize_run(run_dir: Path, *, reset: bool = False) -> None:
                             path.unlink()
                         except OSError as exc:
                             raise ResumeError(f"cannot abandon saved agent state {path}: {exc}") from exc
+
+
+def _blocked_path(run_dir: Path, logical: tuple[str, ...]) -> Path:
+    return resume_dir(run_dir) / f"blocked.{_logical_id(logical)}.json"
+
+
+def record_blocked_launch(
+    phase: str, target: str, prompt_file: Path, cwd: Path, *, logical: tuple[str, ...] | None = None
+) -> None:
+    """Remember where to retry a failed first prompt. No agent session exists yet."""
+    run_dir = _run_dir()
+    assert run_dir is not None
+    logical = logical or ("phase", phase, target)
+    with _lock:
+        if _entry_path(run_dir, logical).exists():
+            return  # An existing session remains authoritative.
+        _atomic_write(
+            _blocked_path(run_dir, logical),
+            {
+                "version": SCHEMA_VERSION,
+                "phase": phase,
+                "target": target,
+                "logical": list(logical),
+                "prompt_file": prompt_file.name,
+                "cwd": str(cwd),
+            },
+        )
+
+
+def blocked_launches(run_dir: Path) -> list[dict[str, Any]]:
+    entries = []
+    for path in sorted(resume_dir(run_dir).glob("blocked.*.json")):
+        data = _read_object(path, "blocked launch")
+        logical = data.get("logical")
+        if (
+            data.get("version") != SCHEMA_VERSION
+            or not all(isinstance(data.get(k), str) and data[k] for k in ("phase", "target", "prompt_file", "cwd"))
+            or not isinstance(logical, list)
+            or not logical
+            or not all(isinstance(part, str) and part for part in logical)
+            or path != _blocked_path(run_dir, tuple(logical))
+        ):
+            raise ResumeError(f"invalid blocked launch in {path}")
+        entries.append(data)
+    return entries
+
+
+def launch_directory(entries: list[dict[str, Any]]) -> Path | None:
+    """Restore the dispatcher's cwd, never a confirmation worker's private directory."""
+    directories = [entry.get("cwd") for entry in entries if entry.get("kind", "phase") in {"phase", "review"}]
+    if not directories:
+        return None
+    raw = directories[0]
+    if not isinstance(raw, str) or not Path(raw).is_absolute() or any(item != raw for item in directories):
+        raise ResumeError(
+            "unfinished conversations do not share one safe launch directory; pass --fresh-context to start over"
+        )
+    path = Path(raw)
+    try:
+        safe = stat.S_ISDIR(path.lstat().st_mode) and path.resolve(strict=True) == path
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ResumeError(f"recorded agent launch directory is unavailable: {path}") from exc
+    if not safe:
+        raise ResumeError(f"recorded agent launch directory is not safe: {path}")
+    return path
+
+
+def clear_blocked_confirmation(target: str) -> None:
+    """A cache hit may finish the target without another adapter invocation."""
+    run_dir = _run_dir()
+    if run_dir is not None and enabled():
+        for entry in blocked_launches(run_dir):
+            if entry["phase"] == "bug_confirmation" and entry["target"] == target:
+                _blocked_path(run_dir, tuple(entry["logical"])).unlink(missing_ok=True)
 
 
 def require_supported_run(run_dir: Path) -> None:
@@ -572,6 +648,24 @@ def ensure_phase(phase: str) -> None:
         )
 
 
+def preview_turn(logical: tuple[str, ...], resume_state: Path) -> ResumeClaim:
+    """Read the retry cursor for prompt preparation without claiming the turn."""
+    run_dir = _run_dir()
+    assert run_dir is not None
+    path = _entry_path(run_dir, logical)
+    with _lock:
+        if not path.exists() and not path.is_symlink():
+            return ResumeClaim(attempt=1, manual=False, resumable=False)
+        entry = _read_object(path, "active conversation")
+        _validate_entry(entry, path, "active conversation")
+        return _claim(
+            entry,
+            attempt=entry["attempt"] + 1,
+            manual=entry["owner"] != os.environ[INVOCATION_ENV],
+            resumable=resume_state.is_file(),
+        )
+
+
 def prepare_turn(
     logical: tuple[str, ...],
     *,
@@ -588,6 +682,7 @@ def prepare_turn(
     log_file: Path,
     finding_id: str | None = None,
     codex_profile: str | None = None,
+    preview: ResumeClaim | None = None,
 ) -> ResumeClaim:
     """Register a fresh turn or claim its exact unfinished predecessor."""
     if not enabled():
@@ -631,16 +726,16 @@ def prepare_turn(
                 _require_native_resume_state(entry, resume_state)
             _validate_entry(entry, path, "active conversation")
             attempt = entry["attempt"] + 1
+            claim = _claim(entry, attempt=attempt, manual=manual, resumable=resume_state.is_file())
+            if preview is not None and preview != claim:
+                raise ResumeError(f"conversation changed while preparing {target} {phase}")
             entry.update(expected)
             entry.update({"owner": invocation, "attempt": attempt, "updated_ns": time.time_ns()})
             _atomic_write(path, entry)
-            return _claim(
-                entry,
-                attempt=attempt,
-                manual=manual,
-                resumable=resume_state.is_file(),
-            )
+            return claim
 
+        if preview is not None and preview.attempt != 1:
+            raise ResumeError(f"conversation changed while preparing {target} {phase}")
         for entry in active_entries(run_dir):
             if entry.get("resume_state") == expected["resume_state"]:
                 raise ResumeError(
@@ -663,6 +758,7 @@ def prepare_turn(
             "updated_ns": now,
         }
         _atomic_write(path, entry)
+        _blocked_path(run_dir, logical).unlink(missing_ok=True)
         return ResumeClaim(attempt=1, manual=False, resumable=False)
 
 

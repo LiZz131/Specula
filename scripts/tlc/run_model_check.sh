@@ -321,7 +321,7 @@ LIFELINE_PID=""
 LIFELINE_STATUS="$CONTROL_DIR/lifeline-status"
 
 stop_managed_owner() {
-    python3 "$RESOURCE_GUARD" stop-managed --pid "$TLC_PID" --identity-file "$OWNER_IDENTITY"
+    "${SPECULAR_PYTHON:-python3}" "$RESOURCE_GUARD" stop-managed --pid "$TLC_PID" --identity-file "$OWNER_IDENTITY"
 }
 
 cleanup() {
@@ -349,7 +349,7 @@ cleanup() {
         wait "$LIFELINE_PID" 2>/dev/null || true
     fi
     if [ -s "$LEASE_FILE" ]; then
-        python3 "$RESOURCE_GUARD" release --lease-file "$LEASE_FILE" >/dev/null 2>&1 \
+        "${SPECULAR_PYTHON:-python3}" "$RESOURCE_GUARD" release --lease-file "$LEASE_FILE" >/dev/null 2>&1 \
             || echo "Warning: could not release TLC resource reservation." >&2
     fi
     rm -rf "$CONTROL_DIR" "$METADIR"
@@ -456,7 +456,7 @@ echo ""
 # admission, waits for START, and then execs Java without changing PID. The lock
 # therefore remains held by Java even if this wrapper is SIGKILLed, and remains
 # visible to admissions in other PID namespaces.
-python3 "$RESOURCE_GUARD" owner \
+"${SPECULAR_PYTHON:-python3}" "$RESOURCE_GUARD" owner \
     --heap "$MEMORY" \
     --offheap "$OFFHEAP_MEMORY" \
     --workers "$RESOLVED_WORKERS" \
@@ -521,7 +521,7 @@ if [ "$ADMISSION_RESULT" != "admitted" ]; then
 fi
 
 if [ "$TIMEOUT_SECONDS" -gt 0 ]; then
-    python3 "$RESOURCE_GUARD" watchdog \
+    "${SPECULAR_PYTHON:-python3}" "$RESOURCE_GUARD" watchdog \
         --pid "$TLC_PID" \
         --seconds "$TIMEOUT_SECONDS" \
         --status-file "$WATCHDOG_STATUS" &

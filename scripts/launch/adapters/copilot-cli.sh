@@ -29,6 +29,10 @@
 
 set -euo pipefail
 
+if [[ -n "${SPECULAR_PYTHON:-}" ]]; then
+  python3() { "$SPECULAR_PYTHON" -I "$@"; }
+fi
+
 PROMPT=""
 PROMPT_FILE=""
 MAX_TURNS=""

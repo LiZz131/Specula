@@ -47,6 +47,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from specular import layout
 from specular.adapters.utils.switches import on as switch_on
 
 STRICT_ENV = "SPECULAR_STRICT_OUTPUTS"
@@ -151,7 +152,7 @@ def _has_content(path: Path) -> bool:
 
 def sany_tools() -> tuple[str, list[Path]]:
     """``java`` and the TLA+ tool jars, resolved like ``scripts/tlc/run_model_check.sh``."""
-    roots = [_ROOT]
+    roots = [layout.runtime_root(_ROOT)]
     env_root = os.environ.get("SPECULAR_ROOT")
     if env_root and Path(env_root) != _ROOT:
         roots.append(Path(env_root))
@@ -163,10 +164,10 @@ def sany_tools() -> tuple[str, list[Path]]:
             break
     else:
         searched = " and ".join(str(root / "lib") for root in roots)
-        raise SanyUnavailable(f"tla2tools.jar not found in {searched} (scripts/infra/setup.sh installs it)")
+        raise SanyUnavailable(f"tla2tools.jar not found in {searched}. Run specular setup to install it")
     java = shutil.which("java")
     if java is None:
-        raise SanyUnavailable("java was not found on PATH")
+        raise SanyUnavailable("java was not found on PATH. Install JDK 21 or later")
     return java, jars
 
 

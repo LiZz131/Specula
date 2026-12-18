@@ -4,7 +4,9 @@ Claude Code (`--agent=claude-code`) is the default agent, and the only one that 
 
 ## Setup
 
-Install [Claude Code](https://code.claude.com/docs/en/setup) and log in once by running `claude`. Installed globally, the skills go to `~/.claude/skills` and the MCP servers are registered for your user; installed for the Specular checkout, the skills go to `.claude/skills` in the checkout and the servers are registered for that project.
+Install [Claude Code](https://code.claude.com/docs/en/setup) and run `claude` to log in.
+Global setup uses `~/.claude/skills` and registers MCP servers for your user.
+Local setup uses `.claude/skills` in the [selected project](README.md) and registers servers for that project.
 
 ## Models and accounts
 

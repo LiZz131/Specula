@@ -51,6 +51,7 @@ def _prepare(
     phase: str = "validation",
     model: str | None = "model-a",
     codex_profile: str | None = None,
+    preview: resumelib.ResumeClaim | None = None,
 ) -> resumelib.ResumeClaim:
     return resumelib.prepare_turn(
         logical,
@@ -66,12 +67,62 @@ def _prepare(
         prompt_file=files.prompt_file,
         log_file=files.log_file,
         codex_profile=codex_profile,
+        preview=preview,
     )
 
 
 def _start_manual_resume(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(resumelib.INVOCATION_ENV, "invocation-2")
     monkeypatch.setenv(resumelib.MANUAL_ENV, "1")
+
+
+def test_preview_neither_claims_nor_overwrites_a_changed_turn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _enable_resume(tmp_path, monkeypatch)
+    files = _turn_files(tmp_path)
+    logical = ("phase", "validation", "target")
+    preview = resumelib.preview_turn(logical, files.resume_state)
+    assert resumelib.active_entries() == []
+    assert _prepare(files, preview=preview) == preview
+    files.resume_state.write_text("native session")
+    retry = resumelib.preview_turn(logical, files.resume_state)
+    assert retry.resumable and retry.attempt == 2
+    resumelib.update_turn(logical, policy_attempt=1)
+    before = resumelib.active_entries()
+    with pytest.raises(resumelib.ResumeError, match="conversation changed"):
+        _prepare(files, preview=retry)
+    assert resumelib.active_entries() == before
+    resumelib.complete_turn(logical)
+    with pytest.raises(resumelib.ResumeError, match="conversation changed"):
+        _prepare(files, preview=retry)
+    assert files.resume_state.read_text() == "native session"
+
+
+def test_blocked_launch_is_not_a_session_or_a_reason_to_ignore_missing_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _enable_resume(tmp_path, monkeypatch)
+    files = _turn_files(tmp_path)
+    resumelib.record_blocked_launch("validation", "other", files.prompt_file, files.cwd)
+    assert not resumelib.can_resume_conversations(tmp_path)
+    _prepare(files)
+    assert len(resumelib.blocked_launches(tmp_path)) == 1
+    _start_manual_resume(monkeypatch)
+    with pytest.raises(resumelib.ResumeError, match="native session state is unavailable"):
+        _prepare(files)
+    resumelib.initialize_run(tmp_path, reset=True)
+    assert resumelib.blocked_launches(tmp_path) == []
+
+
+def test_launch_directory_fails_closed(tmp_path: Path) -> None:
+    for entries in ([{"cwd": ""}], [{"cwd": "relative"}], [{"cwd": "/a"}, {"cwd": "/b"}]):
+        with pytest.raises(resumelib.ResumeError, match="fresh-context"):
+            resumelib.launch_directory(entries)
+    path = tmp_path / "project"
+    with pytest.raises(resumelib.ResumeError, match="unavailable"):
+        resumelib.launch_directory([{"cwd": str(path)}])
+    path.symlink_to(tmp_path)
+    with pytest.raises(resumelib.ResumeError, match="not safe"):
+        resumelib.launch_directory([{"cwd": str(path)}])
 
 
 def test_fresh_turn_registration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

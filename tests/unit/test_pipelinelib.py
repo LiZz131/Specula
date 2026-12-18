@@ -4334,6 +4334,7 @@ class TestMainTeeTeardown(TmpCwd):
             "import sys\n"
             f"sys.path.insert(0, {str(SRC)!r})\n"
             "from specular import pipelinelib as pl\n"
+            "pl.runtime.preflight = lambda *a, **kw: None  # no real agent in this tee driver\n"
             f"{patch}\n"
             f"sys.exit(pl.main({args!r}))\n"
         )
@@ -4533,6 +4534,7 @@ class TestMainTeeTeardown(TmpCwd):
             "import sys\n"
             f"sys.path.insert(0, {str(SRC)!r})\n"
             "from specular import pipelinelib as pl\n"
+            "pl.runtime.preflight = lambda *a, **kw: None\n"
             "pl.Pipeline.main = lambda self: 0\n"
             "raise SystemExit(pl.main(['--no-isolate', 't|g|l|r']))\n"
         )
