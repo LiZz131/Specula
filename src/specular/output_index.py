@@ -190,6 +190,21 @@ def _confirmation_rows(work_dir: Path) -> list[str]:
     return rows
 
 
+def _diagram_rows(work_dir: Path) -> list[str]:
+    if not _is_dir_under(work_dir, work_dir / "diagrams"):
+        return []
+    from specular.diagramlib import validated_diagrams
+
+    rows = []
+    for finding_id, pictures, caption in validated_diagrams(work_dir):
+        links = " · ".join(
+            _link("Diagram" if len(pictures) == 1 else f"Diagram {i}", picture, work_dir)
+            for i, picture in enumerate(pictures, start=1)
+        )
+        rows.append(f"| {_markdown_text(finding_id)} | {links} | {_link('Caption', caption, work_dir)} |")
+    return rows
+
+
 def render_target_index(name: str, work_dir: Path, *, pipeline_log: Path | None = None) -> str:
     """Render the approved human-facing target navigation."""
     spec_dir = work_dir / "spec"
@@ -277,6 +292,17 @@ def render_target_index(name: str, work_dir: Path, *, pipeline_log: Path | None 
             "| Finding | Investigation | Discussion | Reproduction |",
             "|---|---|---|---|",
             *confirmation_rows,
+        ]
+
+    diagram_rows = _diagram_rows(work_dir)
+    if diagram_rows:
+        lines += [
+            "",
+            "## Finding Diagrams",
+            "",
+            "| Finding | Diagram | Description |",
+            "|---|---|---|",
+            *diagram_rows,
         ]
 
     technical: list[str] = []

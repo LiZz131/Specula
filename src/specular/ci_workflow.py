@@ -24,7 +24,7 @@ from specular.output_index import BYOM_REPORT_FILENAME
 from specular.pipelinelib import CHECKER_HELP, Pipeline, _valid_run_id
 from specular.snapshotlib import load_sources
 
-INCREMENTAL_PHASE_OPTIONS = frozenset({"--legacy-confirm", "--max-repair-rounds"})
+INCREMENTAL_PHASE_OPTIONS = frozenset({"--enable-diagrams", "--legacy-confirm", "--max-repair-rounds"})
 
 PROVIDER_FAILURES = {
     quota.RATE_LIMIT_RC: "rate_limit",

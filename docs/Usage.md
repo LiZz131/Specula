@@ -17,6 +17,7 @@
 | [uv](https://docs.astral.sh/uv/) or pipx (optional) | Installing the CLI in a separate environment |
 | Python 3.10+ with `pip` and `venv` | CLI, launchers, MCP tool environments |
 | JDK 21+ and Maven | TLC, SANY, and building the CFA tool |
+| Graphviz (optional) | Rendering [finding diagrams](#finding-diagrams) with `dot` and, for fixed layouts, `neato` |
 | Git and Bash | Source/history analysis, worktrees, and launch scripts |
 | Standard POSIX utilities (`tee`, `tail`, `du`, and others) | Logging and process coordination |
 | GitHub CLI (`gh`) | Issue and repository research |
@@ -318,6 +319,28 @@ specular run --confirm-first=only --artifact=/path/to/source \
 
 The early results are kept in `confirm-first/` in the target's output.
 
+## Finding diagrams
+
+Finding diagrams show how a bug can occur. An agent chooses which state details to show, and [TLC](#tlc-for-finding-diagrams) records the states and transitions it explores.
+
+Use `--enable-diagrams` to draw diagrams for model-checking findings marked `REPRODUCED` in `confirmed-bugs.md`.
+
+```bash
+specular run mysys --artifact=/path/to/source --enable-diagrams
+```
+
+Diagrams are off by default. If a diagram fails, Specular prints a warning and continues to the summary.
+
+To draw a diagram for one finding from an existing run, set `SPECULAR_RUN_DIR` to the run directory.
+
+```bash
+SPECULAR_RUN_DIR=/path/to/runs/my-run specular diagram mysys --finding=MC-5
+```
+
+Omit `--finding` to select all reproduced model-checking findings. Use `--check` to verify inputs and tools or `--dry-run` to preview findings and output paths. Specular does not overwrite existing diagrams.
+
+The predicate-action diagrams are based on Leslie Lamport's *TLA in Pictures* (1995). We thank Markus Kuppe for his exploratory prototype.
+
 ## Hybrid agent configuration
 
 Use an agent configuration file to select different agents or LLMs for different pipeline phases:
@@ -386,12 +409,15 @@ runs/<run-id>/
     ├── .specular-output/
     │   ├── index.md
     │   ├── summary.md       # Per-target results and resource usage
+    │   ├── diagrams/<finding-id>/workspace/  # Optional finding diagrams
     │   └── ...             # Existing phase outputs stay in place
     ├── source/          # --keep-original only
     └── changes.patch   # --keep-original only
 ```
 
 Start from the run-level `index.md`: it links each target's `.specular-output/index.md`, which opens with the target's `summary.md` and then the confirmation and severity reports. `summary.md` is the main results report: run status, confirmed and masked bugs, validation limits, and resource usage. `pipeline-summary.md` is the run's final status, and `runs/latest` points to the newest run.
+
+The target's `index.md` links to validated [finding diagrams](#finding-diagrams) and `CAPTION.md`, which explains how to read them and what TLC explored. In `summary.md`, the `Resource usage` table lists diagram runtime, tokens, and cost below `Total`, which excludes them.
 
 `--keep-original` runs every phase on a private copy of the `--artifact` checkout and writes the source changes to `changes.patch`. It needs roughly one extra copy of the checkout and its Git history, and rejects layouts such as submodules, nested repositories, and linked worktrees. Without the sandbox, it does not prevent a command from deliberately writing to the original path.
 
@@ -408,6 +434,12 @@ specular run --tlc-memory-limit=64G ...
 ```
 
 The budget covers TLC heap and direct memory only, so leave headroom for the OS and other JVM memory. For an individual phase or an interactive agent session, use `SPECULAR_TLC_MEMORY_LIMIT=64G`. TLC workers are not limited by default; `--tlc-worker-limit=N` sets a total for the run.
+
+### TLC for finding diagrams
+
+Finding diagrams (`specular diagram` or `specular run --enable-diagrams`) use JVM TLC even when the run selects WarpSpec. Use build `2026.05.26.235334` (revision `4ba7d88`) or a newer compatible build.
+
+Check the `TLC2 Version` line in a TLC log or the `Build-TimeStamp` in the JAR manifest. To upgrade, wait for active runs to finish. Replace `lib/tla2tools.jar` in the [tool directory](#tool-and-data-directories) with `tla2tools.jar` from [TLA+ Tools v1.8.0](https://github.com/tlaplus/tlaplus/releases/tag/v1.8.0), then run `specular setup --tools-only`.
 
 ### WarpSpec
 
@@ -516,11 +548,12 @@ specular run [options] "name|owner/repository|language|reference"
 | `--keep-original` | Run against a full private source copy and write `changes.patch` |
 | `--tlc-memory-limit=SIZE` | Set the run's total TLC memory budget; default is 80% of available memory at the first TLC start |
 | `--tlc-worker-limit=N` | Limit the run's total TLC workers; unlimited by default |
-| `--max-parallel=N` | Set a hard concurrency limit. If omitted, ordinary steps run 1 target agent at a time and per-finding confirmation runs up to 4 Reproducer agents at a time |
+| `--max-parallel=N` | Set a hard concurrency limit. By default, ordinary steps run 1 target agent at a time. Per-finding confirmation and diagram generation each process up to 4 findings at a time |
 | `--max-turns=N` | Set Copilot's autopilot continuation limit; ignored by other agents |
 | `--policy-retries=N` | Set provider-policy recovery retries for each phase agent or confirmation turn (default `40`; `0` disables recovery) |
 | `--transient-resumes=N` | Set session resumes after temporary provider or transport failures (default `20`; `0` disables recovery) |
 | `--enable-reviews` | Enable reviews between steps |
+| `--enable-diagrams` | Draw [finding diagrams](#finding-diagrams) before the summary |
 | `--legacy-confirm` | Use one confirmation agent instead of per-finding agents |
 | `--confirm-first=MODE` | Confirm the code-analysis bug candidates before modeling; see [Confirm bugs during code analysis](#confirm-bugs-during-code-analysis) |
 | `--confirm-debate` | Add the adversarial confirmation debate in parallel Phase 4 mode |
