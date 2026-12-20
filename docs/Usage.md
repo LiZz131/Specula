@@ -536,6 +536,7 @@ specular run [options] "name|owner/repository|language|reference"
 | `--max-turns=N` | Set Copilot's autopilot continuation limit; ignored by other agents |
 | `--policy-retries=N` | Set provider-policy recovery retries for each phase agent or confirmation turn (default `40`; `0` disables recovery) |
 | `--transient-resumes=N` | Set session resumes after temporary provider or transport failures (default `20`; `0` disables recovery) |
+| `--silence-timeout=MIN` | Stop an agent that prints nothing for `MIN` minutes and resume its session, at most 3 times, but not while a TLC task it started is running (default `70`; `0` disables; `--run-id` may change it) |
 | `--enable-reviews` | Enable reviews between steps |
 | `--legacy-confirm` | Use one confirmation agent instead of per-finding agents |
 | `--confirm-first=MODE` | Confirm the code-analysis bug candidates before modeling; see [Confirm bugs during code analysis](#confirm-bugs-during-code-analysis) |

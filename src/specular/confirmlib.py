@@ -49,6 +49,7 @@ from specular.finding_reports import clear_classification, without_severity_fiel
 from specular.notes import worker_notes_identity, worker_notes_section
 from specular.phaselib import (
     DEFAULT_POLICY_RETRIES,
+    DEFAULT_SILENCE_TIMEOUT,
     DEFAULT_TRANSIENT_RESUMES,
     SPECULAR_ROOT,
     PolicyRetryState,
@@ -823,6 +824,7 @@ class ConfirmConfig:
     max_turns: str = "0"
     policy_retries: int = DEFAULT_POLICY_RETRIES
     transient_resumes: int = DEFAULT_TRANSIENT_RESUMES
+    silence_timeout: int = DEFAULT_SILENCE_TIMEOUT
     # Internal repair-loop mode. The round scopes evidence/RR selection; the
     # durable token identifies the exact Phase-3 result for idempotent retries.
     # Initial Phase 4 leaves both unset and retains its existing behavior.
@@ -1249,6 +1251,7 @@ def run_turn(
         # A fresh conversation cannot restate the original worker's conclusion.
         policy_retries=0 if role.endswith("-verdict") else cfg.policy_retries,
         transient_resumes=cfg.transient_resumes,
+        silence_timeout=cfg.silence_timeout,
         policy_state=policy_state,
         resume_logical=resume_logical,
         resume_phase=PHASE_KEY,
@@ -4907,6 +4910,7 @@ def _run_consolidate_agent(
             agy_project=cfg.agy_project,
             policy_retries=cfg.policy_retries,
             transient_resumes=cfg.transient_resumes,
+            silence_timeout=cfg.silence_timeout,
             policy_state=policy_state,
             resume_logical=resume_logical,
             resume_phase=PHASE_KEY,
