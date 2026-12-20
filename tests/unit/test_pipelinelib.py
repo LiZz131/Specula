@@ -35,6 +35,7 @@ SRC = Path(__file__).resolve().parents[2] / "src"
 
 from specular import pipelinelib as pl
 from specular import resumelib
+from specular.adapters.utils.transient import STALL_TIMEOUT_RC
 from specular.phaselib import Workspace, _logical_cwd
 from specular.resource_summary import RunDetails
 from specular.snapshotlib import SOURCE_MAP, SnapshotError
@@ -4190,6 +4191,22 @@ class TestRunLauncherExitCodes(TmpCwd):
 
     def test_plain_failure_passes_through(self) -> None:
         self.assertEqual(self._launch("exit 7\n"), 7)
+
+    def test_spent_stall_resumes_name_both_ways_on(self) -> None:
+        p = self._pipeline(f"exit {STALL_TIMEOUT_RC}\n")
+        p.run_id = "my-run"
+        p._resource_phase_key = "phase3"
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as ctx:
+            p._run_launcher("fake.sh", [])
+        self.assertEqual(ctx.exception.code, STALL_TIMEOUT_RC)
+        self.assertIn("automatic session resumes are used up", out.getvalue())
+        self.assertIn("  specular run --run-id=my-run\n", out.getvalue())
+        self.assertIn(
+            "specular run --run-id=my-run --fresh-context --skip-analysis --skip-specgen --skip-harness\n",
+            out.getvalue(),
+        )
+        self.assertIn('See "Resuming a Run" in docs/Usage.md.', out.getvalue())
 
     def test_session_change_names_both_ways_on(self) -> None:
         p = self._pipeline("exit 79\n")
