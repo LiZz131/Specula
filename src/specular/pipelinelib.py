@@ -62,6 +62,7 @@ from specular.adapters.utils.run_lock import inherited_run_lock_fds
 from specular.adapters.utils.sandbox import warn_unsupported as warn_unsandboxed_agents
 from specular.adapters.utils.switches import exit_on_invalid as exit_on_invalid_switches
 from specular.adapters.utils.switches import on as switch_on
+from specular.adapters.utils.transient import STALL_TIMEOUT_RC
 from specular.agent_config import (
     AgentConfigError,
     AgentRouting,
@@ -3791,6 +3792,8 @@ class Pipeline:
         code = 128 - returncode if returncode < 0 else returncode
         if code == SESSION_CHANGED_RC:
             self._explain_session_change()
+        elif code == STALL_TIMEOUT_RC:
+            self._explain_stall()
         raise SystemExit(code)
 
     def _attach_command(self) -> str:
@@ -3807,6 +3810,22 @@ class Pipeline:
             )
             check_off = "SPECULAR_RESUME_SESSION_CHECK=off " if switch_on("SPECULAR_RESUME_SESSION_CHECK") else ""
             log(f"  {check_off}{self._attach_command()}")
+        self._explain_fresh_restart("Otherwise restart")
+        log('See "Resuming a Run" in docs/Usage.md.')
+
+    def _explain_stall(self) -> None:
+        """Name the ways on when an agent kept stalling after its automatic resumes."""
+        log(
+            "The agent stalled (no output for the silence timeout, or an adapter watchdog "
+            "stopped it) and its automatic session resumes are used up."
+        )
+        if self.run_id:
+            log("Continue the same agent session:")
+            log(f"  {self._attach_command()}")
+        self._explain_fresh_restart("Or restart")
+        log('See "Resuming a Run" in docs/Usage.md.')
+
+    def _explain_fresh_restart(self, lead: str) -> None:
         skips = FRESH_START_SKIPS.get(self._resource_phase_key or "")
         if (
             self.run_id
@@ -3815,11 +3834,8 @@ class Pipeline:
             and not self.ci_init
             and not self.byom_path
         ):
-            log(
-                "Otherwise restart the phase in a new agent session (files are kept; the agent's conversation is lost):"
-            )
+            log(f"{lead} the phase in a new agent session (files are kept; the agent's conversation is lost):")
             log("  " + " ".join(["specular run", f"--run-id={self.run_id}", "--fresh-context", *skips]))
-        log('See "Resuming a Run" in docs/Usage.md.')
 
     def _resource_names_from_args(self, args: list[str]) -> list[str]:
         known_names = self._index_names()
