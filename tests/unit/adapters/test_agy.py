@@ -15,7 +15,7 @@ import pytest
 from specular.adapters.utils.event_stream import stream_events
 from specular.adapters.utils.policy import POLICY_BLOCKED_RC
 from specular.adapters.utils.resume import SESSION_CHANGED_RC
-from specular.adapters.utils.transient import TRANSIENT_FAILURE_RC
+from specular.adapters.utils.transient import STALL_TIMEOUT_RC, TRANSIENT_FAILURE_RC
 from specular.adapters.utils.usage import UsageTotals
 from specular.skill_refs import materialize_skill_refs, prompt_skill_ids
 
@@ -873,3 +873,323 @@ def test_sandbox_runs_agy_with_the_stop_gate_plugin(tmp_path: Path) -> None:
     args = calls.read_text().splitlines()
     assert args[args.index("--") + 1 :] == ["agy", *argv]
     assert not root.exists()
+
+
+def _pid_alive(pid: int) -> bool:
+    """True when PID exists and is not a zombie (works on Linux and macOS)."""
+    ps = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, check=False)
+    if ps.stderr:
+        raise RuntimeError(ps.stderr)
+    return ps.stdout.strip()[:1] not in ("", "Z")
+
+
+def _wait_pid_dead(pid: int, timeout_s: float = 3.0) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if not _pid_alive(pid):
+            return True
+        time.sleep(0.05)
+    return not _pid_alive(pid)
+
+
+def test_agy_post_result_shutdown_hang_preserves_success_and_kills_grandchildren(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    grandchild_pid_file = tmp_path / "grandchild.pid"
+    _make_fake_agy(
+        bin_dir,
+        f"""
+import json, signal, subprocess, sys, time
+sys.stdin.read()
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+# Grandchild inherits stdout pipe and ignores SIGTERM, mimicking a stuck
+# language server or PTY-backed daemon holding the pipe open after SUCCESS.
+gc = subprocess.Popen(
+    [sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"]
+)
+open({str(grandchild_pid_file)!r}, "w", encoding="utf-8").write(str(gc.pid))
+print(json.dumps({{"event": "init", "conversation_id": "conv-post"}}), flush=True)
+print(json.dumps({{"event": "step_update", "step_update": {{"conversation_id": "conv-post", "step_index": 1, "state": "DONE", "step_type": "agent_response", "text_delta": "DONE_OK\\n"}}}}), flush=True)
+print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-post", "status": "SUCCESS", "response": "DONE_OK\\n", "num_turns": 1}}}}), flush=True)
+time.sleep(60)
+""",
+    )
+    env = os.environ.copy()
+    env.update(
+        PATH=f"{bin_dir}:{env.get('PATH', '')}",
+        HOME=str(tmp_path / "home"),
+        SPECULAR_AGY_POST_RESULT_GRACE="0.3",
+        SPECULAR_AGY_POLL_INTERVAL="0.05",
+        SPECULAR_AGY_KILL_GRACE="0.2",
+        SPECULAR_AGY_IDLE_TIMEOUT="10",
+    )
+    log_path = tmp_path / "phase.log"
+    res = subprocess.run(
+        [str(ADAPTER_SH), "--prompt=hi", f"--log={log_path}"],
+        env=env,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    assert "DONE_OK" in log_path.read_text(encoding="utf-8")
+    gc_pid = int(grandchild_pid_file.read_text(encoding="utf-8").strip())
+    assert _wait_pid_dead(gc_pid), f"grandchild {gc_pid} survived process-group teardown"
+
+
+def test_agy_eof_before_exit_hang_preserves_success_and_kills_child(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    child_pid_file = tmp_path / "child.pid"
+    _make_fake_agy(
+        bin_dir,
+        f"""
+import json, os, signal, sys, time
+sys.stdin.read()
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+open({str(child_pid_file)!r}, "w", encoding="utf-8").write(str(os.getpid()))
+print(json.dumps({{"event": "init", "conversation_id": "conv-eof"}}), flush=True)
+print(json.dumps({{"event": "step_update", "step_update": {{"conversation_id": "conv-eof", "step_index": 1, "state": "DONE", "step_type": "agent_response", "text_delta": "EOF_OK\\n"}}}}), flush=True)
+print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-eof", "status": "SUCCESS", "response": "EOF_OK\\n", "num_turns": 1}}}}), flush=True)
+sys.stdout.flush()
+os.close(1)
+os.close(2)
+time.sleep(60)
+""",
+    )
+    env = os.environ.copy()
+    env.update(
+        PATH=f"{bin_dir}:{env.get('PATH', '')}",
+        HOME=str(tmp_path / "home"),
+        SPECULAR_AGY_EOF_EXIT_GRACE="0.3",
+        SPECULAR_AGY_POST_RESULT_GRACE="10",
+        SPECULAR_AGY_POLL_INTERVAL="0.05",
+        SPECULAR_AGY_KILL_GRACE="0.2",
+    )
+    log_path = tmp_path / "phase.log"
+    res = subprocess.run(
+        [str(ADAPTER_SH), "--prompt=hi", f"--log={log_path}"],
+        env=env,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    assert "EOF_OK" in log_path.read_text(encoding="utf-8")
+    child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+    assert _wait_pid_dead(child_pid), f"child {child_pid} survived EOF-before-exit teardown"
+
+
+def test_agy_mid_turn_silent_idle_hang_returns_stall_rc_and_captures_session(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    child_pid_file = tmp_path / "hung.pid"
+    _make_fake_agy(
+        bin_dir,
+        f"""
+import json, os, signal, sys, time
+sys.stdin.read()
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+open({str(child_pid_file)!r}, "w", encoding="utf-8").write(str(os.getpid()))
+print(json.dumps({{"event": "init", "conversation_id": "conv-stall-1"}}), flush=True)
+time.sleep(60)
+""",
+    )
+    resume_state = tmp_path / "resume.json"
+    env = os.environ.copy()
+    env.update(
+        PATH=f"{bin_dir}:{env.get('PATH', '')}",
+        HOME=str(tmp_path / "home"),
+        SPECULAR_AGY_IDLE_TIMEOUT="0.4",
+        SPECULAR_AGY_TOOL_TIMEOUT="0.6",
+        SPECULAR_AGY_POLL_INTERVAL="0.05",
+        SPECULAR_AGY_PROBE_INTERVAL="0.1",
+        SPECULAR_AGY_KILL_GRACE="0.2",
+    )
+    res = subprocess.run(
+        [str(ADAPTER_SH), "--prompt=hi", f"--log={tmp_path / 'phase.log'}", f"--resume-state={resume_state}"],
+        env=env,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert res.returncode == STALL_TIMEOUT_RC, res.stderr
+    assert "hung_idle" in res.stderr
+    assert "conv-stall-1" in res.stderr
+    assert json.loads(resume_state.read_text(encoding="utf-8"))["session_id"] == "conv-stall-1"
+    child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+    assert _wait_pid_dead(child_pid), f"hung child {child_pid} survived stall teardown"
+
+
+def test_agy_hung_tool_detected_while_workspace_and_transcript_progress_prevent_false_kill(tmp_path: Path) -> None:
+    # Part 1: hung active tool with zero progress -> hung_tool -> STALL_TIMEOUT_RC
+    bin_hung = tmp_path / "bin-hung"
+    bin_hung.mkdir()
+    _make_fake_agy(
+        bin_hung,
+        """
+import json, sys, time
+sys.stdin.read()
+print(json.dumps({"event": "init", "conversation_id": "conv-tool-hung"}), flush=True)
+print(json.dumps({"event": "step_update", "step_update": {"conversation_id": "conv-tool-hung", "step_index": 1, "state": "ACTIVE", "step_type": "tool", "tool_name": "run_command"}}), flush=True)
+time.sleep(60)
+""",
+    )
+    gate_dir = tmp_path / "finding-1"
+    gate_dir.mkdir()
+    env_hung = os.environ.copy()
+    env_hung.update(
+        PATH=f"{bin_hung}:{env_hung.get('PATH', '')}",
+        HOME=str(tmp_path / "home"),
+        SPECULAR_WORK_DIR=str(tmp_path),
+        SPECULAR_STOP_GATE_WORK_DIR=str(gate_dir),
+        SPECULAR_AGY_IDLE_TIMEOUT="0.3",
+        SPECULAR_AGY_TOOL_TIMEOUT="0.5",
+        SPECULAR_AGY_POLL_INTERVAL="0.05",
+        SPECULAR_AGY_PROBE_INTERVAL="0.1",
+        SPECULAR_AGY_KILL_GRACE="0.2",
+    )
+    res_hung = subprocess.run(
+        [str(ADAPTER_SH), "--prompt=hi", f"--log={gate_dir / 'turn.log'}"],
+        env=env_hung,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert res_hung.returncode == STALL_TIMEOUT_RC, res_hung.stderr
+    assert "hung_tool" in res_hung.stderr
+    assert "run_command" in res_hung.stderr
+
+    # Part 2: stdout is silent past tool_timeout + idle_timeout, but workspace file and
+    # agy transcript keep advancing -> no false positive; completes with exit 0.
+    bin_active = tmp_path / "bin-active"
+    bin_active.mkdir()
+    home_dir = tmp_path / "home-active"
+    transcript = (
+        home_dir
+        / ".gemini"
+        / "antigravity-cli"
+        / "brain"
+        / "conv-active"
+        / ".system_generated"
+        / "logs"
+        / "transcript.jsonl"
+    )
+    progress_file = gate_dir / "repro.log"
+    _make_fake_agy(
+        bin_active,
+        f"""
+import json, pathlib, sys, time
+sys.stdin.read()
+print(json.dumps({{"event": "init", "conversation_id": "conv-active"}}), flush=True)
+print(json.dumps({{"event": "step_update", "step_update": {{"conversation_id": "conv-active", "step_index": 1, "state": "ACTIVE", "step_type": "tool", "tool_name": "run_command"}}}}), flush=True)
+transcript = pathlib.Path({str(transcript)!r})
+transcript.parent.mkdir(parents=True, exist_ok=True)
+progress = pathlib.Path({str(progress_file)!r})
+for i in range(6):
+    time.sleep(0.18)
+    if i < 3:
+        with progress.open("a", encoding="utf-8") as fh:
+            fh.write(f"build step {{i}}\\n")
+    else:
+        with transcript.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({{"step": i}}) + "\\n")
+print(json.dumps({{"event": "step_update", "step_update": {{"conversation_id": "conv-active", "step_index": 1, "state": "DONE", "step_type": "tool", "tool_name": "run_command"}}}}), flush=True)
+print(json.dumps({{"event": "step_update", "step_update": {{"conversation_id": "conv-active", "step_index": 2, "state": "DONE", "step_type": "agent_response", "text_delta": "ACTIVE_OK\\n"}}}}), flush=True)
+print(json.dumps({{"event": "result", "result": {{"conversation_id": "conv-active", "status": "SUCCESS", "response": "ACTIVE_OK\\n", "num_turns": 1}}}}), flush=True)
+""",
+    )
+    env_active = os.environ.copy()
+    env_active.update(
+        PATH=f"{bin_active}:{env_active.get('PATH', '')}",
+        HOME=str(home_dir),
+        SPECULAR_WORK_DIR=str(tmp_path),
+        SPECULAR_STOP_GATE_WORK_DIR=str(gate_dir),
+        SPECULAR_AGY_IDLE_TIMEOUT="0.45",
+        SPECULAR_AGY_TOOL_TIMEOUT="0.6",
+        SPECULAR_AGY_POLL_INTERVAL="0.05",
+        SPECULAR_AGY_PROBE_INTERVAL="0.08",
+        SPECULAR_AGY_KILL_GRACE="0.2",
+    )
+    log_active = gate_dir / "turn-active.log"
+    res_active = subprocess.run(
+        [str(ADAPTER_SH), "--prompt=hi", f"--log={log_active}"],
+        env=env_active,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert res_active.returncode == 0, res_active.stderr
+    assert "ACTIVE_OK" in log_active.read_text(encoding="utf-8")
+
+
+def test_agy_wall_timeout_and_native_stall_rc_masking(tmp_path: Path) -> None:
+    # Wall ceiling terminates an endlessly chatty loop.
+    bin_wall = tmp_path / "bin-wall"
+    bin_wall.mkdir()
+    _make_fake_agy(
+        bin_wall,
+        """
+import json, sys, time
+sys.stdin.read()
+print(json.dumps({"event": "init", "conversation_id": "conv-wall"}), flush=True)
+for i in range(100):
+    print(json.dumps({"event": "step_update", "step_update": {"conversation_id": "conv-wall", "step_index": i + 1, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "tick\\n"}}), flush=True)
+    time.sleep(0.08)
+""",
+    )
+    env_wall = os.environ.copy()
+    env_wall.update(
+        PATH=f"{bin_wall}:{env_wall.get('PATH', '')}",
+        HOME=str(tmp_path / "home"),
+        SPECULAR_AGY_IDLE_TIMEOUT="0",
+        SPECULAR_AGY_TOOL_TIMEOUT="0",
+        SPECULAR_AGY_WALL_TIMEOUT="0.35",
+        SPECULAR_AGY_POLL_INTERVAL="0.05",
+        SPECULAR_AGY_KILL_GRACE="0.2",
+    )
+    res_wall = subprocess.run(
+        [str(ADAPTER_SH), "--prompt=hi", f"--log={tmp_path / 'wall.log'}"],
+        env=env_wall,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert res_wall.returncode == STALL_TIMEOUT_RC, res_wall.stderr
+    assert "hung_wall" in res_wall.stderr
+
+    # A native CLI exit matching STALL_TIMEOUT_RC (not triggered by our watchdog) must be masked to 1.
+    bin_mask = tmp_path / "bin-mask"
+    bin_mask.mkdir()
+    _make_fake_agy(
+        bin_mask,
+        f"""
+import sys
+sys.stdin.read()
+sys.exit({STALL_TIMEOUT_RC})
+""",
+    )
+    env_mask = os.environ.copy()
+    env_mask.update(PATH=f"{bin_mask}:{env_mask.get('PATH', '')}", HOME=str(tmp_path / "home"))
+    res_mask = subprocess.run(
+        [str(ADAPTER_SH), "--prompt=hi", f"--log={tmp_path / 'mask.log'}"],
+        env=env_mask,
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert res_mask.returncode == 1, res_mask.stderr

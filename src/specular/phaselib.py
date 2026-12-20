@@ -46,7 +46,7 @@ from specular.adapters.utils.policy import POLICY_BLOCKED_RC
 from specular.adapters.utils.sandbox import warn_unsupported as warn_unsandboxed_agents
 from specular.adapters.utils.switches import exit_on_invalid as exit_on_invalid_switches
 from specular.adapters.utils.switches import on as switch_on
-from specular.adapters.utils.transient import AUTH_REFRESH_FAILURE_RC, TRANSIENT_FAILURE_RC
+from specular.adapters.utils.transient import AUTH_REFRESH_FAILURE_RC, STALL_TIMEOUT_RC, TRANSIENT_FAILURE_RC
 from specular.agent_config import codex_profile_name_error
 from specular.context_control import CONFIRMATION_YIELD_RC, CONTEXT_CONTROL_PHASES
 from specular.notes import notes_section
@@ -93,6 +93,10 @@ DEFAULT_TRANSIENT_RESUMES = 20
 # A credential-refresh race clears on the next attempt; a dead login does not,
 # so it must fail in bounded time instead of using the full transient budget.
 AUTH_REFRESH_RESUMES = 2
+# A hung CLI invocation is restarted in the same native session so stuck
+# background tasks are dropped while preserving workspace files. Keep the cap
+# small so a genuinely broken job fails fast instead of looping 20 times.
+STALL_TIMEOUT_RESUMES = 3
 TRANSIENT_RESUME_BACKOFF_MAX_SECONDS = 60.0
 BYOM_PATH_ENV = "SPECULAR_BYOM_PATH"
 
@@ -221,6 +225,8 @@ The previous invocation was interrupted because the provider blocked a response 
 """
 
 _SESSION_RESUME_PROMPT = """Continue the current Specular task from this exact session. The previous invocation was interrupted by a temporary provider, capacity, or transport failure. Preserve completed work, inspect the current workspace, and finish every remaining deliverable. Do not restart completed analysis."""
+
+_STALL_SESSION_RESUME_PROMPT = """Continue the current Specular task from this exact session. The previous invocation stalled with no progress and was restarted, which stopped any hung background tasks. Preserve valid files already written in the workspace, check any command output already captured, and finish every remaining deliverable without restarting completed work. If a build or test command hung waiting on terminal stdin or a background daemon (such as Gradle), rerun it non-interactively with `< /dev/null`, `--no-daemon`/`--console=plain` where applicable, and `timeout -k 10s <duration> ...`. Stop or cancel any lingering background tasks before emitting your final response."""
 
 _MANUAL_SESSION_RESUME_PROMPT = """Continue the current Specular task from this exact session. The previous run ended before this work was accepted. Inspect the latest failure for this task in the pipeline log (`$SPECULAR_PIPELINE_LOG` when set) and any relevant `error.txt`. If artifact validation failed, fix the reported issues and recheck the required deliverables before submitting again; do not merely repeat the previous response. Preserve completed work, inspect the current workspace, and finish every remaining deliverable. Do not restart completed analysis."""
 
@@ -417,19 +423,30 @@ def _transient_resume_delay(attempt: int) -> float:
 def _transient_resume_limit(rc: int, transient_resumes: int) -> int | None:
     """Session-resume budget for a retryable adapter status, else None.
 
-    Both statuses resume the exact session and share one transient cursor. A
-    credential-refresh failure is retried only while that cursor is below its
-    small cap, so a turn never spends more than the cap on a dead login.
+    Retryable statuses resume the exact session and share one transient cursor.
+    Credential-refresh failures and stalled invocations are capped tightly so a
+    dead login or persistently wedged job fails in bounded time instead of
+    consuming the full transient budget.
     """
     if rc == TRANSIENT_FAILURE_RC:
         return transient_resumes
     if rc == AUTH_REFRESH_FAILURE_RC:
         return min(transient_resumes, AUTH_REFRESH_RESUMES)
+    if rc == STALL_TIMEOUT_RC:
+        return min(transient_resumes, STALL_TIMEOUT_RESUMES)
     return None
 
 
 def _transient_failure_label(rc: int) -> str:
-    return "credential refresh failure" if rc == AUTH_REFRESH_FAILURE_RC else "temporary provider failure"
+    if rc == AUTH_REFRESH_FAILURE_RC:
+        return "credential refresh failure"
+    if rc == STALL_TIMEOUT_RC:
+        return "stalled agent invocation"
+    return "temporary provider failure"
+
+
+def _transient_retry_reason(rc: int) -> str:
+    return "stall" if rc == STALL_TIMEOUT_RC else "transient"
 
 
 def _retry_prompt(original: str, reason: str, *, resumable: bool, manual_extra: str = "") -> str:
@@ -473,6 +490,8 @@ def _select_retry_prompt(original: str, reason: str, *, resumable: bool, manual_
         return _POLICY_SESSION_RESUME_PROMPT
     if reason == "manual":
         return _MANUAL_SESSION_RESUME_PROMPT + manual_extra
+    if reason == "stall":
+        return _STALL_SESSION_RESUME_PROMPT
     if reason in {"rate_limit", "transient"}:
         return _SESSION_RESUME_PROMPT
     return original
@@ -1580,7 +1599,7 @@ class Phase:
                                         policy_attempt=completed_agent.policy_attempt,
                                         transient_attempt=next_transient_attempt,
                                         invocation_attempt=completed_agent.invocation_attempt + 1,
-                                        retry_reason="transient",
+                                        retry_reason=_transient_retry_reason(rc),
                                         ready_at=time.monotonic() + delay,
                                     ),
                                 )
@@ -2537,7 +2556,7 @@ def run_agent_blocking(
                 transient_limit = _transient_resume_limit(rc, transient_resumes)
                 if transient_limit is not None and state.transient_attempt < transient_limit:
                     state.transient_attempt += 1
-                    state.retry_reason = "transient"
+                    state.retry_reason = _transient_retry_reason(rc)
                     persist_cursor()
                     delay = _transient_resume_delay(state.transient_attempt)
                     mode = "resuming the exact session" if resume_state.is_file() else "retrying the original request"
@@ -4169,7 +4188,7 @@ Output:
                             policy_attempt=request.policy_attempt,
                             transient_attempt=next_transient_attempt,
                             invocation_attempt=request.invocation_attempt + 1,
-                            retry_reason="transient",
+                            retry_reason=_transient_retry_reason(rc),
                         )
                         continue
                     if rc != 0:

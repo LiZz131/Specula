@@ -15,7 +15,7 @@ from typing import Any
 
 from specular import ci_init, ci_result, ci_verdict, persistent_findings, quota, resumelib
 from specular.adapters.utils.policy import POLICY_BLOCKED_RC
-from specular.adapters.utils.transient import AUTH_REFRESH_FAILURE_RC, TRANSIENT_FAILURE_RC
+from specular.adapters.utils.transient import AUTH_REFRESH_FAILURE_RC, STALL_TIMEOUT_RC, TRANSIENT_FAILURE_RC
 from specular.ci_identity import check_key
 from specular.ci_inheritance import register_candidate
 from specular.ci_store import CIError, CIStore, freeze_source, git, read_json, write_json
@@ -30,6 +30,7 @@ PROVIDER_FAILURES = {
     quota.RATE_LIMIT_RC: "rate_limit",
     TRANSIENT_FAILURE_RC: "temporary",
     AUTH_REFRESH_FAILURE_RC: "credentials",
+    STALL_TIMEOUT_RC: "stall",
     POLICY_BLOCKED_RC: "policy",
 }
 INTERRUPTED_EXIT_CODES = frozenset(128 + signum for signum in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM))
