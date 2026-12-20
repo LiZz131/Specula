@@ -1461,6 +1461,25 @@ class TestParsing(TmpCwd):
         self.assertEqual(disabled.transient_resumes, 0)
         self.assertIn("--transient-resumes=0", disabled._phase_args(["t"]))
 
+    def test_silence_timeout_default_and_explicit_value_are_forwarded(self) -> None:
+        for argv, minutes in (([], 70), (["--silence-timeout=15"], 15), (["--silence-timeout=0"], 0)):
+            with self.subTest(argv=argv):
+                p = pl.Pipeline()
+                self.assertIsNone(p.parse_args([*argv, "t|g|l|r"]))
+                self.assertEqual(p.silence_timeout, minutes)
+                self.assertIn(f"--silence-timeout={minutes}", p._phase_args(["t"]))
+                self.assertEqual(p._resume_configuration_document()["silence_timeout"], minutes)
+
+    def test_run_saved_without_a_silence_timeout_restores_the_default(self) -> None:
+        original = pl.Pipeline()
+        self.assertIsNone(original.parse_args(["--silence-timeout=0", "t|g|l|r"]))
+        saved = original._resume_configuration_document()
+        del saved["silence_timeout"]
+        resumed = pl.Pipeline()
+        self.assertIsNone(resumed.parse_args(["--run-id=existing"]))
+        resumed._restore_resume_configuration(saved)
+        self.assertEqual(resumed.silence_timeout, 70)
+
     def test_invalid_transient_resume_budget_is_rejected_at_parse(self) -> None:
         for value in ("", "-1", "1.5", "bad", "+1"):
             with self.subTest(value=value):
@@ -2447,6 +2466,7 @@ class TestRunReview(TmpCwd):
         self.assertIn("--claude-alias=claude", args)
         self.assertIn("--policy-retries=20", args)
         self.assertIn("--transient-resumes=20", args)
+        self.assertIn("--silence-timeout=70", args)
         self.assertEqual(args[-1], "footest")
 
     def test_explicit_policy_retry_budget_reaches_review(self) -> None:

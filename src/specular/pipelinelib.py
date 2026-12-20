@@ -81,11 +81,13 @@ from specular.output_index import (
 from specular.phaselib import (
     BYOM_PATH_ENV,
     DEFAULT_POLICY_RETRIES,
+    DEFAULT_SILENCE_TIMEOUT,
     DEFAULT_TRANSIENT_RESUMES,
     Workspace,
     _logical_cwd,
     _normalize_artifact_dir,
     _parse_policy_retries,
+    _parse_silence_timeout,
     _parse_transient_resumes,
     _wc_l,
 )
@@ -201,6 +203,8 @@ Options:
   --max-turns=N          Max agent turns (default: 0 = unlimited)
   --policy-retries=N     Policy-block recovery retries after the initial attempt (default: 40; 0 disables)
   --transient-resumes=N  Transient provider/transport session resumes after the initial attempt (default: 20; 0 disables)
+  --silence-timeout=MIN  Stop an agent that prints nothing for MIN minutes and resume its session,
+                         at most 3 times (default: 70; 0 disables; may change on --run-id)
   --agent=NAME           Agent adapter to use (default: claude-code; e.g., claude-code, codex, copilot-cli, cursor-cli, kiro-cli, opencode, pi, agy)
   --agent-config=PATH    JSON file selecting an agent/model profile per phase
   --claude-alias=NAME    Claude CLI profile (default: claude)
@@ -431,6 +435,8 @@ class Pipeline:
         self.transient_resumes = DEFAULT_TRANSIENT_RESUMES
         self._policy_retries_given = False
         self._transient_resumes_given = False
+        self.silence_timeout = DEFAULT_SILENCE_TIMEOUT
+        self._silence_timeout_given = False
         self.dry_run = False
         self._runtime_stack: contextlib.ExitStack | None = None
         self.skip_analysis = False
@@ -637,6 +643,17 @@ class Pipeline:
                 except ValueError:
                     print(
                         f"ERROR: --transient-resumes must be a non-negative integer, got '{raw}'",
+                        file=sys.stderr,
+                    )
+                    return 1
+            elif arg.startswith("--silence-timeout="):
+                self._silence_timeout_given = True
+                raw = arg.split("=", 1)[1]
+                try:
+                    self.silence_timeout = _parse_silence_timeout(raw)
+                except ValueError:
+                    print(
+                        f"ERROR: --silence-timeout must be a non-negative integer, got '{raw}'",
                         file=sys.stderr,
                     )
                     return 1
@@ -1229,6 +1246,7 @@ class Pipeline:
             **({"agy_project": resolved_agy_project} if resolved_agy_project is not None else {}),
             "policy_retries": self.policy_retries,
             "transient_resumes": self.transient_resumes,
+            "silence_timeout": self.silence_timeout,
             "max_parallel": self.max_parallel,
             "max_turns": self.max_turns,
             "confirm_legacy": self.confirm_legacy,
@@ -1443,6 +1461,17 @@ class Pipeline:
                     )
             else:
                 setattr(self, attr, value)
+
+        # Runs saved before this option have none. An attach may change it (resolve_run_dir saves it).
+        stored_silence_timeout = raw.get("silence_timeout", DEFAULT_SILENCE_TIMEOUT)
+        if (
+            not isinstance(stored_silence_timeout, int)
+            or isinstance(stored_silence_timeout, bool)
+            or stored_silence_timeout < 0
+        ):
+            raise resumelib.ResumeError("invalid stored silence_timeout")
+        if not self._silence_timeout_given:
+            self.silence_timeout = stored_silence_timeout
 
         stored_repair_rounds = raw.get("max_repair_rounds")
         if not isinstance(stored_repair_rounds, str) or re.fullmatch(r"[0-9]+", stored_repair_rounds) is None:
@@ -2014,6 +2043,13 @@ class Pipeline:
             except resumelib.ResumeError as exc:
                 print(f"ERROR: {exc}", file=sys.stderr)
                 return fail()
+        elif self._silence_timeout_given:
+            # Keep the new silence timeout for later attaches. Runs from before
+            # resume checkpoints have no configuration to update.
+            with contextlib.suppress(resumelib.ResumeError):
+                configuration = resumelib.load_configuration(self.run_dir)
+                configuration["silence_timeout"] = self.silence_timeout
+                resumelib.save_configuration(self.run_dir, configuration)
         if not attached_ambient:
             # runs/latest -> <run-id>; symlink+rename so readers never see a gap
             with contextlib.suppress(OSError):
@@ -2151,6 +2187,7 @@ class Pipeline:
             ),
             "policy_retries": self.policy_retries,
             "transient_resumes": self.transient_resumes,
+            "silence_timeout": self.silence_timeout,
             "claude_alias": self.claude_alias,
             **({"agy_project": resolved_agy_project} if resolved_agy_project is not None else {}),
             "artifact": self.artifact,
@@ -3639,6 +3676,7 @@ class Pipeline:
             f"--max-turns={self.max_turns}",
             f"--policy-retries={self.policy_retries}",
             f"--transient-resumes={self.transient_resumes}",
+            f"--silence-timeout={self.silence_timeout}",
             f"--agent={selection.agent}",
             f"--claude-alias={self.claude_alias}",
             *self._agy_project_args(selection),
@@ -3846,6 +3884,7 @@ class Pipeline:
             *self._agy_project_args(selection),
             f"--policy-retries={self.policy_retries}",
             f"--transient-resumes={self.transient_resumes}",
+            f"--silence-timeout={self.silence_timeout}",
             *self._model_effort_args(selection),
             *names,
         ]
@@ -4558,6 +4597,7 @@ class Pipeline:
         print(f"Max turns:    {self.max_turns}")
         print(f"Policy retries: {self.policy_retries}")
         print(f"Transient resumes: {self.transient_resumes}")
+        print(f"Silence timeout: {self.silence_timeout} min")
         if self.agent_routing is None and self._restored_routes is None:
             default = self._agent_selection()
             model, effort = self._resolved_run_tuning(default)
