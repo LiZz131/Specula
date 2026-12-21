@@ -40,8 +40,8 @@ def _check_resumed(result: subprocess.CompletedProcess[str], calls: Path, inject
     assert result.returncode == 0, result
     runs = agent_command.task_runs(calls)
     assert len(runs) == 2, (runs, result)
-    assert agent_command.SESSION not in runs[0], (runs, result)
-    assert agent_command.SESSION in runs[1], (runs, result)
+    assert agent_command.SESSION not in runs[0]["task"], (runs, result)
+    assert agent_command.SESSION in runs[1]["task"], (runs, result)
     assert not [line for line in agent_command.errors(result.stderr) if injected not in line], result
 
 
