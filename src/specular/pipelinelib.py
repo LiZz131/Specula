@@ -469,6 +469,7 @@ class Pipeline:
         self.resume_notices: list[str] = []
         self.checker = "tlc"
         self._checker_binary: Path | None = None
+        self._checker_env: dict[str, str] = {}
         self._checker_given = False
         self.agent = "claude-code"
         self._agent_given = False
@@ -1221,11 +1222,14 @@ class Pipeline:
         if self.dry_run:
             return None
         # GitHub CI computes the cache key before the execution preflight.
-        return runtime.checker_version(self._resolve_checker())
+        binary = self._resolve_checker()
+        return runtime.checker_version(binary, env=self._checker_env)
 
     def _resolve_checker(self) -> Path | None:
         if self.checker != "tlc" and self._checker_binary is None and not self.dry_run:
-            self._checker_binary = runtime.native_checker(self.checker)
+            binary = runtime.native_checker(self.checker)
+            self._checker_env = runtime.native_checker_env(binary)
+            self._checker_binary = binary
         return self._checker_binary
 
     def _resume_configuration_document(self) -> dict[str, Any]:
@@ -3695,6 +3699,7 @@ class Pipeline:
         env.pop("SPECULAR_TLC_BINARY", None)
         if self._checker_binary is not None:
             env["SPECULAR_TLC_BINARY"] = str(self._checker_binary)
+            env.update(self._checker_env)
         for key in (RESOURCE_INVOCATION_ENV, RESOURCE_ROOT_ENV, RESOURCE_PHASE_ENV):
             env.pop(key, None)
         if self.keep_original:

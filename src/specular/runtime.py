@@ -489,7 +489,22 @@ def native_checker(name: str) -> Path:
     return Path(binary).absolute()
 
 
-def checker_version(binary: Path | None) -> str | None:
+def native_checker_env(binary: Path) -> dict[str, str]:
+    """Pin companion executables before version probes or phases change directory."""
+    if binary.name != "statehound":
+        return {}
+    override = os.environ.get("STATEHOUND_EVERYSTATE")
+    if override:
+        engine = shutil.which(override)
+    else:
+        sibling = binary.resolve().with_name("everystate")
+        engine = shutil.which(str(sibling)) or shutil.which("everystate")
+    if not engine:
+        raise ValueError("Cannot find everystate for Statehound. Set STATEHOUND_EVERYSTATE to its executable.")
+    return {"STATEHOUND_EVERYSTATE": str(Path(engine).absolute())}
+
+
+def checker_version(binary: Path | None, *, env: dict[str, str] | None = None) -> str | None:
     """Read the selected build once per run. Metadata must not block a check."""
     if binary is None:
         try:
@@ -502,6 +517,7 @@ def checker_version(binary: Path | None) -> str | None:
     try:
         output = subprocess.check_output(
             [str(binary), "--version"],
+            env={**os.environ, **env} if env else None,
             cwd=ROOT,
             stdin=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -510,9 +526,14 @@ def checker_version(binary: Path | None) -> str | None:
             timeout=5,
         )
         if output.strip():
-            return output.strip().partition("\n")[0][:200]
+            version = output.strip().partition("\n")[0][:200]
+            if binary.name != "statehound" or re.search(r"sha256:[0-9a-f]{64}", version):
+                return version
     except ERRORS:
         pass
+    if binary.name == "statehound":
+        # A wrapper-only digest cannot distinguish different everystate builds.
+        return None
     # A backend without --version must not share a CI identity with every other build.
     try:
         return "sha256:" + digest(binary)

@@ -129,6 +129,10 @@ def prepare_environment(env: dict[str, str], log: Path, root: Path = ROOT) -> No
             "SPECULAR_TLC_SCOPE",
         }
     }
+    if env.get("SPECULAR_TLC_BACKEND") == "statehound":
+        for key in ("STATEHOUND_EVERYSTATE", "STATEHOUND_HUNTERS", "STATEHOUND_HUNT_OPTS"):
+            if key in env:
+                tool_env[key] = env[key]
     tool_env.update(
         {
             "SPECULAR_ROOT": str(root),

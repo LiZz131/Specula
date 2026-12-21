@@ -463,6 +463,24 @@ For WarpSpec, `-m` and `-M` reserve their sum against the shared budget (1G each
 
 With `-C`, inspect the log even after a successful exit. WarpSpec can report one representative trace for many violations of the same invariant. Omit `-C` when requesting a JSON counterexample (`-j`), simulation (`-S`), or checkpointing.
 
+### Statehound
+
+[Statehound](https://github.com/allthingssecurity/statehound) is an experimental backend for model checking and simulation. Install Statehound 0.4.2 or later and its `everystate` engine on `PATH` or together in `lib/` under the [tool directory](#tool-and-data-directories). Specular looks for `everystate` beside `statehound` first, then on `PATH`. Set `STATEHOUND_EVERYSTATE` to select a different executable.
+
+```bash
+specular run mysys --artifact=/path/to/repo --checker=statehound
+```
+
+Resuming a run keeps its checker. Implementation trace validation still uses TLC. Specular disables Statehound's local result cache. CI uses the engine SHA-256 recorded in `run.json` to distinguish builds that report the same version.
+
+Statehound can run guided searches (hunters) alongside the exhaustive search. Each hunter counts as one worker. Set `STATEHOUND_HUNTERS` to choose the count or `0` to disable hunters.
+
+- `-w auto` reserves one worker per CPU, including up to two hunters by default. Specular reduces the hunter count as needed to leave at least one worker for exhaustive search, even if you set the count explicitly.
+- `-w N` reserves N search workers plus the hunters. By default, `-w 1` reserves two workers in total and `-w 4` reserves six.
+- JSON traces (`-j`) and simulation (`-S`) use only search workers.
+
+`-m` and `-M` reserve their sum against the shared budget (1G each by default). They do not cap native memory use. Omit `-C` and `-A` and leave checkpoints off (`-k 0`).
+
 ## Resuming a Run
 
 Use a stable ID when a run may need to be resumed:

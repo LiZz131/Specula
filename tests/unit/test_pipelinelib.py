@@ -4340,6 +4340,25 @@ class TestRunLauncherExitCodes(TmpCwd):
             p._run_launcher("fake.sh", [])
         self.assertEqual(captured.read_text().strip(), str(binary))
 
+    def test_statehound_keeps_the_engine_selected_before_chdir(self) -> None:
+        captured = self.tmp / "selected"
+        folder = self.tmp / "bin"
+        folder.mkdir()
+        work = self.tmp / "work"
+        work.mkdir()
+        for path in (folder / "statehound", folder / "everystate", self.tmp / "everystate", work / "everystate"):
+            path.write_text("#!/bin/sh\nexit 0\n")
+            path.chmod(0o755)
+        for override, expected in (("", folder / "everystate"), ("./everystate", self.tmp / "everystate")):
+            p = self._pipeline(f'echo "$STATEHOUND_EVERYSTATE" > "{captured}"\n')
+            with mock.patch.dict(os.environ, {"PATH": f"bin:{os.environ['PATH']}", "STATEHOUND_EVERYSTATE": override}):
+                self.assertIsNone(p.parse_args(["--checker=statehound", "sample"]))
+                p.runtime_requirements()
+                os.chdir(work)
+                p._run_launcher("fake.sh", [])
+                os.chdir(self.tmp)
+            self.assertEqual(captured.read_text().strip(), str(expected))
+
     def test_phase_receives_explicit_tlc_resource_limits(self) -> None:
         captured = self.tmp / "resources"
         p = self._pipeline(
