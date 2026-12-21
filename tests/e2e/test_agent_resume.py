@@ -65,7 +65,7 @@ def test_every_agent_resumes_its_session_after_a_dropped_connection(tmp_path: Pa
 
 def _processes_under(directory: Path) -> list[int]:
     """Every live process that runs a program or script under the directory."""
-    table = subprocess.run(["ps", "-A", "-o", "pid=,args="], capture_output=True, text=True, check=True).stdout
+    table = subprocess.run(["ps", "-ww", "-A", "-o", "pid=,args="], capture_output=True, text=True, check=True).stdout
     return [int(line.split(None, 1)[0]) for line in table.splitlines() if str(directory) in line]
 
 
@@ -112,7 +112,13 @@ def test_every_agent_resumes_its_session_when_the_user_attaches(tmp_path: Path, 
             first.wait(timeout=60)
         else:
             _crash(tmp_path)
-            first.wait(timeout=60)
+            try:
+                first.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                table = subprocess.run(
+                    ["ps", "-ww", "-A", "-o", "pid=,ppid=,stat=,args="], capture_output=True, text=True
+                )
+                raise AssertionError(f"pid {first.pid} survived the crash\n{table.stdout}") from None
     deadline = time.monotonic() + 30
     while _processes_under(tmp_path) and time.monotonic() < deadline:
         time.sleep(0.1)
