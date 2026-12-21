@@ -4,8 +4,11 @@ An adapter runs its Python code with `$SPECULAR_PYTHON` when it is set (the inst
 `specular` command sets it to its own interpreter) and with the first `python3` on
 `PATH` otherwise (the repository's `./specular` script). `specular setup` checks the
 same interpreter for Python 3.10 or newer, so both ways are tested here with the
-interpreter that runs the tests. The adapters come from the directory, so a new one is
-covered without editing this file, and every adapter must pass the same checks.
+interpreter that runs the tests. When `SPECULAR_PYTHON` is set, the `python3` first on
+`PATH` fails loudly, so an adapter that ignores the variable fails the test. The
+adapters come from the directory, so a new one is covered without editing this file,
+and every adapter must pass the same checks. (`codex.sh` and `copilot-cli.sh` print
+their help from bash and run no Python for `--help`.)
 """
 
 from __future__ import annotations
@@ -17,19 +20,28 @@ from pathlib import Path
 import pytest
 
 ADAPTERS = sorted((Path(__file__).resolve().parents[2] / "scripts/launch/adapters").glob("*.sh"))
+assert ADAPTERS, "no adapters found"
+
+
+def _python3(directory: Path, body: str) -> None:
+    directory.mkdir()
+    script = directory / "python3"
+    script.write_text(f"#!/bin/sh\n{body}\n")
+    script.chmod(0o755)
 
 
 @pytest.mark.parametrize("via", ["SPECULAR_PYTHON", "PATH"])
 @pytest.mark.parametrize("adapter", ADAPTERS, ids=lambda path: path.stem)
-def test_adapter_answers_help(tmp_path: Path, adapter: Path, via: str) -> None:
-    env = {"HOME": str(tmp_path), "PATH": "/usr/bin:/bin"}
+def test_every_adapter_answers_help_with_the_python_setup_accepts(tmp_path: Path, adapter: Path, via: str) -> None:
+    env = {"HOME": str(tmp_path)}
     if via == "SPECULAR_PYTHON":
         env["SPECULAR_PYTHON"] = sys.executable
+        _python3(tmp_path / "bin", 'echo "python3 on PATH used despite SPECULAR_PYTHON" >&2; exit 1')
     else:
-        (tmp_path / "python3").symlink_to(sys.executable)
-        env["PATH"] = f"{tmp_path}:{env['PATH']}"
+        _python3(tmp_path / "bin", f'exec "{sys.executable}" "$@"')
+    env["PATH"] = f"{tmp_path / 'bin'}:/usr/bin:/bin"
     result = subprocess.run(
         ["bash", str(adapter), "--help"], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60
     )
-    assert (result.returncode, result.stderr) == (0, ""), result.stderr
-    assert result.stdout.strip()
+    assert (result.returncode, result.stderr) == (0, ""), result
+    assert result.stdout.strip(), result
