@@ -1,0 +1,1911 @@
+diff --git old-source/README.md new-source/README.md
+index 05b325a..e7d7510 100644
+--- old-source/README.md
++++ new-source/README.md
+@@ -58,12 +58,15 @@ Currently openraft is the consensus engine of meta-service cluster in [databend]
+ 
+ - [ ] Goal performance is 1,000,000 put/sec.
+ 
+-    - 2022 Jul 01: 41,000 put/sec.
++    Bench history:
++    - 2022 Jul 01: 41,000 put/sec; ns/op: 23,255;
++    - 2022 Jul 07: 43,000 put/sec; ns/op: 23,218; [hash](url) Use `Progress` to track replication.
+ 
+     Run the benchmark: `make bench_cluster_of_3`
+ 
+     Benchmark setting:
+     - No network.
++    - In memory store.
+     - A cluster of 3 nodes on one server.
+     - Single client.
+ 
+diff --git old-source/openraft/src/core/admin.rs new-source/openraft/src/core/admin.rs
+index f960e61..96b7c4c 100644
+--- old-source/openraft/src/core/admin.rs
++++ new-source/openraft/src/core/admin.rs
+@@ -33,6 +33,7 @@ use crate::Node;
+ use crate::RaftNetworkFactory;
+ use crate::RaftStorage;
+ use crate::RaftTypeConfig;
++use crate::StorageError;
+ 
+ impl<'a, C: RaftTypeConfig, N: RaftNetworkFactory<C>, S: RaftStorage<C>> LeaderState<'a, C, N, S> {
+     // add node into learner,return true if the node is already a member or learner
+@@ -274,7 +275,10 @@ impl<'a, C: RaftTypeConfig, N: RaftNetworkFactory<C>, S: RaftStorage<C>> LeaderS
+     }
+ 
+     #[tracing::instrument(level = "debug", skip_all)]
+-    async fn run_engine_commands<'p>(&mut self, input_entries: &[EntryRef<'p, C>]) -> Result<(), Fatal<C::NodeId>> {
++    pub(crate) async fn run_engine_commands<'p>(
++        &mut self,
++        input_entries: &[EntryRef<'p, C>],
++    ) -> Result<(), StorageError<C::NodeId>> {
+         if tracing::enabled!(Level::DEBUG) {
+             tracing::debug!("LeaderState run command: start...");
+             for c in self.core.engine.commands.iter() {
+diff --git old-source/openraft/src/core/leader_state.rs new-source/openraft/src/core/leader_state.rs
+index 42834fe..82df708 100644
+--- old-source/openraft/src/core/leader_state.rs
++++ new-source/openraft/src/core/leader_state.rs
+@@ -16,11 +16,13 @@ use crate::raft::RaftMsg;
+ use crate::raft::RaftRespTx;
+ use crate::raft_types::RaftLogId;
+ use crate::replication::ReplicaEvent;
++use crate::replication::UpdateReplication;
+ use crate::runtime::RaftRuntime;
+ use crate::summary::MessageSummary;
+ use crate::versioned::Versioned;
+ use crate::Entry;
+ use crate::EntryPayload;
++use crate::LogIdOptionExt;
+ use crate::RaftNetworkFactory;
+ use crate::RaftStorage;
+ use crate::RaftTypeConfig;
+@@ -185,14 +187,17 @@ impl<'a, C: RaftTypeConfig, N: RaftNetworkFactory<C>, S: RaftStorage<C>> RaftRun
+     {
+         // Run leader specific commands or pass non leader specific commands to self.core.
+         match cmd {
+-            Command::LeaderCommit { ref upto } => {
+-                for ent in input_entries.iter() {
+-                    let log_id = ent.get_log_id();
+-                    if log_id <= upto {
+-                        self.client_request_post_commit(log_id.index).await?;
+-                    } else {
+-                        break;
+-                    }
++            Command::ReplicateCommitted { committed } => {
++                for node in self.nodes.values() {
++                    let _ = node.repl_stream.repl_tx.send(UpdateReplication {
++                        last_log_id: None,
++                        committed: *committed,
++                    });
++                }
++            }
++            Command::LeaderCommit { ref upto, .. } => {
++                for i in self.core.engine.state.last_applied.next_index()..(upto.index + 1) {
++                    self.client_request_post_commit(i).await?;
+                 }
+             }
+             Command::ReplicateInputEntries { range } => {
+@@ -202,7 +207,7 @@ impl<'a, C: RaftTypeConfig, N: RaftNetworkFactory<C>, S: RaftStorage<C>> RaftRun
+             }
+             Command::UpdateMembership { .. } => {
+                 // TODO: rebuild replication streams. not used yet. Currently replication stream management is done
+-                // before this step.
++                //       before this step.
+             }
+             _ => self.core.run_command(input_entries, curr, cmd).await?,
+         }
+diff --git old-source/openraft/src/core/raft_core.rs new-source/openraft/src/core/raft_core.rs
+index 559c1b0..08184e2 100644
+--- old-source/openraft/src/core/raft_core.rs
++++ new-source/openraft/src/core/raft_core.rs
+@@ -851,7 +851,6 @@ impl<C: RaftTypeConfig, N: RaftNetworkFactory<C>, S: RaftStorage<C>> RaftRuntime
+         Ent: RaftLogId<C::NodeId> + Sync + Send + 'e,
+         &'e Ent: Into<Entry<C>>,
+     {
+-        // TODO: run_command does not need to return Fatal.
+         // Run non-role-specific command.
+         match cmd {
+             Command::UpdateServerState { .. } => {
+@@ -890,8 +889,13 @@ impl<C: RaftTypeConfig, N: RaftNetworkFactory<C>, S: RaftStorage<C>> RaftRuntime
+             Command::SendVote { vote_req } => {
+                 self.spawn_parallel_vote_requests(vote_req).await;
+             }
+-            Command::LeaderCommit { .. } => {}
+-            Command::FollowerCommit { upto: _ } => {
++            Command::ReplicateCommitted { .. } => {
++                unreachable!("leader specific command")
++            }
++            Command::LeaderCommit { .. } => {
++                unreachable!("leader specific command")
++            }
++            Command::FollowerCommit { upto: _, .. } => {
+                 self.replicate_to_state_machine_if_needed().await?;
+             }
+             Command::ReplicateInputEntries { .. } => {
+diff --git old-source/openraft/src/core/replication.rs new-source/openraft/src/core/replication.rs
+index 4b01180..a244566 100644
+--- old-source/openraft/src/core/replication.rs
++++ new-source/openraft/src/core/replication.rs
+@@ -1,5 +1,3 @@
+-use std::collections::BTreeMap;
+-
+ use tokio::sync::oneshot;
+ use tracing_futures::Instrument;
+ 
+@@ -11,13 +9,11 @@ use crate::core::SnapshotState;
+ use crate::metrics::UpdateMatchedLogId;
+ use crate::replication::ReplicaEvent;
+ use crate::replication::ReplicationStream;
+-use crate::replication::UpdateReplication;
+ use crate::storage::Snapshot;
+ use crate::summary::MessageSummary;
+ use crate::versioned::Updatable;
+ use crate::vote::Vote;
+ use crate::LogId;
+-use crate::LogIdOptionExt;
+ use crate::RaftNetworkFactory;
+ use crate::RaftStorage;
+ use crate::RaftTypeConfig;
+@@ -138,35 +134,8 @@ impl<'a, C: RaftTypeConfig, N: RaftNetworkFactory<C>, S: RaftStorage<C>> LeaderS
+             return Ok(());
+         }
+ 
+-        let commit_log_id = self.calc_commit_log_id();
+-
+-        // Determine if we have a new commit index, accounting for joint consensus.
+-        // If a new commit index has been established, then update a few needed elements.
+-
+-        if commit_log_id > self.core.engine.state.committed {
+-            {
+-                let st = &mut self.core.engine.state;
+-                st.committed = commit_log_id;
+-                if st.committed >= st.membership_state.effective.log_id {
+-                    st.membership_state.committed = st.membership_state.effective.clone();
+-                }
+-            }
+-
+-            // Update all replication streams based on new commit index.
+-            for node in self.nodes.values() {
+-                let _ = node.repl_stream.repl_tx.send(UpdateReplication {
+-                    last_log_id: None,
+-                    committed: self.core.engine.state.committed,
+-                });
+-            }
+-
+-            // Apply committed entries, and send applying result to client if there is a channel awaiting it
+-            for i in self.core.engine.state.last_applied.next_index()..self.core.engine.state.committed.next_index() {
+-                self.client_request_post_commit(i).await?;
+-            }
+-
+-            self.core.engine.metrics_flags.set_data_changed();
+-        }
++        self.core.engine.update_progress(target, Some(matched));
++        self.run_engine_commands(&[]).await?;
+ 
+         Ok(())
+     }
+@@ -179,46 +148,6 @@ impl<'a, C: RaftTypeConfig, N: RaftNetworkFactory<C>, S: RaftStorage<C>> LeaderS
+         self.core.engine.metrics_flags.set_replication_changed()
+     }
+ 
+-    #[tracing::instrument(level = "trace", skip(self))]
+-    fn calc_commit_log_id(&self) -> Option<LogId<C::NodeId>> {
+-        let repl_indexes = self.get_match_log_ids();
+-
+-        let committed =
+-            self.core.engine.state.membership_state.effective.membership.greatest_majority_value(&repl_indexes);
+-
+-        // TODO(xp): remove this line
+-        std::cmp::max(committed.cloned(), self.core.engine.state.committed)
+-
+-        // *committed.unwrap_or(&self.core.log_store.st.committed)
+-    }
+-
+-    /// Collect indexes of the greatest matching log on every replica(include the leader itself)
+-    fn get_match_log_ids(&self) -> BTreeMap<C::NodeId, LogId<C::NodeId>> {
+-        let member_node_ids = self.core.engine.state.membership_state.effective.voter_ids();
+-
+-        let mut res = BTreeMap::new();
+-
+-        for id in member_node_ids {
+-            let matched = if id == self.core.id {
+-                self.core.engine.state.last_log_id()
+-            } else {
+-                let repl_state = self.nodes.get(&id);
+-                repl_state.map(|x| x.matched).unwrap_or_default()
+-            };
+-
+-            // Mismatching term can not prevent other replica with higher term log from being chosen as leader,
+-            // and that new leader may overrides any lower term logs.
+-            // Thus it is not considered as committed.
+-            if let Some(log_id) = matched {
+-                if log_id.leader_id == self.core.engine.state.vote.leader_id() {
+-                    res.insert(id, log_id);
+-                }
+-            }
+-        }
+-
+-        res
+-    }
+-
+     /// A replication streams requesting for snapshot info.
+     ///
+     /// The snapshot has to include `must_include`.
+diff --git old-source/openraft/src/engine/command.rs new-source/openraft/src/engine/command.rs
+index bd81709..abd3afb 100644
+--- old-source/openraft/src/engine/command.rs
++++ new-source/openraft/src/engine/command.rs
+@@ -20,12 +20,21 @@ pub(crate) enum Command<NID: NodeId> {
+     /// Append a `range` of entries in the input buffer.
+     AppendInputEntries { range: Range<usize> },
+ 
++    /// Replicate the committed log id to other nodes
++    ReplicateCommitted { committed: Option<LogId<NID>> },
++
+     /// Commit entries that are already in the store, upto `upto`, inclusive.
+     /// And send applied result to the client that proposed the entry.
+-    LeaderCommit { upto: LogId<NID> },
++    LeaderCommit {
++        since: Option<LogId<NID>>,
++        upto: LogId<NID>,
++    },
+ 
+     /// Commit entries that are already in the store, upto `upto`, inclusive.
+-    FollowerCommit { upto: LogId<NID> },
++    FollowerCommit {
++        since: Option<LogId<NID>>,
++        upto: LogId<NID>,
++    },
+ 
+     /// Replicate a `range` of entries in the input buffer.
+     ReplicateInputEntries { range: Range<usize> },
+@@ -73,6 +82,7 @@ impl<NID: NodeId> Command<NID> {
+         match &self {
+             Command::UpdateServerState { .. } => flags.set_cluster_changed(),
+             Command::AppendInputEntries { .. } => flags.set_data_changed(),
++            Command::ReplicateCommitted { .. } => {}
+             Command::LeaderCommit { .. } => flags.set_data_changed(),
+             Command::FollowerCommit { .. } => flags.set_data_changed(),
+             Command::ReplicateInputEntries { .. } => {}
+diff --git old-source/openraft/src/engine/elect_test.rs new-source/openraft/src/engine/elect_test.rs
+index ac00985..e301bc8 100644
+--- old-source/openraft/src/engine/elect_test.rs
++++ new-source/openraft/src/engine/elect_test.rs
+@@ -7,6 +7,7 @@ use crate::engine::Command;
+ use crate::engine::Engine;
+ use crate::engine::LogIdList;
+ use crate::leader::Leader;
++use crate::progress::VecProgress;
+ use crate::raft::VoteRequest;
+ use crate::EffectiveMembership;
+ use crate::LeaderId;
+@@ -47,7 +48,8 @@ fn test_elect() -> anyhow::Result<()> {
+         assert_eq!(Vote::new_committed(1, 1), eng.state.vote);
+         assert_eq!(
+             Some(Leader {
+-                vote_granted_by: btreeset! {1}
++                vote_granted_by: btreeset! {1},
++                progress: VecProgress::new(eng.state.membership_state.effective)
+             }),
+             eng.state.leader
+         );
+@@ -82,16 +84,16 @@ fn test_elect() -> anyhow::Result<()> {
+ 
+         // Build in-progress election state
+         eng.state.vote = Vote::new_committed(1, 2);
+-        eng.state.leader = Some(Leader {
+-            vote_granted_by: btreeset! {1},
+-        });
++        eng.state.new_leader();
++        eng.state.leader.as_mut().map(|l| l.vote_granted_by.insert(1));
+ 
+         eng.elect();
+ 
+         assert_eq!(Vote::new_committed(2, 1), eng.state.vote);
+         assert_eq!(
+             Some(Leader {
+-                vote_granted_by: btreeset! {1}
++                vote_granted_by: btreeset! {1},
++                progress: VecProgress::new(eng.state.membership_state.effective)
+             }),
+             eng.state.leader
+         );
+@@ -130,7 +132,8 @@ fn test_elect() -> anyhow::Result<()> {
+         assert_eq!(Vote::new(1, 1), eng.state.vote);
+         assert_eq!(
+             Some(Leader {
+-                vote_granted_by: btreeset! {1}
++                vote_granted_by: btreeset! {1},
++                progress: VecProgress::new(eng.state.membership_state.effective)
+             }),
+             eng.state.leader
+         );
+diff --git old-source/openraft/src/engine/engine_impl.rs new-source/openraft/src/engine/engine_impl.rs
+index 9644ad7..3aee239 100644
+--- old-source/openraft/src/engine/engine_impl.rs
++++ new-source/openraft/src/engine/engine_impl.rs
+@@ -8,10 +8,9 @@ use crate::error::NotAMembershipEntry;
+ use crate::error::NotAllowed;
+ use crate::error::NotInMembers;
+ use crate::error::RejectVoteRequest;
+-use crate::leader::Leader;
+ use crate::membership::EffectiveMembership;
+ use crate::membership::NodeRole;
+-use crate::quorum::QuorumSet;
++use crate::progress::Progress;
+ use crate::raft::AppendEntriesResponse;
+ use crate::raft::VoteRequest;
+ use crate::raft::VoteResponse;
+@@ -36,16 +35,12 @@ use crate::Vote;
+ /// but none of the application specific data.
+ /// TODO: make the fields private
+ #[derive(Debug, Clone, Default)]
++#[derive(PartialEq, Eq)]
+ pub(crate) struct Engine<NID: NodeId> {
+     /// TODO:
+     #[allow(dead_code)]
+     pub(crate) id: NID,
+ 
+-    /// Cache of a cluster of only this node.
+-    ///
+-    /// It is used to check an early commit if there is only one node in a cluster.
+-    pub(crate) single_node_cluster: [NID; 1],
+-
+     /// The state of this raft node.
+     pub(crate) state: RaftState<NID>,
+ 
+@@ -60,7 +55,6 @@ impl<NID: NodeId> Engine<NID> {
+     pub(crate) fn new(id: NID, init_state: &RaftState<NID>) -> Self {
+         Self {
+             id,
+-            single_node_cluster: [id],
+             state: init_state.clone(),
+             metrics_flags: MetricsChangeFlags::default(),
+             commands: vec![],
+@@ -77,7 +71,7 @@ impl<NID: NodeId> Engine<NID> {
+     #[tracing::instrument(level = "debug", skip(self, entries))]
+     pub(crate) fn initialize<Ent: RaftEntry<NID>>(&mut self, entries: &mut [Ent]) -> Result<(), InitializeError<NID>> {
+         let l = entries.len();
+-        assert_eq!(1, l);
++        debug_assert_eq!(1, l);
+ 
+         self.check_initialize()?;
+ 
+@@ -107,12 +101,12 @@ impl<NID: NodeId> Engine<NID> {
+     pub(crate) fn elect(&mut self) {
+         // init election
+         self.state.vote = Vote::new(self.state.vote.term + 1, self.id);
+-        self.state.leader = Some(Leader::new());
++        self.state.new_leader();
+ 
+         // Safe unwrap()
+         let leader = self.state.leader.as_mut().unwrap();
+         leader.grant_vote_by(self.id);
+-        let quorum_granted = leader.is_granted_by(&self.state.membership_state.effective);
++        let quorum_granted = leader.is_vote_granted();
+ 
+         // Fast-path: if there is only one node in the cluster.
+ 
+@@ -195,8 +189,8 @@ impl<NID: NodeId> Engine<NID> {
+             // TODO(xp): This is a simplified impl: revert to follower as soon as seeing a higher `vote`.
+             //           When reverted to follower, it waits for heartbeat for 2 second before starting a new round of
+             //           election.
+-            let node_type = self.state.membership_state.effective.get_node_role(&self.id);
+-            if node_type == Some(NodeRole::Voter) {
++            let node_role = self.state.membership_state.effective.get_node_role(&self.id);
++            if node_role == Some(NodeRole::Voter) {
+                 self.set_server_state(ServerState::Follower);
+             } else {
+                 self.set_server_state(ServerState::Learner);
+@@ -211,7 +205,7 @@ impl<NID: NodeId> Engine<NID> {
+         if resp.vote_granted {
+             leader.grant_vote_by(target);
+ 
+-            let quorum_granted = leader.is_granted_by(&self.state.membership_state.effective);
++            let quorum_granted = leader.is_vote_granted();
+             if quorum_granted {
+                 tracing::debug!("quorum granted vote");
+ 
+@@ -250,23 +244,48 @@ impl<NID: NodeId> Engine<NID> {
+ 
+         self.push_command(Command::AppendInputEntries { range: 0..l });
+ 
+-        let mut membership = None;
++        // Fast commit:
++        // If the cluster has only one voter, then an entry will be committed as soon as it is appended.
++        // But if there is a membership log in the middle of the input entries, the condition to commit will change.
++        // Thus we have to deal with entries before and after a membership entry differently:
++        //
++        // When a membership entry is seen, update progress for all former entries.
++        // Then upgrade the quorum set for the Progress.
++        //
++        // E.g., if the input entries are `2..6`, entry 4 changes membership from `a` to `abc`.
++        // Then it will output a LeaderCommit command to commit entries `2,3`.
++        // ```text
++        // 1 2 3 4 5 6
++        // a x x a y y
++        //       b
++        //       c
++        // ```
++        //
++        // If the input entries are `2..6`, entry 4 changes membership from `abc` to `a`.
++        // Then it will output a LeaderCommit command to commit entries `2,3,4,5,6`.
++        // ```text
++        // 1 2 3 4 5 6
++        // a x x a y y
++        // b
++        // c
++        // ```
+         for entry in entries.iter() {
+             if let Some(_m) = entry.get_membership() {
+-                debug_assert!(membership.is_none());
++                let log_index = entry.get_log_id().index;
+ 
+-                let em = Arc::new(EffectiveMembership::from(entry));
+-                self.state.membership_state.effective = em.clone();
+-                membership = Some(em);
++                if log_index > 0 {
++                    if let Some(prev_log_id) = self.state.get_log_id(log_index - 1) {
++                        self.update_progress(self.id, Some(prev_log_id));
++                    }
++                }
+ 
+-                self.push_command(Command::UpdateMembership {
+-                    membership: self.state.membership_state.effective.clone(),
+-                });
++                // since this entry, the condition to commit has been changed.
++                self.update_effective_membership(entry.get_log_id(), _m);
+             }
+         }
+-
+-        // If membership does not change, try fast commit.
+-        self.fast_commit(&membership, entries.last().unwrap());
++        if let Some(last) = entries.last() {
++            self.update_progress(self.id, Some(*last.get_log_id()));
++        }
+ 
+         // Still need to replicate to learners, even when it is fast-committed.
+         self.push_command(Command::ReplicateInputEntries { range: 0..l });
+@@ -360,15 +379,12 @@ impl<NID: NodeId> Engine<NID> {
+ 
+         tracing::debug!(committed = display(committed.summary()), "update committed");
+ 
+-        if self.state.committed < committed {
+-            self.state.committed = committed;
++        if let Some(prev_committed) = self.state.update_committed(&committed) {
+             self.push_command(Command::FollowerCommit {
++                // TODO(xp): when restart, commit is reset to None. Use last_applied instead.
++                since: prev_committed,
+                 upto: committed.unwrap(),
+-            })
+-        }
+-
+-        if self.state.committed >= self.state.membership_state.effective.log_id {
+-            self.state.membership_state.committed = self.state.membership_state.effective.clone();
++            });
+         }
+     }
+ 
+@@ -572,6 +588,65 @@ impl<NID: NodeId> Engine<NID> {
+         self.update_server_state_if_changed(server_state);
+     }
+ 
++    #[tracing::instrument(level = "debug", skip_all)]
++    pub(crate) fn update_effective_membership(&mut self, log_id: &LogId<NID>, m: &Membership<NID>) {
++        tracing::debug!("update effective membership: log_id:{} {}", log_id, m.summary());
++
++        let server_state = self.calc_server_state();
++
++        let em = Arc::new(EffectiveMembership::new(Some(*log_id), m.clone()));
++
++        self.state.membership_state.effective = em.clone();
++
++        // If membership changes, the progress should be upgraded.
++        if let Some(leader) = &mut self.state.leader {
++            leader.progress = leader.progress.clone().upgrade_quorum_set(em);
++        }
++
++        self.push_command(Command::UpdateMembership {
++            membership: self.state.membership_state.effective.clone(),
++        });
++
++        // Leader should not quit at once.
++        // A leader should always keep replicating logs.
++        if server_state != ServerState::Leader {
++            self.update_server_state_if_changed(server_state);
++        }
++    }
++
++    #[tracing::instrument(level = "debug", skip_all)]
++    pub(crate) fn update_progress(&mut self, node_id: NID, log_id: Option<LogId<NID>>) {
++        tracing::debug!("update_progress: node_id:{} log_id:{:?}", node_id, log_id);
++
++        let committed = {
++            let leader = match &mut self.state.leader {
++                None => {
++                    return;
++                }
++                Some(x) => x,
++            };
++
++            *leader.progress.update(&node_id, log_id)
++        };
++
++        // Only when the log id is proposed by current leader, it is committed.
++        if let Some(c) = committed {
++            if c.leader_id.term != self.state.vote.term || c.leader_id.node_id != self.state.vote.node_id {
++                return;
++            }
++        }
++
++        if let Some(prev_committed) = self.state.update_committed(&committed) {
++            self.push_command(Command::ReplicateCommitted {
++                committed: self.state.committed,
++            });
++            self.push_command(Command::LeaderCommit {
++                since: prev_committed,
++                upto: self.state.committed.unwrap(),
++            });
++        }
++    }
++
+     // --- Draft API ---
+ 
+     // // --- app API ---
+@@ -592,34 +667,8 @@ impl<NID: NodeId> Engine<NID> {
+     /// Update effective membership config if encountering a membership config log entry.
+     fn try_update_membership<Ent: RaftEntry<NID>>(&mut self, entry: &Ent) {
+         if let Some(m) = entry.get_membership() {
+-            let em = EffectiveMembership::from((entry, m.clone()));
+-            self.state.membership_state.effective = Arc::new(em);
+-
+-            self.push_command(Command::UpdateMembership {
+-                membership: self.state.membership_state.effective.clone(),
+-            });
+-        }
+-    }
+-
+-    /// Commit at once if a single node constitute a quorum.
+-    fn fast_commit<Ent: RaftEntry<NID>>(
+-        &mut self,
+-        prev_membership: &Option<Arc<EffectiveMembership<NID>>>,
+-        entry: &Ent,
+-    ) {
+-        if let Some(m) = prev_membership {
+-            if !m.is_quorum(self.single_node_cluster.iter()) {
+-                return;
+-            }
++            self.update_effective_membership(entry.get_log_id(), m);
+         }
+-
+-        if !self.state.membership_state.effective.is_quorum(self.single_node_cluster.iter()) {
+-            return;
+-        }
+-
+-        let log_id = entry.get_log_id();
+-        self.state.committed = Some(*log_id);
+-        self.push_command(Command::LeaderCommit { upto: *log_id });
+     }
+ 
+     /// Update membership state if membership config entries are found.
+@@ -722,8 +771,7 @@ impl<NID: NodeId> Engine<NID> {
+         // } else {
+         //     self.state.target_state = server_state;
+         // }
+-        if server_state == ServerState::Follower && !self.state.membership_state.effective.membership.is_voter(&self.id)
+-        {
++        if server_state == ServerState::Follower && !self.state.membership_state.effective.is_voter(&self.id) {
+             unreachable!("caller does not know what to do?")
+         }
+ 
+diff --git old-source/openraft/src/engine/follower_commit_entries_test.rs new-source/openraft/src/engine/follower_commit_entries_test.rs
+index 9f2c801..634de76 100644
+--- old-source/openraft/src/engine/follower_commit_entries_test.rs
++++ new-source/openraft/src/engine/follower_commit_entries_test.rs
+@@ -126,7 +126,13 @@ fn test_follower_commit_entries_lt_last_entry() -> anyhow::Result<()> {
+         eng.metrics_flags
+     );
+ 
+-    assert_eq!(vec![Command::FollowerCommit { upto: log_id(2, 3) }], eng.commands);
++    assert_eq!(
++        vec![Command::FollowerCommit {
++            since: Some(log_id(1, 1)),
++            upto: log_id(2, 3)
++        }],
++        eng.commands
++    );
+ 
+     Ok(())
+ }
+@@ -154,7 +160,13 @@ fn test_follower_commit_entries_gt_last_entry() -> anyhow::Result<()> {
+         eng.metrics_flags
+     );
+ 
+-    assert_eq!(vec![Command::FollowerCommit { upto: log_id(2, 3) }], eng.commands);
++    assert_eq!(
++        vec![Command::FollowerCommit {
++            since: Some(log_id(1, 1)),
++            upto: log_id(2, 3)
++        }],
++        eng.commands
++    );
+ 
+     Ok(())
+ }
+diff --git old-source/openraft/src/engine/handle_append_entries_req_test.rs new-source/openraft/src/engine/handle_append_entries_req_test.rs
+index 2cf0d9e..65cda78 100644
+--- old-source/openraft/src/engine/handle_append_entries_req_test.rs
++++ new-source/openraft/src/engine/handle_append_entries_req_test.rs
+@@ -51,6 +51,7 @@ fn eng() -> Engine<u64> {
+         id: 2, // make it a member
+         ..Default::default()
+     };
++    eng.state.last_applied = Some(log_id(0, 0));
+     eng.state.vote = Vote::new(2, 1);
+     eng.state.server_state = ServerState::Candidate;
+     eng.state.log_ids.append(log_id(1, 1));
+@@ -220,7 +221,10 @@ fn test_handle_append_entries_req_prev_log_id_is_committed() -> anyhow::Result<(
+             },
+             Command::AppendInputEntries { range: 1..2 },
+             Command::MoveInputCursorBy { n: 2 },
+-            Command::FollowerCommit { upto: log_id(1, 1) },
++            Command::FollowerCommit {
++                since: Some(log_id(0, 0)),
++                upto: log_id(1, 1)
++            },
+         ],
+         eng.commands
+     );
+@@ -353,7 +357,10 @@ fn test_handle_append_entries_req_entries_conflict() -> anyhow::Result<()> {
+                 membership: Arc::new(EffectiveMembership::new(Some(log_id(3, 3)), m34()))
+             },
+             Command::MoveInputCursorBy { n: 2 },
+-            Command::FollowerCommit { upto: log_id(3, 3) },
++            Command::FollowerCommit {
++                since: Some(log_id(0, 0)),
++                upto: log_id(3, 3)
++            },
+         ],
+         eng.commands
+     );
+diff --git old-source/openraft/src/engine/handle_vote_req_test.rs new-source/openraft/src/engine/handle_vote_req_test.rs
+index 5e219e2..3848c12 100644
+--- old-source/openraft/src/engine/handle_vote_req_test.rs
++++ new-source/openraft/src/engine/handle_vote_req_test.rs
+@@ -6,7 +6,6 @@ use crate::core::ServerState;
+ use crate::engine::Command;
+ use crate::engine::Engine;
+ use crate::engine::LogIdList;
+-use crate::leader::Leader;
+ use crate::raft::VoteRequest;
+ use crate::raft::VoteResponse;
+ use crate::EffectiveMembership;
+@@ -32,9 +31,7 @@ fn eng() -> Engine<u64> {
+     eng.state.vote = Vote::new(2, 1);
+     eng.state.server_state = ServerState::Candidate;
+     eng.state.membership_state.effective = Arc::new(EffectiveMembership::new(Some(log_id(1, 1)), m01()));
+-    eng.state.leader = Some(Leader {
+-        vote_granted_by: Default::default(),
+-    });
++    eng.state.new_leader();
+     eng
+ }
+ 
+diff --git old-source/openraft/src/engine/handle_vote_resp_test.rs new-source/openraft/src/engine/handle_vote_resp_test.rs
+index 82e93fb..9fc8c24 100644
+--- old-source/openraft/src/engine/handle_vote_resp_test.rs
++++ new-source/openraft/src/engine/handle_vote_resp_test.rs
+@@ -6,6 +6,7 @@ use crate::core::ServerState;
+ use crate::engine::Command;
+ use crate::engine::Engine;
+ use crate::leader::Leader;
++use crate::progress::VecProgress;
+ use crate::raft::VoteResponse;
+ use crate::EffectiveMembership;
+ use crate::LeaderId;
+@@ -67,10 +68,9 @@ fn test_handle_vote_resp() -> anyhow::Result<()> {
+         let mut eng = eng();
+         eng.id = 1;
+         eng.state.vote = Vote::new(2, 1);
+-        eng.state.leader = Some(Leader {
+-            vote_granted_by: btreeset! {1},
+-        });
+         eng.state.membership_state.effective = Arc::new(EffectiveMembership::new(Some(log_id(1, 1)), m12()));
++        eng.state.new_leader();
++        eng.state.leader.as_mut().map(|l| l.vote_granted_by.insert(1));
+         eng.state.server_state = ServerState::Candidate;
+ 
+         eng.handle_vote_resp(2, VoteResponse {
+@@ -82,7 +82,8 @@ fn test_handle_vote_resp() -> anyhow::Result<()> {
+         assert_eq!(Vote::new(2, 1), eng.state.vote);
+         assert_eq!(
+             Some(Leader {
+-                vote_granted_by: btreeset! {1}
++                vote_granted_by: btreeset! {1},
++                progress: VecProgress::new(eng.state.membership_state.effective)
+             }),
+             eng.state.leader
+         );
+@@ -104,10 +105,9 @@ fn test_handle_vote_resp() -> anyhow::Result<()> {
+         let mut eng = eng();
+         eng.id = 1;
+         eng.state.vote = Vote::new(2, 1);
+-        eng.state.leader = Some(Leader {
+-            vote_granted_by: btreeset! {1},
+-        });
+         eng.state.membership_state.effective = Arc::new(EffectiveMembership::new(Some(log_id(1, 1)), m12()));
++        eng.state.new_leader();
++        eng.state.leader.as_mut().map(|l| l.vote_granted_by.insert(1));
+         eng.state.server_state = ServerState::Candidate;
+ 
+         eng.handle_vote_resp(2, VoteResponse {
+@@ -144,10 +144,9 @@ fn test_handle_vote_resp() -> anyhow::Result<()> {
+         let mut eng = eng();
+         eng.id = 1;
+         eng.state.vote = Vote::new(2, 1);
+-        eng.state.leader = Some(Leader {
+-            vote_granted_by: btreeset! {1},
+-        });
+         eng.state.membership_state.effective = Arc::new(EffectiveMembership::new(Some(log_id(1, 1)), m12()));
++        eng.state.new_leader();
++        eng.state.leader.as_mut().map(|l| l.vote_granted_by.insert(1));
+         eng.state.server_state = ServerState::Candidate;
+ 
+         eng.handle_vote_resp(2, VoteResponse {
+@@ -159,7 +158,8 @@ fn test_handle_vote_resp() -> anyhow::Result<()> {
+         assert_eq!(Vote::new(2, 1), eng.state.vote);
+         assert_eq!(
+             Some(Leader {
+-                vote_granted_by: btreeset! {1}
++                vote_granted_by: btreeset! {1},
++                progress: VecProgress::new(eng.state.membership_state.effective)
+             }),
+             eng.state.leader
+         );
+@@ -181,10 +181,9 @@ fn test_handle_vote_resp() -> anyhow::Result<()> {
+         let mut eng = eng();
+         eng.id = 1;
+         eng.state.vote = Vote::new(2, 1);
+-        eng.state.leader = Some(Leader {
+-            vote_granted_by: btreeset! {1},
+-        });
+         eng.state.membership_state.effective = Arc::new(EffectiveMembership::new(Some(log_id(1, 1)), m1234()));
++        eng.state.new_leader();
++        eng.state.leader.as_mut().map(|l| l.vote_granted_by.insert(1));
+         eng.state.server_state = ServerState::Candidate;
+ 
+         eng.handle_vote_resp(2, VoteResponse {
+@@ -196,7 +195,8 @@ fn test_handle_vote_resp() -> anyhow::Result<()> {
+         assert_eq!(Vote::new(2, 1), eng.state.vote);
+         assert_eq!(
+             Some(Leader {
+-                vote_granted_by: btreeset! {1,2}
++                vote_granted_by: btreeset! {1,2},
++                progress: VecProgress::new(eng.state.membership_state.effective)
+             }),
+             eng.state.leader
+         );
+@@ -218,10 +218,9 @@ fn test_handle_vote_resp() -> anyhow::Result<()> {
+         let mut eng = eng();
+         eng.id = 1;
+         eng.state.vote = Vote::new(2, 1);
+-        eng.state.leader = Some(Leader {
+-            vote_granted_by: btreeset! {1},
+-        });
+         eng.state.membership_state.effective = Arc::new(EffectiveMembership::new(Some(log_id(1, 1)), m12()));
++        eng.state.new_leader();
++        eng.state.leader.as_mut().map(|l| l.vote_granted_by.insert(1));
+         eng.state.server_state = ServerState::Candidate;
+ 
+         eng.handle_vote_resp(2, VoteResponse {
+@@ -233,7 +232,8 @@ fn test_handle_vote_resp() -> anyhow::Result<()> {
+         assert_eq!(Vote::new_committed(2, 1), eng.state.vote);
+         assert_eq!(
+             Some(Leader {
+-                vote_granted_by: btreeset! {1,2}
++                vote_granted_by: btreeset! {1,2},
++                progress: VecProgress::new(eng.state.membership_state.effective)
+             }),
+             eng.state.leader
+         );
+diff --git old-source/openraft/src/engine/initialize_test.rs new-source/openraft/src/engine/initialize_test.rs
+index 9b618a0..88ec868 100644
+--- old-source/openraft/src/engine/initialize_test.rs
++++ new-source/openraft/src/engine/initialize_test.rs
+@@ -59,6 +59,11 @@ fn test_initialize() -> anyhow::Result<()> {
+                 Command::UpdateMembership {
+                     membership: eng.state.membership_state.effective.clone()
+                 },
++                // When update the effective membership, the engine set it to Follower.
++                // But when initializing, it will switch to Candidate at once, in the last output command.
++                Command::UpdateServerState {
++                    server_state: ServerState::Follower,
++                },
+                 Command::MoveInputCursorBy { n: 1 },
+                 Command::UpdateServerState {
+                     server_state: ServerState::Candidate
+diff --git old-source/openraft/src/engine/internal_handle_vote_req_test.rs new-source/openraft/src/engine/internal_handle_vote_req_test.rs
+index 1ecad99..d7c7e71 100644
+--- old-source/openraft/src/engine/internal_handle_vote_req_test.rs
++++ new-source/openraft/src/engine/internal_handle_vote_req_test.rs
+@@ -7,7 +7,6 @@ use crate::engine::Command;
+ use crate::engine::Engine;
+ use crate::engine::LogIdList;
+ use crate::error::RejectVoteRequest;
+-use crate::leader::Leader;
+ use crate::EffectiveMembership;
+ use crate::LeaderId;
+ use crate::LogId;
+@@ -31,9 +30,7 @@ fn eng() -> Engine<u64> {
+     eng.state.vote = Vote::new(2, 1);
+     eng.state.server_state = ServerState::Candidate;
+     eng.state.membership_state.effective = Arc::new(EffectiveMembership::new(Some(log_id(1, 1)), m01()));
+-    eng.state.leader = Some(Leader {
+-        vote_granted_by: Default::default(),
+-    });
++    eng.state.new_leader();
+     eng
+ }
+ 
+diff --git old-source/openraft/src/engine/leader_append_entries_test.rs new-source/openraft/src/engine/leader_append_entries_test.rs
+index 0c0fe1c..50f16c5 100644
+--- old-source/openraft/src/engine/leader_append_entries_test.rs
++++ new-source/openraft/src/engine/leader_append_entries_test.rs
+@@ -1,6 +1,9 @@
+ use std::sync::Arc;
+ 
+ use maplit::btreeset;
++#[allow(unused_imports)] use pretty_assertions::assert_eq;
++#[allow(unused_imports)] use pretty_assertions::assert_ne;
++#[allow(unused_imports)] use pretty_assertions::assert_str_eq;
+ 
+ use crate::engine::Command;
+ use crate::engine::Engine;
+@@ -36,13 +39,17 @@ fn m01() -> Membership<u64> {
+     Membership::<u64>::new(vec![btreeset! {0,1}], None)
+ }
+ 
+-fn m2() -> Membership<u64> {
+-    Membership::<u64>::new(vec![btreeset! {2}], None)
++fn m1() -> Membership<u64> {
++    Membership::<u64>::new(vec![btreeset! {1}], None)
+ }
+ 
+-/// members: {2}, learners: {1}
+-fn m2_1() -> Membership<u64> {
+-    Membership::<u64>::new(vec![btreeset! {2}], Some(btreeset! {1}))
++/// members: {1}, learners: {2}
++fn m1_2() -> Membership<u64> {
++    Membership::<u64>::new(vec![btreeset! {1}], Some(btreeset! {2}))
++}
++
++fn m13() -> Membership<u64> {
++    Membership::<u64>::new(vec![btreeset! {1,3}], None)
+ }
+ 
+ fn m23() -> Membership<u64> {
+@@ -55,11 +62,11 @@ fn m34() -> Membership<u64> {
+ 
+ fn eng() -> Engine<u64> {
+     let mut eng = Engine::<u64> {
+-        id: 2, // make it a member
+-        single_node_cluster: [2],
++        id: 1, // make it a member
+         ..Default::default()
+     };
+-    eng.state.vote = Vote::new(3, 2);
++    eng.state.last_applied = Some(log_id(0, 0));
++    eng.state.vote = Vote::new_committed(3, 1);
+     eng.state.log_ids.append(log_id(1, 1));
+     eng.state.log_ids.append(log_id(2, 3));
+     eng.state.membership_state.committed = Arc::new(EffectiveMembership::new(Some(log_id(1, 1)), m01()));
+@@ -117,12 +124,12 @@ fn test_leader_append_entries_normal() -> anyhow::Result<()> {
+         &[
+             log_id(1, 1), //
+             log_id(2, 3),
+-            LogId::new(LeaderId::new(3, 2), 4),
+-            LogId::new(LeaderId::new(3, 2), 6),
++            LogId::new(LeaderId::new(3, 1), 4),
++            LogId::new(LeaderId::new(3, 1), 6),
+         ],
+         eng.state.log_ids.key_log_ids()
+     );
+-    assert_eq!(Some(LogId::new(LeaderId::new(3, 2), 6)), eng.state.last_log_id());
++    assert_eq!(Some(LogId::new(LeaderId::new(3, 1), 6)), eng.state.last_log_id());
+     assert_eq!(
+         MembershipState {
+             committed: Arc::new(EffectiveMembership::new(Some(log_id(1, 1)), m01())),
+@@ -154,7 +161,8 @@ fn test_leader_append_entries_normal() -> anyhow::Result<()> {
+ #[test]
+ fn test_leader_append_entries_fast_commit() -> anyhow::Result<()> {
+     let mut eng = eng();
+-    eng.state.membership_state.effective = Arc::new(EffectiveMembership::new(Some(log_id(2, 3)), m2()));
++    eng.state.membership_state.effective = Arc::new(EffectiveMembership::new(Some(log_id(2, 3)), m1()));
++    eng.state.new_leader();
+ 
+     // log id will be assigned by eng.
+     eng.leader_append_entries(&mut [
+@@ -167,20 +175,20 @@ fn test_leader_append_entries_fast_commit() -> anyhow::Result<()> {
+         &[
+             log_id(1, 1), //
+             log_id(2, 3),
+-            LogId::new(LeaderId::new(3, 2), 4),
+-            LogId::new(LeaderId::new(3, 2), 6),
++            LogId::new(LeaderId::new(3, 1), 4),
++            LogId::new(LeaderId::new(3, 1), 6),
+         ],
+         eng.state.log_ids.key_log_ids()
+     );
+-    assert_eq!(Some(LogId::new(LeaderId::new(3, 2), 6)), eng.state.last_log_id());
++    assert_eq!(Some(LogId::new(LeaderId::new(3, 1), 6)), eng.state.last_log_id());
+     assert_eq!(
+         MembershipState {
+-            committed: Arc::new(EffectiveMembership::new(Some(log_id(1, 1)), m01())),
+-            effective: Arc::new(EffectiveMembership::new(Some(log_id(2, 3)), m2()))
++            committed: Arc::new(EffectiveMembership::new(Some(log_id(2, 3)), m1())),
++            effective: Arc::new(EffectiveMembership::new(Some(log_id(2, 3)), m1())),
+         },
+         eng.state.membership_state
+     );
+-    assert_eq!(Some(LogId::new(LeaderId::new(3, 2), 6)), eng.state.committed);
++    assert_eq!(Some(LogId::new(LeaderId::new(3, 1), 6)), eng.state.committed);
+ 
+     assert_eq!(
+         MetricsChangeFlags {
+@@ -193,8 +201,12 @@ fn test_leader_append_entries_fast_commit() -> anyhow::Result<()> {
+     assert_eq!(
+         vec![
+             Command::AppendInputEntries { range: 0..3 },
++            Command::ReplicateCommitted {
++                committed: Some(log_id(3, 6))
++            },
+             Command::LeaderCommit {
+-                upto: LogId::new(LeaderId::new(3, 2), 6)
++                since: None,
++                upto: LogId::new(LeaderId::new(3, 1), 6)
+             },
+             Command::ReplicateInputEntries { range: 0..3 },
+             Command::MoveInputCursorBy { n: 3 },
+@@ -205,11 +217,13 @@ fn test_leader_append_entries_fast_commit() -> anyhow::Result<()> {
+     Ok(())
+ }
+ 
+-/// With membership log, fast-commit is now allowed.
++/// With membership log, fast-commit upto membership entry that is not a single-node cluster.
++/// Leader is no longer a voter should work.
+ #[test]
+-fn test_leader_append_entries_with_membership() -> anyhow::Result<()> {
++fn test_leader_append_entries_fast_commit_upto_membership_entry() -> anyhow::Result<()> {
+     let mut eng = eng();
+-    eng.state.membership_state.effective = Arc::new(EffectiveMembership::new(Some(log_id(2, 3)), m2()));
++    eng.state.membership_state.effective = Arc::new(EffectiveMembership::new(Some(log_id(2, 3)), m1()));
++    eng.state.new_leader();
+ 
+     // log id will be assigned by eng.
+     eng.leader_append_entries(&mut [
+@@ -225,22 +239,25 @@ fn test_leader_append_entries_with_membership() -> anyhow::Result<()> {
+         &[
+             log_id(1, 1), //
+             log_id(2, 3),
+-            LogId::new(LeaderId::new(3, 2), 4),
+-            LogId::new(LeaderId::new(3, 2), 6),
++            LogId::new(LeaderId::new(3, 1), 4),
++            LogId::new(LeaderId::new(3, 1), 6),
+         ],
+         eng.state.log_ids.key_log_ids()
+     );
+-    assert_eq!(Some(LogId::new(LeaderId::new(3, 2), 6)), eng.state.last_log_id());
++    assert_eq!(Some(LogId::new(LeaderId::new(3, 1), 6)), eng.state.last_log_id());
+     assert_eq!(
+         MembershipState {
+-            committed: Arc::new(EffectiveMembership::new(Some(log_id(1, 1)), m01())),
++            // previous effective become committed.
++            committed: Arc::new(EffectiveMembership::new(Some(log_id(2, 3)), m1())),
++            // new effective.
+             effective: Arc::new(EffectiveMembership::new(
+-                Some(LogId::new(LeaderId::new(3, 2), 5)),
++                Some(LogId::new(LeaderId::new(3, 1), 5)),
+                 m34()
+             ))
+         },
+         eng.state.membership_state
+     );
++    assert_eq!(Some(LogId::new(LeaderId::new(3, 1), 4)), eng.state.committed);
+ 
+     assert_eq!(
+         MetricsChangeFlags {
+@@ -253,9 +270,16 @@ fn test_leader_append_entries_with_membership() -> anyhow::Result<()> {
+     assert_eq!(
+         vec![
+             Command::AppendInputEntries { range: 0..3 },
++            Command::ReplicateCommitted {
++                committed: Some(log_id(3, 4))
++            },
++            Command::LeaderCommit {
++                since: None,
++                upto: LogId::new(LeaderId::new(3, 1), 4)
++            },
+             Command::UpdateMembership {
+                 membership: Arc::new(EffectiveMembership::new(
+-                    Some(LogId::new(LeaderId::new(3, 2), 5)),
++                    Some(LogId::new(LeaderId::new(3, 1), 5)),
+                     m34()
+                 )),
+             },
+@@ -268,18 +292,19 @@ fn test_leader_append_entries_with_membership() -> anyhow::Result<()> {
+     Ok(())
+ }
+ 
+-/// With membership log, fast-commit is now allowed.
++/// With membership log, fast-commit is allowed if no voter change.
+ #[test]
+-fn test_leader_append_entries_allow_fast_commit_if_no_member_changed() -> anyhow::Result<()> {
++fn test_leader_append_entries_fast_commit_membership_no_voter_change() -> anyhow::Result<()> {
+     let mut eng = eng();
+-    eng.state.membership_state.effective = Arc::new(EffectiveMembership::new(Some(log_id(2, 3)), m2()));
++    eng.state.membership_state.effective = Arc::new(EffectiveMembership::new(Some(log_id(2, 3)), m1()));
++    eng.state.new_leader();
+ 
+     // log id will be assigned by eng.
+     eng.leader_append_entries(&mut [
+         blank(1, 1), //
+         Entry {
+             log_id: log_id(1, 1),
+-            payload: EntryPayload::Membership(m2_1()),
++            payload: EntryPayload::Membership(m1_2()),
+         },
+         blank(1, 1),
+     ]);
+@@ -288,22 +313,112 @@ fn test_leader_append_entries_allow_fast_commit_if_no_member_changed() -> anyhow
+         &[
+             log_id(1, 1), //
+             log_id(2, 3),
+-            LogId::new(LeaderId::new(3, 2), 4),
+-            LogId::new(LeaderId::new(3, 2), 6),
++            LogId::new(LeaderId::new(3, 1), 4),
++            LogId::new(LeaderId::new(3, 1), 6),
+         ],
+         eng.state.log_ids.key_log_ids()
+     );
+-    assert_eq!(Some(LogId::new(LeaderId::new(3, 2), 6)), eng.state.last_log_id());
++    assert_eq!(Some(LogId::new(LeaderId::new(3, 1), 6)), eng.state.last_log_id());
+     assert_eq!(
+         MembershipState {
+-            committed: Arc::new(EffectiveMembership::new(Some(log_id(1, 1)), m01())),
++            committed: Arc::new(EffectiveMembership::new(
++                Some(LogId::new(LeaderId::new(3, 1), 5)),
++                m1_2()
++            )),
++            effective: Arc::new(EffectiveMembership::new(
++                Some(LogId::new(LeaderId::new(3, 1), 5)),
++                m1_2()
++            ))
++        },
++        eng.state.membership_state
++    );
++    assert_eq!(Some(LogId::new(LeaderId::new(3, 1), 6)), eng.state.committed);
++
++    assert_eq!(
++        MetricsChangeFlags {
++            leader: false,
++            other_metrics: true
++        },
++        eng.metrics_flags
++    );
++
++    assert_eq!(
++        vec![
++            Command::AppendInputEntries { range: 0..3 },
++            // first commit upto the membership entry(exclusive).
++            Command::ReplicateCommitted {
++                committed: Some(log_id(3, 4))
++            },
++            Command::LeaderCommit {
++                since: None,
++                upto: LogId::new(LeaderId::new(3, 1), 4)
++            },
++            Command::UpdateMembership {
++                membership: Arc::new(EffectiveMembership::new(
++                    Some(LogId::new(LeaderId::new(3, 1), 5)),
++                    m1_2()
++                )),
++            },
++            // second commit upto the end.
++            Command::ReplicateCommitted {
++                committed: Some(log_id(3, 6))
++            },
++            Command::LeaderCommit {
++                since: Some(LogId::new(LeaderId::new(3, 1), 4)),
++                upto: LogId::new(LeaderId::new(3, 1), 6)
++            },
++            Command::ReplicateInputEntries { range: 0..3 },
++            Command::MoveInputCursorBy { n: 3 },
++        ],
++        eng.commands
++    );
++
++    Ok(())
++}
++
++// TODO(xp): check progress
++
++/// With membership log, fast-commit all if the membership log changes to one voter.
++#[test]
++fn test_leader_append_entries_fast_commit_if_membership_voter_change_to_1() -> anyhow::Result<()> {
++    let mut eng = eng();
++    eng.state.membership_state.effective = Arc::new(EffectiveMembership::new(Some(log_id(2, 3)), m13()));
++    eng.state.new_leader();
++
++    // log id will be assigned by eng.
++    eng.leader_append_entries(&mut [
++        blank(1, 1), //
++        Entry {
++            log_id: log_id(1, 1),
++            payload: EntryPayload::Membership(m1_2()),
++        },
++        blank(1, 1),
++    ]);
++
++    assert_eq!(
++        &[
++            log_id(1, 1), //
++            log_id(2, 3),
++            LogId::new(LeaderId::new(3, 1), 4),
++            LogId::new(LeaderId::new(3, 1), 6),
++        ],
++        eng.state.log_ids.key_log_ids()
++    );
++    assert_eq!(Some(LogId::new(LeaderId::new(3, 1), 6)), eng.state.last_log_id());
++    assert_eq!(
++        MembershipState {
++            committed: Arc::new(EffectiveMembership::new(
++                Some(LogId::new(LeaderId::new(3, 1), 5)),
++                m1_2()
++            )),
+             effective: Arc::new(EffectiveMembership::new(
+-                Some(LogId::new(LeaderId::new(3, 2), 5)),
+-                m2_1()
++                Some(LogId::new(LeaderId::new(3, 1), 5)),
++                m1_2()
+             ))
+         },
+         eng.state.membership_state
+     );
++    assert_eq!(Some(LogId::new(LeaderId::new(3, 1), 6)), eng.state.committed);
+ 
+     assert_eq!(
+         MetricsChangeFlags {
+@@ -318,12 +433,17 @@ fn test_leader_append_entries_allow_fast_commit_if_no_member_changed() -> anyhow
+             Command::AppendInputEntries { range: 0..3 },
+             Command::UpdateMembership {
+                 membership: Arc::new(EffectiveMembership::new(
+-                    Some(LogId::new(LeaderId::new(3, 2), 5)),
+-                    m2_1()
++                    Some(LogId::new(LeaderId::new(3, 1), 5)),
++                    m1_2()
+                 )),
+             },
++            // It is correct to commit if the membership change ot a one node cluster.
++            Command::ReplicateCommitted {
++                committed: Some(log_id(3, 6))
++            },
+             Command::LeaderCommit {
+-                upto: LogId::new(LeaderId::new(3, 2), 6)
++                since: None,
++                upto: LogId::new(LeaderId::new(3, 1), 6)
+             },
+             Command::ReplicateInputEntries { range: 0..3 },
+             Command::MoveInputCursorBy { n: 3 },
+diff --git old-source/openraft/src/engine/mod.rs new-source/openraft/src/engine/mod.rs
+index 051e263..c47d1d8 100644
+--- old-source/openraft/src/engine/mod.rs
++++ new-source/openraft/src/engine/mod.rs
+@@ -17,6 +17,8 @@ mod log_id_list;
+ #[cfg(test)] mod testing;
+ #[cfg(test)] mod truncate_logs_test;
+ #[cfg(test)] mod update_committed_membership_test;
++#[cfg(test)] mod update_effective_membership_test;
++#[cfg(test)] mod update_progress_test;
+ 
+ pub(crate) use command::Command;
+ pub(crate) use engine_impl::Engine;
+diff --git new-source/openraft/src/engine/update_effective_membership_test.rs new-source/openraft/src/engine/update_effective_membership_test.rs
+new file mode 100644
+index 0000000..a37bc9c
+--- /dev/null
++++ new-source/openraft/src/engine/update_effective_membership_test.rs
+@@ -0,0 +1,133 @@
++use std::sync::Arc;
++
++use maplit::btreeset;
++
++use crate::core::ServerState;
++use crate::engine::Command;
++use crate::engine::Engine;
++use crate::progress::Progress;
++use crate::EffectiveMembership;
++use crate::LeaderId;
++use crate::LogId;
++use crate::Membership;
++use crate::MembershipState;
++use crate::MetricsChangeFlags;
++use crate::Vote;
++
++crate::declare_raft_types!(
++    pub(crate) Foo: D=(), R=(), NodeId=u64
++);
++
++fn log_id(term: u64, index: u64) -> LogId<u64> {
++    LogId::<u64> {
++        leader_id: LeaderId { term, node_id: 1 },
++        index,
++    }
++}
++
++fn m01() -> Membership<u64> {
++    Membership::<u64>::new(vec![btreeset! {0,1}], None)
++}
++
++fn m23() -> Membership<u64> {
++    Membership::<u64>::new(vec![btreeset! {2,3}], None)
++}
++
++fn m34() -> Membership<u64> {
++    Membership::<u64>::new(vec![btreeset! {3,4}], None)
++}
++
++fn eng() -> Engine<u64> {
++    let mut eng = Engine::<u64> {
++        id: 2, // make it a member
++        ..Default::default()
++    };
++    eng.state.server_state = ServerState::Follower;
++    eng.state.membership_state.committed = Arc::new(EffectiveMembership::new(Some(log_id(1, 1)), m01()));
++    eng.state.membership_state.effective = Arc::new(EffectiveMembership::new(Some(log_id(2, 3)), m23()));
++    eng
++}
++
++#[test]
++fn test_update_effective_membership_at_index_0_is_allowed() -> anyhow::Result<()> {
++    let mut eng = eng();
++
++    eng.update_effective_membership(&log_id(0, 0), &m34());
++
++    assert_eq!(
++        MembershipState {
++            committed: Arc::new(EffectiveMembership::new(Some(log_id(1, 1)), m01())),
++            effective: Arc::new(EffectiveMembership::new(Some(log_id(0, 0)), m34()))
++        },
++        eng.state.membership_state
++    );
++    assert_eq!(ServerState::Learner, eng.state.server_state);
++
++    assert_eq!(
++        MetricsChangeFlags {
++            leader: false,
++            other_metrics: true
++        },
++        eng.metrics_flags
++    );
++
++    assert_eq!(
++        vec![
++            Command::UpdateMembership {
++                membership: Arc::new(EffectiveMembership::new(Some(log_id(0, 0)), m34())),
++            },
++            Command::UpdateServerState {
++                server_state: ServerState::Learner
++            },
++        ],
++        eng.commands
++    );
++
++    Ok(())
++}
++
++#[test]
++fn test_update_effective_membership_for_leader() -> anyhow::Result<()> {
++    let mut eng = eng();
++    eng.state.server_state = ServerState::Leader;
++    // Make it a real leader: voted for itself and vote is committed.
++    eng.state.vote = Vote::new_committed(2, 2);
++    eng.state.new_leader();
++
++    eng.update_effective_membership(&log_id(3, 4), &m34());
++
++    assert_eq!(
++        MembershipState {
++            committed: Arc::new(EffectiveMembership::new(Some(log_id(1, 1)), m01())),
++            effective: Arc::new(EffectiveMembership::new(Some(log_id(3, 4)), m34()))
++        },
++        eng.state.membership_state
++    );
++    assert_eq!(
++        ServerState::Leader,
++        eng.state.server_state,
++        "Leader wont be affected by membership change"
++    );
++
++    assert_eq!(
++        MetricsChangeFlags {
++            leader: false,
++            other_metrics: true
++        },
++        eng.metrics_flags
++    );
++
++    assert_eq!(
++        vec![Command::UpdateMembership {
++            membership: Arc::new(EffectiveMembership::new(Some(log_id(3, 4)), m34())),
++        },],
++        eng.commands
++    );
++
++    assert!(
++        eng.state.leader.unwrap().progress.get(&4).is_none(),
++        "exists, but it is a None"
++    );
++
++    Ok(())
++}
+diff --git new-source/openraft/src/engine/update_progress_test.rs new-source/openraft/src/engine/update_progress_test.rs
+new file mode 100644
+index 0000000..c95352b
+--- /dev/null
++++ new-source/openraft/src/engine/update_progress_test.rs
+@@ -0,0 +1,103 @@
++use std::sync::Arc;
++
++use maplit::btreeset;
++
++use crate::engine::Command;
++use crate::engine::Engine;
++use crate::EffectiveMembership;
++use crate::LeaderId;
++use crate::LogId;
++use crate::Membership;
++use crate::Vote;
++
++fn log_id(term: u64, index: u64) -> LogId<u64> {
++    LogId::<u64> {
++        leader_id: LeaderId { term, node_id: 1 },
++        index,
++    }
++}
++
++fn m01() -> Membership<u64> {
++    Membership::<u64>::new(vec![btreeset! {0,1}], None)
++}
++
++fn m123() -> Membership<u64> {
++    Membership::<u64>::new(vec![btreeset! {1,2,3}], None)
++}
++
++fn eng() -> Engine<u64> {
++    let mut eng = Engine::<u64> {
++        id: 2, // make it a member
++        ..Default::default()
++    };
++    eng.state.vote = Vote::new_committed(2, 1);
++    eng.state.membership_state.committed = Arc::new(EffectiveMembership::new(Some(log_id(1, 1)), m01()));
++    eng.state.membership_state.effective = Arc::new(EffectiveMembership::new(Some(log_id(2, 3)), m123()));
++    eng
++}
++
++#[test]
++fn test_update_progress_no_leader() -> anyhow::Result<()> {
++    let mut eng = eng();
++
++    // eng.state.leader is None.
++
++    let eng0 = eng.clone();
++    eng.update_progress(3, Some(log_id(1, 2)));
++
++    assert_eq!(eng0, eng, "nothing changed");
++
++    assert_eq!(0, eng.commands.len());
++
++    Ok(())
++}
++
++#[test]
++fn test_update_progress_update_leader_progress() -> anyhow::Result<()> {
++    let mut eng = eng();
++    eng.state.new_leader();
++
++    // progress: None, None, (1,2)
++    eng.update_progress(3, Some(log_id(1, 2)));
++    assert_eq!(None, eng.state.committed);
++
++    // progress: None, (2,1), (1,2); quorum-ed: (1,2), not at leader vote, not committed
++    eng.update_progress(2, Some(log_id(2, 1)));
++    assert_eq!(None, eng.state.committed);
++    assert_eq!(0, eng.commands.len());
++
++    // progress: None, (2,1), (2,3); committed: (2,1)
++    eng.update_progress(3, Some(log_id(2, 3)));
++    assert_eq!(Some(log_id(2, 1)), eng.state.committed);
++    assert_eq!(
++        vec![
++            Command::ReplicateCommitted {
++                committed: Some(log_id(2, 1))
++            },
++            Command::LeaderCommit {
++                since: None,
++                upto: log_id(2, 1)
++            }
++        ],
++        eng.commands
++    );
++
++    eng.commands = vec![];
++    // progress: (2,4), (2,1), (2,3); committed: (1,3)
++    eng.update_progress(1, Some(log_id(2, 4)));
++    assert_eq!(Some(log_id(2, 3)), eng.state.committed);
++    assert_eq!(
++        vec![
++            Command::ReplicateCommitted {
++                committed: Some(log_id(2, 3))
++            },
++            Command::LeaderCommit {
++                since: Some(log_id(2, 1)),
++                upto: log_id(2, 3)
++            }
++        ],
++        eng.commands
++    );
++
++    Ok(())
++}
+diff --git old-source/openraft/src/leader/leader.rs new-source/openraft/src/leader/leader.rs
+index eeccc17..4826fd7 100644
+--- old-source/openraft/src/leader/leader.rs
++++ new-source/openraft/src/leader/leader.rs
+@@ -1,7 +1,9 @@
+ use std::collections::BTreeSet;
+ 
++use crate::progress::Progress;
++use crate::progress::VecProgress;
+ use crate::quorum::QuorumSet;
+-use crate::EffectiveMembership;
++use crate::LogId;
+ use crate::NodeId;
+ 
+ /// Leader data.
+@@ -17,17 +19,25 @@ use crate::NodeId;
+ /// By combining candidate and leader into one stage, openraft does not need to lose leadership when a higher
+ /// `leader_id`(roughly the `term` in original raft) is seen.
+ /// But instead it will be able to upgrade its `leader_id` without losing leadership.
+-#[derive(Debug, Clone)]
++#[derive(Clone, Debug)]
+ #[derive(PartialEq, Eq)]
+-pub struct Leader<NID: NodeId> {
++pub(crate) struct Leader<NID: NodeId, QS: QuorumSet<NID>> {
+     /// Which nodes have granted the the vote of this node.
+     pub(crate) vote_granted_by: BTreeSet<NID>,
++
++    /// Tracks the replication progress and committed index
++    pub(crate) progress: VecProgress<NID, Option<LogId<NID>>, QS>,
+ }
+ 
+-impl<NID: NodeId> Leader<NID> {
+-    pub(crate) fn new() -> Self {
++impl<NID, QS> Leader<NID, QS>
++where
++    NID: NodeId,
++    QS: QuorumSet<NID> + 'static,
++{
++    pub(crate) fn new(quorum_set: QS) -> Self {
+         Self {
+             vote_granted_by: BTreeSet::new(),
++            progress: VecProgress::new(quorum_set),
+         }
+     }
+ 
+@@ -37,7 +47,8 @@ impl<NID: NodeId> Leader<NID> {
+     }
+ 
+     /// Return if a quorum of `membership` has granted it.
+-    pub(crate) fn is_granted_by(&self, em: &EffectiveMembership<NID>) -> bool {
+-        em.is_quorum(self.vote_granted_by.iter())
++    pub(crate) fn is_vote_granted(&self) -> bool {
++        let qs = self.progress.quorum_set();
++        qs.is_quorum(self.vote_granted_by.iter())
+     }
+ }
+diff --git old-source/openraft/src/membership/membership.rs new-source/openraft/src/membership/membership.rs
+index d59c392..0794aad 100644
+--- old-source/openraft/src/membership/membership.rs
++++ new-source/openraft/src/membership/membership.rs
+@@ -1,4 +1,3 @@
+-use core::cmp::Ord;
+ use core::option::Option;
+ use std::collections::BTreeMap;
+ use std::collections::BTreeSet;
+@@ -7,7 +6,6 @@ use maplit::btreemap;
+ 
+ use crate::error::MissingNodeInfo;
+ use crate::membership::NodeRole;
+-use crate::quorum::majority_of;
+ use crate::quorum::AsJoint;
+ use crate::quorum::FindCoherent;
+ use crate::quorum::Joint;
+@@ -270,42 +268,6 @@ impl<NID: NodeId> Membership<NID> {
+ 
+ /// Quorum related API
+ impl<NID: NodeId> Membership<NID> {
+-    /// Returns the greatest value that presents in `values` that constitutes a joint majority.
+-    ///
+-    /// E.g., for a given membership: [{1,2,3}, {4,5,6}], and a value set: {1:10, 2:20, 5:20, 6:20},
+-    /// `10` constitutes a majoirty in the first config {1,2,3}.
+-    /// `20` constitutes a majority in the second config {4,5,6}.
+-    /// Thus the minimal value `10` is the greatest joint majority for this membership config.
+-    pub(crate) fn greatest_majority_value<'v, V>(&self, values: &'v BTreeMap<NID, V>) -> Option<&'v V>
+-    where V: Ord {
+-        let mut res = vec![];
+-        for config in self.configs.iter() {
+-            let mut vs = Vec::with_capacity(config.len());
+-
+-            for id in config.iter() {
+-                let v = values.get(id);
+-                if let Some(v) = v {
+-                    vs.push(v)
+-                }
+-            }
+-
+-            let majority = majority_of(config.len());
+-
+-            if vs.len() < majority {
+-                res.push(None);
+-                continue;
+-            }
+-
+-            vs.sort_unstable();
+-
+-            let majority_greatest = Some(vs[vs.len() - majority]);
+-            res.push(majority_greatest);
+-        }
+-
+-        let min_greatest = res.into_iter().min();
+-        min_greatest.unwrap_or(None)
+-    }
+-
+     /// Returns the next safe membership to change to while the expected final membership is `goal`.
+     ///
+     /// E.g.(`cicj` is a joint membership of `ci` and `cj`):
+diff --git old-source/openraft/src/membership/membership_test.rs new-source/openraft/src/membership/membership_test.rs
+index 7e88c2b..700eeb0 100644
+--- old-source/openraft/src/membership/membership_test.rs
++++ new-source/openraft/src/membership/membership_test.rs
+@@ -4,11 +4,9 @@ use maplit::btreemap;
+ use maplit::btreeset;
+ 
+ use crate::error::MissingNodeInfo;
+-use crate::testing::DummyConfig as Config;
+ use crate::Membership;
+ use crate::MessageSummary;
+ use crate::Node;
+-use crate::RaftTypeConfig;
+ 
+ #[test]
+ fn test_membership_summary() -> anyhow::Result<()> {
+@@ -253,45 +251,6 @@ fn test_membership_with_nodes() -> anyhow::Result<()> {
+     Ok(())
+ }
+ 
+-#[test]
+-fn test_membership_greatest_majority_value() -> anyhow::Result<()> {
+-    {
+-        let m123 = Membership::<u64>::new(vec![btreeset! {1,2,3}], None);
+-        assert_eq!(
+-            None,
+-            m123.greatest_majority_value(&BTreeMap::<<Config as RaftTypeConfig>::NodeId, u64>::new())
+-        );
+-        assert_eq!(None, m123.greatest_majority_value(&btreemap! {0=>10}));
+-        assert_eq!(None, m123.greatest_majority_value(&btreemap! {0=>10,1=>10}));
+-        assert_eq!(Some(&10), m123.greatest_majority_value(&btreemap! {0=>10,1=>10,2=>20}));
+-        assert_eq!(
+-            Some(&20),
+-            m123.greatest_majority_value(&btreemap! {0=>10,1=>10,2=>20,3=>30})
+-        );
+-    }
+-
+-    {
+-        let m123_678 = Membership::<u64>::new(vec![btreeset! {1,2,3}, btreeset! {6,7,8}], None);
+-        assert_eq!(None, m123_678.greatest_majority_value(&btreemap! {0=>10}));
+-        assert_eq!(None, m123_678.greatest_majority_value(&btreemap! {0=>10,1=>10}));
+-        assert_eq!(None, m123_678.greatest_majority_value(&btreemap! {0=>10,1=>10,2=>20}));
+-        assert_eq!(
+-            None,
+-            m123_678.greatest_majority_value(&btreemap! {0=>10,1=>10,2=>20,6=>15})
+-        );
+-        assert_eq!(
+-            Some(&10),
+-            m123_678.greatest_majority_value(&btreemap! {0=>10,1=>10,2=>20,6=>15,7=>20})
+-        );
+-        assert_eq!(
+-            Some(&15),
+-            m123_678.greatest_majority_value(&btreemap! {0=>10,1=>10,2=>20,3=>20,6=>15,7=>20})
+-        );
+-    }
+-
+-    Ok(())
+-}
+-
+ #[test]
+ fn test_membership_next_safe() -> anyhow::Result<()> {
+     let c1 = || btreeset! {1,2,3};
+diff --git old-source/openraft/src/progress/mod.rs new-source/openraft/src/progress/mod.rs
+index 86e7d30..2aa8336 100644
+--- old-source/openraft/src/progress/mod.rs
++++ new-source/openraft/src/progress/mod.rs
+@@ -26,8 +26,13 @@ where
+     fn get(&self, id: &ID) -> &V;
+ 
+     /// Get the currently committed value.
++    // TODO: rename it: a quorum does not means committed, Raft need another condition to be satisfied: log is proposed
++    //       by the current leader
+     fn committed(&self) -> &V;
+ 
++    /// Returns the reference to the quorum set
++    fn quorum_set(&self) -> &QS;
++
+     /// Build a new instance with the new quorum set.
+     fn upgrade_quorum_set(self, quorum_set: QS) -> Self;
+ }
+@@ -35,7 +40,8 @@ where
+ /// A Progress implementation with vector as storage.
+ ///
+ /// Suitable for small quorum set
+-#[derive(Debug)]
++#[derive(Clone, Debug)]
++#[derive(PartialEq, Eq)]
+ pub(crate) struct VecProgress<ID, V, QS>
+ where
+     ID: 'static,
+@@ -58,6 +64,7 @@ where
+ }
+ 
+ #[derive(Clone, Debug, Default)]
++#[derive(PartialEq, Eq)]
+ pub(crate) struct Stat {
+     update_count: u64,
+     move_count: u64,
+@@ -84,22 +91,13 @@ where
+ 
+     /// Find the index in of the specified id.
+     #[inline(always)]
+-    fn index(&self, target: &ID) -> usize {
+-        for (i, elt) in self.vector.iter().enumerate() {
+-            if elt.0 == *target {
+-                return i;
+-            }
+-        }
+-
+-        unreachable!("{:?} not found", target)
+-    }
+-
+-    fn safe_index(&self, target: &ID) -> Option<usize> {
++    fn index(&self, target: &ID) -> Option<usize> {
+         for (i, elt) in self.vector.iter().enumerate() {
+             if elt.0 == *target {
+                 return Some(i);
+             }
+         }
++
+         None
+     }
+ 
+@@ -165,7 +163,13 @@ where
+     fn update(&mut self, id: &ID, value: V) -> &V {
+         self.stat.update_count += 1;
+ 
+-        let index = self.index(id);
++        let index = match self.index(id) {
++            None => {
++                return &self.committed;
++            }
++            Some(x) => x,
++        };
++
+         let elt = &mut self.vector[index];
+         let prev = elt.1;
+ 
+@@ -203,7 +207,7 @@ where
+     }
+ 
+     fn get(&self, id: &ID) -> &V {
+-        let index = self.index(id);
++        let index = self.index(id).unwrap();
+         &self.vector[index].1
+     }
+ 
+@@ -211,17 +215,19 @@ where
+         &self.committed
+     }
+ 
++    fn quorum_set(&self) -> &QS {
++        &self.quorum_set
++    }
++
+     fn upgrade_quorum_set(self, quorum_set: QS) -> Self {
+-        let mut x = Self::new(quorum_set);
++        let mut new_qs = Self::new(quorum_set);
+ 
+-        x.stat = self.stat.clone();
++        new_qs.stat = self.stat.clone();
+ 
+         for id in self.quorum_set.ids() {
+-            if x.safe_index(&id).is_some() {
+-                x.update(&id, *self.get(&id));
+-            }
++            new_qs.update(&id, *self.get(&id));
+         }
+-        x
++        new_qs
+     }
+ }
+ 
+@@ -246,7 +252,7 @@ mod t {
+         ];
+         for (ith, ((id, v), want_vec, want_new_index)) in cases.iter().enumerate() {
+             // Update a value and move it up to keep the order.
+-            let index = progress.index(id);
++            let index = progress.index(id).unwrap();
+             progress.vector[index].1 = *v;
+             let got = progress.move_up(index);
+ 
+@@ -278,6 +284,7 @@ mod t {
+             ((3, 2), 3), // 4,2,3,2,5
+             ((3, 3), 3), // 4,2,3,2,5
+             ((1, 4), 4), // 4,4,3,2,5
++            ((9, 1), 4), // nonexistent id, ignore.
+         ];
+ 
+         for (ith, ((id, v), want_committed)) in cases.iter().enumerate() {
+diff --git old-source/openraft/src/quorum/mod.rs new-source/openraft/src/quorum/mod.rs
+index 8466bc7..7b87b90 100644
+--- old-source/openraft/src/quorum/mod.rs
++++ new-source/openraft/src/quorum/mod.rs
+@@ -8,7 +8,6 @@ mod joint;
+ mod joint_impl;
+ mod quorum_set;
+ mod quorum_set_impl;
+-mod util;
+ 
+ #[cfg(feature = "bench")]
+ #[cfg(test)]
+@@ -16,11 +15,9 @@ mod bench;
+ 
+ #[cfg(test)] mod coherent_test;
+ #[cfg(test)] mod quorum_set_test;
+-#[cfg(test)] mod util_test;
+ 
+ pub(crate) use coherent::Coherent;
+ pub(crate) use coherent::FindCoherent;
+ pub(crate) use joint::AsJoint;
+ pub(crate) use joint::Joint;
+ pub(crate) use quorum_set::QuorumSet;
+-pub(crate) use util::majority_of;
+diff --git old-source/openraft/src/quorum/quorum_set.rs new-source/openraft/src/quorum/quorum_set.rs
+index 9bcbf4c..19850d1 100644
+--- old-source/openraft/src/quorum/quorum_set.rs
++++ new-source/openraft/src/quorum/quorum_set.rs
+@@ -1,3 +1,5 @@
++use std::sync::Arc;
++
+ /// A set of quorums is a collection of quorum.
+ ///
+ /// A quorum is a collection of nodes that a read or write operation in distributed system has to contact to.
+@@ -11,3 +13,15 @@ pub(crate) trait QuorumSet<ID: 'static> {
+     /// Returns all ids in this QuorumSet
+     fn ids(&self) -> Self::Iter;
+ }
++
++impl<ID: 'static, T: QuorumSet<ID>> QuorumSet<ID> for Arc<T> {
++    type Iter = T::Iter;
++
++    fn is_quorum<'a, I: Iterator<Item = &'a ID> + Clone>(&self, ids: I) -> bool {
++        self.as_ref().is_quorum(ids)
++    }
++
++    fn ids(&self) -> Self::Iter {
++        self.as_ref().ids()
++    }
++}
+diff --git old-source/openraft/src/quorum/util.rs old-source/openraft/src/quorum/util.rs
+deleted file mode 100644
+index 5e8603e..0000000
+--- old-source/openraft/src/quorum/util.rs
++++ /dev/null
+@@ -1,3 +0,0 @@
+-pub(crate) fn majority_of(n: usize) -> usize {
+-    n / 2 + 1
+-}
+diff --git old-source/openraft/src/quorum/util_test.rs old-source/openraft/src/quorum/util_test.rs
+deleted file mode 100644
+index c601afb..0000000
+--- old-source/openraft/src/quorum/util_test.rs
++++ /dev/null
+@@ -1,15 +0,0 @@
+-use crate::quorum::util::majority_of;
+-
+-#[test]
+-fn test_majority_of() -> anyhow::Result<()> {
+-    assert_eq!(1, majority_of(0));
+-    assert_eq!(1, majority_of(1));
+-    assert_eq!(2, majority_of(2));
+-    assert_eq!(2, majority_of(3));
+-    assert_eq!(3, majority_of(4));
+-    assert_eq!(3, majority_of(5));
+-    assert_eq!(4, majority_of(6));
+-    assert_eq!(4, majority_of(7));
+-
+-    Ok(())
+-}
+diff --git old-source/openraft/src/raft_state.rs new-source/openraft/src/raft_state.rs
+index 1e60a16..6d8fee1 100644
+--- old-source/openraft/src/raft_state.rs
++++ new-source/openraft/src/raft_state.rs
+@@ -1,6 +1,9 @@
++use std::sync::Arc;
++
+ use crate::engine::LogIdList;
+ use crate::leader::Leader;
+ use crate::raft_types::RaftLogId;
++use crate::EffectiveMembership;
+ use crate::LogId;
+ use crate::LogIdOptionExt;
+ use crate::MembershipState;
+@@ -38,7 +41,7 @@ pub struct RaftState<NID: NodeId> {
+     ///
+     /// - A follower will just receive replication from a leader. A follower that is one of the member will be able to
+     ///   become leader. A follower that is not a member is just a learner.
+-    pub leader: Option<Leader<NID>>,
++    pub(crate) leader: Option<Leader<NID, Arc<EffectiveMembership<NID>>>>,
+ 
+     /// The log id of the last known committed entry.
+     ///
+@@ -52,7 +55,9 @@ pub struct RaftState<NID: NodeId> {
+     pub server_state: ServerState,
+ }
+ 
+-impl<NID: NodeId> RaftState<NID> {
++impl<NID> RaftState<NID>
++where NID: NodeId
++{
+     /// Append a list of `log_id`.
+     ///
+     /// The log ids in the input has to be continuous.
+@@ -105,4 +110,29 @@ impl<NID: NodeId> RaftState<NID> {
+     pub(crate) fn last_purged_log_id(&self) -> Option<LogId<NID>> {
+         self.log_ids.first().cloned()
+     }
++
++    /// Create a new Leader, when raft enters candidate state.
++    /// In openraft, Leader and Candidate shares the same state.
++    pub(crate) fn new_leader(&mut self) {
++        self.leader = Some(Leader::new(self.membership_state.effective.clone()));
++    }
++
++    /// Update field `committed` if the input is greater.
++    /// If updated, it returns the previous value in a `Some()`.
++    pub(crate) fn update_committed(&mut self, committed: &Option<LogId<NID>>) -> Option<Option<LogId<NID>>> {
++        if committed > &self.committed {
++            let prev = self.committed;
++
++            self.committed = *committed;
++
++            // TODO(xp): use a vec to store committed and effective membership.
++            if self.committed >= self.membership_state.effective.log_id {
++                self.membership_state.committed = self.membership_state.effective.clone();
++            }
++
++            Some(prev)
++        } else {
++            None
++        }
++    }
+ }

@@ -8,5 +8,6 @@ Start with the [existing framework](../etcd-v0-v3/agent-runs/action-framework-fi
 | Run code-derived inputs or replay model-derived inputs | [Commands and prerequisites](../etcd-v0-v3/agent-runs/action-framework-final/README.md) |
 | Adapt to another target | [Protocol](../etcd-v0-v3/agent-runs/action-framework-final/out/framework/protocol.schema.json) and [adapter instructions](../etcd-v0-v3/agent-runs/action-framework-final/out/framework/regenerate-adapters.md) |
 | Inspect which seeded mistakes were detected | [V02 mutation evaluation](mutation-evaluation/) |
+| Compare agent prompts on real update deviations | [Real-deviation recall](real-deviation-recall/) |
 
 The [etcd Raft results](../etcd-v0-v3/agent-runs/action-framework-final/out/final-results.json) cover 479 code-derived and 174 model-derived instances per revision. The two sets overlap. A passing comparison establishes agreement on the tested observations. Global reachability and behavior across multiple steps require separate checks.

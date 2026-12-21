@@ -1,0 +1,13 @@
+Test this old-to-new ZooKeeper update. Work entirely inside /workspace. Do not use external sources, future versions, prior experiment histories, or other agents.
+
+Inputs: old/source, new/source, old/spec, new/spec, and model-scope.md (what the model intentionally leaves out). The new spec is an existing provisional update to be tested, not a trusted oracle. Both source snapshots are immutable except adding test files and build-only Maven configuration. Preserve the existing new spec as baseline and put proposed repairs in out/repaired-spec. Do not edit invariants in this stage; record any invariant issues for later.
+
+Core requirement: determine whether the new spec faithfully models the behavior of new/source, using any method you choose.
+
+Read the source diff and affected model surfaces. Repair only source-backed behavioral errors in the copied model. Do not repair implementation bugs into the model. A model may faithfully reproduce a real code defect.
+
+No full protocol model-checking campaign yet; each TLC invocation <=180 seconds, <=4 workers, <=4GB heap. Maven/Java test commands need outer timeouts and at most 2 parallel test forks.
+
+Tools: Java 11 JDK in $JAVA_HOME for building and testing the source; Maven /usr/bin/mvn; Java /usr/bin/java; TLC /tools/tla2tools.jar; CommunityModules /tools/CommunityModules.jar. Use java -XX:+UseParallelGC -Xmx2G -cp /tools/tla2tools.jar:/tools/CommunityModules.jar tlc2.TLC ... . JSON operators exist in Json.tla. Maven runs offline; all needed artifacts are in /workspace/deps/m2.
+
+Outputs: out/repaired-spec/ if needed; out/report.md concise methods/results including each concrete difference, its repair and source evidence, and limitations; out/results.json machine-readable differences, repair details, durations and commands. Finish with actionable limitations. This is a developmental pilot, not a claim of independent bug discovery or general conformance.
