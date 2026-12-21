@@ -796,3 +796,15 @@ def test_failed_preflight_preserves_fresh_context_checkpoint(tmp_path: Path, mon
     assert marker.read_text() == "unfinished"
     assert json.loads(metadata.read_text())["cli_version"] == "1.6.0"
     assert not (tmp_path / "latest").is_symlink()
+
+
+def test_native_checker_finds_a_dependency_executable_off_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    scripts = tmp_path / "venv/bin"
+    scripts.mkdir(parents=True)
+    binary = scripts / "manyan"
+    binary.write_text("#!/bin/sh\n")
+    binary.chmod(0o755)
+    monkeypatch.setattr(runtime, "ROOT", tmp_path)
+    monkeypatch.setattr("sysconfig.get_path", lambda name: str(scripts))
+    monkeypatch.setenv("PATH", str(tmp_path))
+    assert runtime.native_checker("manyan") == binary

@@ -419,6 +419,20 @@ specular run --tlc-memory-limit=64G ...
 
 The budget covers TLC heap and direct memory only, so leave headroom for the OS and other JVM memory. For an individual phase or an interactive agent session, use `SPECULAR_TLC_MEMORY_LIMIT=64G`. TLC workers are not limited by default; `--tlc-worker-limit=N` sets a total for the run.
 
+### Manyan
+
+[Manyan](https://github.com/soasme/manyan) is a native TLA+ model checker. Specular installs it as a dependency, so there is nothing more to set up:
+
+```bash
+specular run mysys --artifact=/path/to/repo --checker=manyan
+```
+
+To use another build, put `manyan` in `lib/` under the [tool directory](#tool-and-data-directories). Specular checks `lib/` first, then its own Python environment, then `PATH`.
+
+The run uses `manyan` for model checks and simulation, including those launched through the TLC task tools. Resuming a run keeps its checker. Start a new run to switch checkers. Implementation trace validation still uses TLC. If Manyan is missing or rejects a check, Specular reports the error without switching engines.
+
+`-m` and `-M` reserve their sum against the shared budget (1G each by default). They do not cap native memory use, so increase the reservation for larger models before running checks concurrently. Checkpoints default to off, and `-C` cannot be combined with checkpointing (`-k 0`). The `-A` flag requires TLC. Specular passes `-allow-io` and the CommunityModules jar to Manyan, as it does to TLC.
+
 ### Apalache
 
 [Apalache](https://apalache-mc.org/docs/apalache/running.html) uses a solver to check executions up to a fixed number of steps. Install the [distribution](https://github.com/apalache-mc/apalache/releases) and put its `bin/` directory on `PATH` (tested with 0.63.0 and Java 21). The spec must pass Apalache’s [type checker](https://apalache-mc.org/docs/apalache/typechecker-snowcat.html).

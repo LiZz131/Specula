@@ -329,6 +329,25 @@ class RunModelCheckTests(unittest.TestCase):
         self.assertEqual(missing.returncode, 1)
         self.assertIn(str(pinned), missing.stdout)
 
+    def test_manyan_takes_tlc_flags_and_the_community_modules_jar(self) -> None:
+        (self.root / "lib/tla2tools.jar").unlink()
+        shutil.copy2(self.bin / "java", self.bin / "manyan")
+        modules = self.root / "lib/CommunityModules-deps.jar"
+        modules.touch()
+        env = self.env(SPECULAR_TLC_BACKEND="manyan")
+        result = self.run_wrapper(env, "manyan.log", "-C", "-j", "trace.json")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("this request: 2 GiB", result.stdout)
+        argv = self.java_log.read_text().splitlines()
+        self.assertEqual(argv[0], "-allow-io")
+        self.assertIn("-continue", argv)
+        self.assertNotIn("-checkpoint", argv)
+        self.assertEqual(argv[argv.index("-dumpTrace") + 1 :][:2], ["json", "trace.json"])
+        self.assertIn(f"-DTLA-Library={modules}", argv)
+        rejected = self.run_wrapper(env, "checkpoint.log", "-C", "-k", "10")
+        self.assertEqual(rejected.returncode, 1)
+        self.assertIn("-k 0", rejected.stdout)
+
     def test_unknown_backend_fails_before_starting_tlc(self) -> None:
         for name in ("invalid", "../run_model_check"):
             result = self.run_wrapper(self.env(SPECULAR_TLC_BACKEND=name), "unknown.log")

@@ -15,6 +15,7 @@ import re
 import shutil
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import zipfile
 from collections.abc import Iterator
@@ -481,7 +482,8 @@ def check_agents(agents: set[str]) -> None:
 def native_checker(name: str) -> Path:
     """Match the runner's search order in a checkout or installed runtime."""
     bundled = layout.runtime_root(ROOT) / "lib" / name
-    binary = shutil.which(str(bundled)) or shutil.which(name)
+    installed = shutil.which(name, path=sysconfig.get_path("scripts"))
+    binary = shutil.which(str(bundled)) or installed or shutil.which(name)
     if not binary:
         raise ValueError(f"--checker={name} requires {name} on PATH or at {bundled}")
     return Path(binary).absolute()
