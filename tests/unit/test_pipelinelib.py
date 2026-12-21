@@ -35,6 +35,7 @@ SRC = Path(__file__).resolve().parents[2] / "src"
 
 from specular import pipelinelib as pl
 from specular import resumelib
+from specular.adapters.utils.transient import STALL_TIMEOUT_RC
 from specular.phaselib import Workspace, _logical_cwd
 from specular.resource_summary import RunDetails
 from specular.snapshotlib import SOURCE_MAP, SnapshotError
@@ -1461,6 +1462,25 @@ class TestParsing(TmpCwd):
         self.assertEqual(disabled.transient_resumes, 0)
         self.assertIn("--transient-resumes=0", disabled._phase_args(["t"]))
 
+    def test_silence_timeout_default_and_explicit_value_are_forwarded(self) -> None:
+        for argv, minutes in (([], 70), (["--silence-timeout=15"], 15), (["--silence-timeout=0"], 0)):
+            with self.subTest(argv=argv):
+                p = pl.Pipeline()
+                self.assertIsNone(p.parse_args([*argv, "t|g|l|r"]))
+                self.assertEqual(p.silence_timeout, minutes)
+                self.assertIn(f"--silence-timeout={minutes}", p._phase_args(["t"]))
+                self.assertEqual(p._resume_configuration_document()["silence_timeout"], minutes)
+
+    def test_run_saved_without_a_silence_timeout_restores_the_default(self) -> None:
+        original = pl.Pipeline()
+        self.assertIsNone(original.parse_args(["--silence-timeout=0", "t|g|l|r"]))
+        saved = original._resume_configuration_document()
+        del saved["silence_timeout"]
+        resumed = pl.Pipeline()
+        self.assertIsNone(resumed.parse_args(["--run-id=existing"]))
+        resumed._restore_resume_configuration(saved)
+        self.assertEqual(resumed.silence_timeout, 70)
+
     def test_invalid_transient_resume_budget_is_rejected_at_parse(self) -> None:
         for value in ("", "-1", "1.5", "bad", "+1"):
             with self.subTest(value=value):
@@ -2447,6 +2467,7 @@ class TestRunReview(TmpCwd):
         self.assertIn("--claude-alias=claude", args)
         self.assertIn("--policy-retries=20", args)
         self.assertIn("--transient-resumes=20", args)
+        self.assertIn("--silence-timeout=70", args)
         self.assertEqual(args[-1], "footest")
 
     def test_explicit_policy_retry_budget_reaches_review(self) -> None:
@@ -4222,6 +4243,22 @@ class TestRunLauncherExitCodes(TmpCwd):
 
     def test_plain_failure_passes_through(self) -> None:
         self.assertEqual(self._launch("exit 7\n"), 7)
+
+    def test_spent_stall_resumes_name_both_ways_on(self) -> None:
+        p = self._pipeline(f"exit {STALL_TIMEOUT_RC}\n")
+        p.run_id = "my-run"
+        p._resource_phase_key = "phase3"
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as ctx:
+            p._run_launcher("fake.sh", [])
+        self.assertEqual(ctx.exception.code, STALL_TIMEOUT_RC)
+        self.assertIn("automatic session resumes are used up", out.getvalue())
+        self.assertIn("  specular run --run-id=my-run\n", out.getvalue())
+        self.assertIn(
+            "specular run --run-id=my-run --fresh-context --skip-analysis --skip-specgen --skip-harness\n",
+            out.getvalue(),
+        )
+        self.assertIn('See "Resuming a Run" in docs/Usage.md.', out.getvalue())
 
     def test_session_change_names_both_ways_on(self) -> None:
         p = self._pipeline("exit 79\n")

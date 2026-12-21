@@ -455,6 +455,7 @@ Options:
   --max-turns=N       Max agent turns (default: 0 = unlimited)
   --policy-retries=N  Policy-block recovery retries (default: 40; 0 disables)
   --transient-resumes=N  Transient provider/transport session resumes (default: 20; 0 disables)
+  --silence-timeout=MIN  Stop and resume an agent that prints nothing for MIN minutes (default: 70; 0 disables)
   --agent=NAME        Agent adapter to use (default: claude-code)
   --claude-alias=NAME Claude CLI profile (default: claude)
   --model=NAME        Model forwarded to the selected adapter
