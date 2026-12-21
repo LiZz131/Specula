@@ -123,19 +123,19 @@ def prepare_environment(env: dict[str, str], log: Path, root: Path = ROOT) -> No
             "SPECULAR_STOP_GATE_WORK_DIR",
             "SPECULAR_TLC_BACKEND",
             "SPECULAR_TLC_BINARY",
-            "SPECULAR_IRONTLA_BIN",
-            "SPECULAR_IRONTLA_GPU",
-            "SPECULAR_IRONTLA_FLAGS",
             "SPECULAR_TLC_MEMORY_LIMIT",
             "SPECULAR_TLC_WORKER_LIMIT",
             "SPECULAR_TLC_RESOURCE_DIR",
             "SPECULAR_TLC_SCOPE",
         }
     }
-    if env.get("SPECULAR_TLC_BACKEND") == "statehound":
-        for key in ("STATEHOUND_EVERYSTATE", "STATEHOUND_HUNTERS", "STATEHOUND_HUNT_OPTS"):
-            if key in env:
-                tool_env[key] = env[key]
+    checker_settings = {
+        "statehound": ("STATEHOUND_EVERYSTATE", "STATEHOUND_HUNTERS", "STATEHOUND_HUNT_OPTS"),
+        "irontla": ("SPECULAR_IRONTLA_BIN", "SPECULAR_IRONTLA_GPU", "SPECULAR_IRONTLA_FLAGS"),
+    }
+    for key in checker_settings.get(env.get("SPECULAR_TLC_BACKEND", ""), ()):
+        if key in env:
+            tool_env[key] = env[key]
     tool_env.update(
         {
             "SPECULAR_ROOT": str(root),

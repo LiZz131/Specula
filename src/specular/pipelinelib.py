@@ -1223,12 +1223,22 @@ class Pipeline:
             return None
         # GitHub CI computes the cache key before the execution preflight.
         binary = self._resolve_checker()
-        return runtime.checker_version(binary, env=self._checker_env)
+        version = runtime.checker_version(binary, env=self._checker_env)
+        if self.checker == "irontla" and binary and version:
+            # Distinguish custom builds and execution modes on resume and in incremental CI.
+            try:
+                build = runtime.digest(binary)
+            except OSError:
+                return None
+            gpu = self._checker_env["SPECULAR_IRONTLA_GPU"]
+            flags = self._checker_env["SPECULAR_IRONTLA_FLAGS"]
+            return f"{version} (sha256:{build}, gpu={gpu}, flags={flags})"
+        return version
 
     def _resolve_checker(self) -> Path | None:
         if self.checker != "tlc" and self._checker_binary is None and not self.dry_run:
             binary = runtime.native_checker(self.checker)
-            self._checker_env = runtime.native_checker_env(binary)
+            self._checker_env = runtime.native_checker_env(self.checker, binary)
             self._checker_binary = binary
         return self._checker_binary
 

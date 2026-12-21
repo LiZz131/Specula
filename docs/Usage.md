@@ -481,6 +481,23 @@ Statehound can run guided searches (hunters) alongside the exhaustive search. Ea
 
 `-m` and `-M` reserve their sum against the shared budget (1G each by default). They do not cap native memory use. Omit `-C` and `-A` and leave checkpoints off (`-k 0`).
 
+### IronTLA
+
+[IronTLA](https://github.com/miolini/irontla) is an experimental native backend for model checking and simulation. Install `irontla` on `PATH` or in `lib/` under the [tool directory](#tool-and-data-directories). From a Specular checkout or the tool directory, the installer verifies the release checksum and runs a version check before replacing the executable.
+
+```bash
+./scripts/tlc/install_irontla.sh --version v1.0.8
+specular run mysys --artifact=/path/to/repo --checker=irontla
+```
+
+Omit `--version` for the latest release. Set `SPECULAR_IRONTLA_BIN` to use a specific executable. The run and its TLC task tools use the same binary. Implementation trace validation still uses TLC.
+
+**Use TLC to check invariants at constraint boundaries.** IronTLA 1.0.8 skips successors excluded by `CONSTRAINT` or `ACTION_CONSTRAINT` before it checks invariants. TLC checks those successors before it stops exploring that path. An IronTLA run can therefore pass while TLC reports a violation.
+
+IronTLA selects CPU or GPU automatically. Set `SPECULAR_IRONTLA_GPU=off` for CPU only or `on` to require a GPU. Use CPU mode for simulation (`-S`), continuation (`-C`) and depth limits (`-d`). `SPECULAR_IRONTLA_FLAGS` accepts space-separated tuning options `--compact`, `--fp128`, `--no-dense-bitmap`, `--aot-cpu` and `--no-aot`.
+
+Use TLC for JSON counterexamples (`-j`), simulation files (`-f`), periodic checkpoints (`-k` other than 0) or action composition (`-A`). Memory settings `-m` and `-M` reserve their sum against the shared budget (1G each by default). They do not cap native memory use.
+
 ## Resuming a Run
 
 Use a stable ID when a run may need to be resumed:

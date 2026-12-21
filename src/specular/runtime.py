@@ -481,6 +481,11 @@ def check_agents(agents: set[str]) -> None:
 
 def native_checker(name: str) -> Path:
     """Match the runner's search order in a checkout or installed runtime."""
+    if name == "irontla" and (override := os.environ.get("SPECULAR_IRONTLA_BIN")):
+        path = Path(override).absolute()
+        if not shutil.which(str(path)):
+            raise ValueError(f"SPECULAR_IRONTLA_BIN is not executable: {path}")
+        return path
     bundled = layout.runtime_root(ROOT) / "lib" / name
     installed = shutil.which(name, path=sysconfig.get_path("scripts"))
     binary = shutil.which(str(bundled)) or installed or shutil.which(name)
@@ -489,9 +494,14 @@ def native_checker(name: str) -> Path:
     return Path(binary).absolute()
 
 
-def native_checker_env(binary: Path) -> dict[str, str]:
-    """Pin companion executables before version probes or phases change directory."""
-    if binary.name != "statehound":
+def native_checker_env(name: str, binary: Path) -> dict[str, str]:
+    """Pin checker settings and companion executables before phases change directory."""
+    if name == "irontla":
+        return {
+            "SPECULAR_IRONTLA_GPU": os.environ.get("SPECULAR_IRONTLA_GPU") or "auto",
+            "SPECULAR_IRONTLA_FLAGS": os.environ.get("SPECULAR_IRONTLA_FLAGS", ""),
+        }
+    if name != "statehound":
         return {}
     override = os.environ.get("STATEHOUND_EVERYSTATE")
     if override:

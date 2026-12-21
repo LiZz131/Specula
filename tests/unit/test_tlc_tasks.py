@@ -684,7 +684,7 @@ async def test_zero_tlc_deadline_preserves_wrapper_semantics(runtime: wrappers.R
     assert result["tasks"][0]["exit_code"] == 0
 
 
-@pytest.mark.parametrize("backend", ["warpspec", "statehound"])
+@pytest.mark.parametrize("backend", ["warpspec", "statehound", "irontla"])
 def test_runtime_registration_is_local_and_preserves_budgets(tmp_path: Path, backend: str) -> None:
     tool = tmp_path / "tools/tlc_tools/.venv/bin"
     tool.mkdir(parents=True)
@@ -696,6 +696,8 @@ def test_runtime_registration_is_local_and_preserves_budgets(tmp_path: Path, bac
         "SPECULAR_TLC_BINARY": f"/opt/{backend}",
         "STATEHOUND_EVERYSTATE": "/opt/custom engine",
         "STATEHOUND_HUNTERS": "0",
+        "SPECULAR_IRONTLA_GPU": "off",
+        "SPECULAR_IRONTLA_FLAGS": "--compact",
         "SPECULAR_TLC_MEMORY_LIMIT": "8G",
         "SPECULAR_TLC_WORKER_LIMIT": "4",
         "SPECULAR_PYTHON": "/not/the/tool/python",
@@ -710,6 +712,11 @@ def test_runtime_registration_is_local_and_preserves_budgets(tmp_path: Path, bac
         assert saved["env"]["STATEHOUND_HUNTERS"] == "0"
     else:
         assert "STATEHOUND_EVERYSTATE" not in saved["env"]
+    if backend == "irontla":
+        assert saved["env"]["SPECULAR_IRONTLA_GPU"] == "off"
+        assert saved["env"]["SPECULAR_IRONTLA_FLAGS"] == "--compact"
+    else:
+        assert "SPECULAR_IRONTLA_GPU" not in saved["env"]
     assert saved["env"]["SPECULAR_TLC_MEMORY_LIMIT"] == "8G"
     assert saved["env"]["SPECULAR_TLC_WORKER_LIMIT"] == "4"
     assert saved["env"]["SPECULAR_PYTHON"] == saved["command"] == str(tool / "python")

@@ -3,7 +3,7 @@
 # from GitHub Releases into $IRONTLA_DIR (default: <repo>/lib).
 #
 # Select any release without modifying Specular:
-#   IRONTLA_VERSION=v1.0.0 ./scripts/tlc/install_irontla.sh
+#   IRONTLA_VERSION=v1.0.8 ./scripts/tlc/install_irontla.sh
 #   ./scripts/tlc/install_irontla.sh --version latest
 
 set -euo pipefail
@@ -21,7 +21,7 @@ usage() {
 Usage: install_irontla.sh [--version TAG|latest] [--dir DIR] [--no-gpu-runner]
 
 Options:
-  --version TAG      Release tag to install (e.g. v1.0.0 or latest; default: $IRONTLA_VERSION or latest)
+  --version TAG      Release tag to install (e.g. v1.0.8 or latest; default: $IRONTLA_VERSION or latest)
   --dir DIR          Destination directory (default: $IRONTLA_DIR or <repo>/lib)
   --repo OWNER/REPO  GitHub repository (default: $IRONTLA_REPO or miolini/irontla)
   --no-gpu-runner    Skip downloading the companion irontla-gpu-runner on Linux
@@ -124,7 +124,9 @@ fi
 BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
 ASSET="irontla-${VERSION}-${PLATFORM}"
 
-TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/irontla-install-XXXXXX")"
+# Test the download on the destination filesystem before replacing a working installation.
+mkdir -p "$DEST_DIR"
+TMP_DIR="$(mktemp -d "$DEST_DIR/.irontla-install-XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 echo "Installing IronTLA ${VERSION} (${PLATFORM}) into ${DEST_DIR}..."
@@ -132,28 +134,25 @@ fetch_file "${BASE_URL}/SHA256SUMS.txt" "${TMP_DIR}/SHA256SUMS.txt"
 fetch_file "${BASE_URL}/${ASSET}" "${TMP_DIR}/${ASSET}"
 verify_sha256 "${TMP_DIR}/SHA256SUMS.txt" "${ASSET}" "${TMP_DIR}/${ASSET}"
 
-mkdir -p "$DEST_DIR"
 chmod +x "${TMP_DIR}/${ASSET}"
-mv -f "${TMP_DIR}/${ASSET}" "${DEST_DIR}/irontla"
+mv "${TMP_DIR}/${ASSET}" "${TMP_DIR}/irontla"
 
-# macOS bundles GPU compute inside the main binary; Linux keeps `irontla` static
-# and uses a companion dynamic Vulkan runner when available.
+# Older Linux releases shipped a separate Vulkan runner.
 if [ "$INSTALL_LINUX_GPU_RUNNER" = true ] && { [ "$PLATFORM" = "x86_64-linux" ] || [ "$PLATFORM" = "arm64-linux" ]; }; then
     RUNNER_ASSET="irontla-gpu-runner-${VERSION}-${PLATFORM}"
     if grep -qE "[[:space:]]\*?${RUNNER_ASSET}$" "${TMP_DIR}/SHA256SUMS.txt"; then
         fetch_file "${BASE_URL}/${RUNNER_ASSET}" "${TMP_DIR}/${RUNNER_ASSET}"
         verify_sha256 "${TMP_DIR}/SHA256SUMS.txt" "${RUNNER_ASSET}" "${TMP_DIR}/${RUNNER_ASSET}"
         chmod +x "${TMP_DIR}/${RUNNER_ASSET}"
-        mv -f "${TMP_DIR}/${RUNNER_ASSET}" "${DEST_DIR}/irontla-gpu-runner"
+        mv "${TMP_DIR}/${RUNNER_ASSET}" "${TMP_DIR}/irontla-gpu-runner"
     fi
 fi
 
 VERSION_OUT=""
 STATUS=0
-VERSION_OUT="$("${DEST_DIR}/irontla" -version 2>&1)" || STATUS=$?
+VERSION_OUT="$("${TMP_DIR}/irontla" -version 2>&1)" || STATUS=$?
 if [ "$STATUS" -ne 0 ]; then
-    rm -f "${DEST_DIR}/irontla"
-    echo "Error: installed irontla binary failed self-check (-version exited with status ${STATUS})." >&2
+    echo "Error: downloaded irontla binary failed self-check (-version exited with status ${STATUS})." >&2
     if [ -n "$VERSION_OUT" ]; then
         echo "$VERSION_OUT" | head -n 5 >&2
     fi
@@ -162,4 +161,8 @@ if [ "$STATUS" -ne 0 ]; then
     fi
     exit 1
 fi
+if [ -f "${TMP_DIR}/irontla-gpu-runner" ]; then
+    mv -f "${TMP_DIR}/irontla-gpu-runner" "${DEST_DIR}/irontla-gpu-runner"
+fi
+mv -f "${TMP_DIR}/irontla" "${DEST_DIR}/irontla"
 echo "Installed: $(printf '%s\n' "$VERSION_OUT" | head -n 1)"

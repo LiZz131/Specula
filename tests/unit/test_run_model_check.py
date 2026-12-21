@@ -97,6 +97,9 @@ class RunModelCheckTests(unittest.TestCase):
             "SPECULAR_TLC_AUTO_WORKERS",
             "STATEHOUND_EVERYSTATE",
             "STATEHOUND_HUNTERS",
+            "SPECULAR_IRONTLA_BIN",
+            "SPECULAR_IRONTLA_GPU",
+            "SPECULAR_IRONTLA_FLAGS",
         ):
             env.pop(name, None)
         env.update(
@@ -429,6 +432,84 @@ class RunModelCheckTests(unittest.TestCase):
         missing = self.run_wrapper(env, "missing.log")
         self.assertEqual(missing.returncode, 1)
         self.assertIn(str(pinned), missing.stdout)
+
+    def test_irontla_runs_without_java_and_reserves_the_search_workers(self) -> None:
+        (self.root / "lib/tla2tools.jar").unlink()
+        (self.bin / "java").rename(self.root / "lib/irontla")
+        nproc = self.bin / "nproc"
+        nproc.write_text("#!/bin/sh\necho 3\n")
+        nproc.chmod(0o755)
+        env = self.env(SPECULAR_TLC_BACKEND="irontla", FAKE_JAVA_EXIT="12")
+        result = self.run_wrapper(env, "iron.log", "-C")
+        self.assertEqual(result.returncode, 12, result.stdout + result.stderr)
+        self.assertIn("this request workers: 3 (auto)", result.stdout)
+        self.assertIn("this request: 2 GiB", result.stdout)
+        argv = self.java_log.read_text().splitlines()
+        self.assertEqual(argv[:5], ["-config", str(self.config), str(self.spec), "-workers", "3"])
+        self.assertIn("-deadlock", argv)
+        self.assertIn("-continue", argv)
+        self.assertNotIn("-checkpoint", argv)
+
+    def test_irontla_uses_the_pinned_binary_and_forwards_options(self) -> None:
+        pinned = self.root / "selected checker"
+        (self.bin / "java").rename(pinned)
+        env = self.env(
+            SPECULAR_TLC_BACKEND="irontla",
+            SPECULAR_TLC_BINARY=str(pinned),
+            SPECULAR_IRONTLA_BIN="/stale",
+            SPECULAR_IRONTLA_GPU="off",
+            SPECULAR_IRONTLA_FLAGS="--compact --no-aot",
+        )
+        result = self.run_wrapper(env, "sim.log", "-w", "2", "-S", "-n", "3", "-p", "5")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        argv = self.java_log.read_text().splitlines()
+        self.assertEqual(argv[:3], ["--no-gpu", "--compact", "--no-aot"])
+        self.assertEqual(argv[argv.index("-simulate") + 1], "num=3")
+        self.assertEqual(argv[argv.index("-depth") + 1], "5")
+
+        direct = self.env(
+            SPECULAR_TLC_BACKEND="irontla", SPECULAR_IRONTLA_BIN="../selected checker", SPECULAR_IRONTLA_GPU="on"
+        )
+        result = self.run_wrapper(direct, "gpu.log", "-D")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        argv = self.java_log.read_text().splitlines()
+        self.assertEqual(argv[0], "--gpu")
+        self.assertNotIn("-deadlock", argv)
+
+    def test_irontla_warns_when_constraints_can_hide_invariant_violations(self) -> None:
+        (self.bin / "java").rename(self.root / "lib/irontla")
+        env = self.env(SPECULAR_TLC_BACKEND="irontla")
+        for keyword in ("CONSTRAINT", "ACTION_CONSTRAINTS"):
+            self.config.write_text(f"INIT Init NEXT Next {keyword} Limit INVARIANT Safe\n")
+            result = self.run_wrapper(env, "bounded.log")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("can miss invariant violations", result.stdout)
+            self.assertIn("within the constraints", result.stdout)
+        self.config.write_text('\\* CONSTRAINT Limit\nCONSTANT Label = "CONSTRAINT"\nSPECIFICATION Spec\n')
+        result = self.run_wrapper(env, "plain.log", "-d", "5")
+        self.assertNotIn("can miss invariant violations", result.stdout)
+        self.assertIn("up to depth 5", result.stdout)
+
+    def test_irontla_rejects_unsupported_options_before_launch(self) -> None:
+        (self.bin / "java").rename(self.root / "lib/irontla")
+        for flags, settings, message in (
+            (["-j", "trace.json"], {}, "-j"),
+            (["-S", "-f", "trace"], {}, "-f"),
+            (["-k", "1"], {}, "-k"),
+            (["-A"], {}, "-A"),
+            ([], {"SPECULAR_IRONTLA_BIN": "/nonexistent/irontla"}, "irontla"),
+            ([], {"SPECULAR_IRONTLA_GPU": "bad"}, "SPECULAR_IRONTLA_GPU"),
+            (["-S"], {"SPECULAR_IRONTLA_GPU": "on"}, "-S"),
+            ([], {"SPECULAR_IRONTLA_FLAGS": "--version"}, "SPECULAR_IRONTLA_FLAGS"),
+            ([], {"SPECULAR_IRONTLA_FLAGS": "--gpu-report"}, "SPECULAR_IRONTLA_FLAGS"),
+            ([], {"SPECULAR_IRONTLA_FLAGS": "-workers 10"}, "SPECULAR_IRONTLA_FLAGS"),
+        ):
+            with self.subTest(flags=flags, settings=settings):
+                self.java_log.unlink(missing_ok=True)
+                result = self.run_wrapper(self.env(SPECULAR_TLC_BACKEND="irontla", **settings), "bad.log", *flags)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(message, result.stdout)
+                self.assertFalse(self.java_log.exists())
 
     def test_manyan_takes_tlc_flags_and_the_community_modules_jar(self) -> None:
         (self.root / "lib/tla2tools.jar").unlink()
