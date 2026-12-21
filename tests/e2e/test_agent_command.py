@@ -3,11 +3,12 @@
 `./specular analyze --agent=<agent>` runs from a copy of the checkout, with the
 TLC task tools present as `specular setup` leaves them, through the real launch
 scripts and the agent's real adapter. Only the agent's own CLI is fake: it
-answers the questions the adapter asks it (help text, plugin and feature
-lists), writes the phase's deliverables, and prints the end of a successful
-run in the format the adapter reads. Every agent must pass the same checks: the
-command succeeds, the phase accepts the deliverables, the CLI was given the
-phase's task, and nothing reports an error. Warnings may differ by agent.
+answers the questions Specular and the adapter ask it (version, help text,
+quota, plugin and feature lists), names its session, writes the phase's
+deliverables, and prints the end of a successful run in the format the adapter
+reads. Every agent must pass the same checks: the command succeeds, the phase
+accepts the deliverables, the CLI was given the phase's task once, and nothing
+reports an error. Warnings may differ by agent.
 """
 
 from __future__ import annotations
@@ -26,10 +27,24 @@ REPO = Path(__file__).resolve().parents[2]
 ADAPTERS = sorted((REPO / "scripts/launch/adapters").glob("*.sh"))
 assert ADAPTERS, "no adapters found"
 CLI_NAMES = {"claude-code": "claude", "copilot-cli": "copilot", "cursor-cli": "cursor-agent"}
+SESSION = "019f0000-0000-7000-8000-000000000000"
 
-# The end of a successful run as each CLI prints it, one JSON event per line.
+# The start and the end of a successful run as each CLI prints them, one JSON event per line.
+SESSION_START: dict[str, list[dict[str, object]]] = {
+    "agy": [{"conversation_id": SESSION}],
+    "claude-code": [{"type": "system", "subtype": "init", "session_id": SESSION}],
+    "codex": [{"type": "thread.started", "thread_id": SESSION}],
+    "copilot-cli": [{"type": "session.start", "data": {"sessionId": SESSION}}],
+    "cursor-cli": [{"type": "system", "subtype": "init", "session_id": SESSION}],
+    "kiro-cli": [
+        {"type": "runStarted", "data": {"payloadSchema": "acp", "acpProtocolVersion": 1, "engine": "v3"}},
+        {"type": "sessionUpdate", "data": {"sessionId": SESSION, "update": {"sessionUpdate": "plan"}}},
+    ],
+    "opencode": [{"type": "step_start", "sessionID": SESSION}],
+    "pi": [{"type": "session", "id": SESSION}],
+}
 FINAL_EVENTS: dict[str, list[dict[str, object]]] = {
-    "agy": [{"event": "result", "result": {"conversation_id": "c", "status": "SUCCESS"}}],
+    "agy": [{"event": "result", "result": {"conversation_id": SESSION, "status": "SUCCESS"}}],
     "claude-code": [
         {
             "type": "result",
@@ -38,41 +53,50 @@ FINAL_EVENTS: dict[str, list[dict[str, object]]] = {
             "num_turns": 1,
             "duration_ms": 1,
             "stop_reason": "end_turn",
-            "session_id": "s",
+            "session_id": SESSION,
             "usage": {},
             "modelUsage": {},
         }
     ],
-    "codex": [
-        {"type": "thread.started", "thread_id": "019f0000-0000-7000-8000-000000000000"},
-        {"type": "turn.completed", "usage": {"input_tokens": 1, "cached_input_tokens": 0, "output_tokens": 1}},
-    ],
-    "copilot-cli": [
-        {"type": "result", "sessionId": "019f0000-0000-7000-8000-000000000000", "exitCode": 0, "usage": {}}
-    ],
-    "cursor-cli": [{"type": "result", "subtype": "success", "result": "done", "session_id": "s"}],
+    "codex": [{"type": "turn.completed", "usage": {"input_tokens": 1, "cached_input_tokens": 0, "output_tokens": 1}}],
+    "copilot-cli": [{"type": "result", "sessionId": SESSION, "exitCode": 0, "usage": {}}],
+    "cursor-cli": [{"type": "result", "subtype": "success", "result": "done", "session_id": SESSION}],
     "kiro-cli": [
-        {"type": "runStarted", "data": {"payloadSchema": "acp", "acpProtocolVersion": 1, "engine": "v3"}},
-        {"type": "runFinished", "data": {"sessionId": "s", "status": "success", "stopReason": "end_turn"}},
+        {"type": "runFinished", "data": {"sessionId": SESSION, "status": "success", "stopReason": "end_turn"}}
     ],
-    "opencode": [{"type": "step_finish", "part": {"reason": "stop", "tokens": {}, "cost": 0}}],
+    "opencode": [{"type": "step_finish", "sessionID": SESSION, "part": {"reason": "stop", "tokens": {}, "cost": 0}}],
     "pi": [{"type": "message_end", "message": {"role": "assistant", "content": [], "stopReason": "stop"}}],
 }
 
+# FAKE_CLI_INTERRUPT changes the first run of a task: "transient" fails it the way a dropped
+# connection does, "hang" never ends it (the test interrupts Specular meanwhile).
 FAKE_CLI = """\
-import json, os, sys
+import json, os, sys, time
 
 args = sys.argv[1:]
-if args[:1] == ["--help"]:
+if "/usage" in args:
+    sys.exit(1)  # quota unknown: Specular proceeds
+elif args[:1] == ["--version"]:
+    print("1.0.0")
+elif args[:1] == ["--help"]:
     print("--autopilot --additional-mcp-config --output-format --resume --session-id")
 elif args[:2] == ["features", "list"]:
     print("code_mode    under development    false")
 elif args[:2] == ["plugin", "list"]:
     print(json.dumps({"installed": [{"name": "specular", "installed": True, "enabled": True}]}))
 else:
-    task = " ".join(args) + sys.stdin.read()
-    with open(os.environ["FAKE_CLI_TASK"], "w") as stream:
-        stream.write(task)
+    calls = os.environ["FAKE_CLI_CALLS"]
+    with open(calls, "a") as stream:
+        stream.write(json.dumps(args + [sys.stdin.read()]) + "\\n")
+    print(os.environ["FAKE_CLI_START"], flush=True)
+    first = sum(1 for _ in open(calls)) == 1
+    interrupt = os.environ.get("FAKE_CLI_INTERRUPT")
+    if first and interrupt == "transient":
+        print("Error: connect ECONNRESET", file=sys.stderr)
+        sys.exit(1)
+    if first and interrupt == "hang":
+        open(calls + ".hung", "w").close()
+        time.sleep(600)
     work = os.environ["SPECULAR_WORK_DIR"]
     with open(os.path.join(work, "modeling-brief.md"), "w") as stream:
         stream.write("# Modeling brief\\n\\nOne scenario.\\n")
@@ -97,10 +121,9 @@ def _copy_checkout(destination: Path) -> None:
             shutil.copy2(source, destination / name)
 
 
-@pytest.mark.parametrize("adapter", ADAPTERS, ids=lambda path: path.stem)
-def test_every_agent_runs_an_agent_command(tmp_path: Path, adapter: Path) -> None:
-    agent = adapter.stem
-    assert agent in FINAL_EVENTS, f"add the end of a successful {agent} run to FINAL_EVENTS"
+def prepare(tmp_path: Path, agent: str, interrupt: str = "") -> tuple[Path, dict[str, str], Path]:
+    """A checkout copy after setup, and the environment that puts the agent's fake CLI on PATH."""
+    assert agent in FINAL_EVENTS, f"add the start and end of a successful {agent} run to this file"
     checkout = tmp_path / "checkout"
     _copy_checkout(checkout)
     python = shlex.quote(sys.executable)
@@ -108,17 +131,36 @@ def test_every_agent_runs_an_agent_command(tmp_path: Path, adapter: Path) -> Non
     bin_dir = tmp_path / "bin"
     _write_executable(bin_dir / "python3", f'#!/bin/sh\nexec {python} "$@"\n')
     _write_executable(bin_dir / CLI_NAMES.get(agent, agent), f"#!{sys.executable}\n{FAKE_CLI}")
-    project = tmp_path / "project"
-    project.mkdir()
-    task = tmp_path / "task.txt"
+    calls = tmp_path / "calls.jsonl"
     env = {
         "HOME": str(tmp_path),
         "PATH": f"{bin_dir}:/usr/bin:/bin",
-        "FAKE_CLI_TASK": str(task),
+        "FAKE_CLI_CALLS": str(calls),
+        "FAKE_CLI_INTERRUPT": interrupt,
+        "FAKE_CLI_START": "\n".join(json.dumps(event) for event in SESSION_START[agent]),
         "FAKE_CLI_EVENTS": "\n".join(json.dumps(event) for event in FINAL_EVENTS[agent]),
     }
+    return checkout, env, calls
+
+
+def task_runs(calls: Path) -> list[str]:
+    """Each run of a task by the fake CLI: its arguments and its input, as one text."""
+    if not calls.is_file():
+        return []
+    return [" ".join(json.loads(line)) for line in calls.read_text().splitlines()]
+
+
+def errors(stderr: str) -> list[str]:
+    return [line for line in stderr.splitlines() if re.search(r"error|traceback", line, re.IGNORECASE)]
+
+
+@pytest.mark.parametrize("adapter", ADAPTERS, ids=lambda path: path.stem)
+def test_every_agent_runs_an_agent_command(tmp_path: Path, adapter: Path) -> None:
+    checkout, env, calls = prepare(tmp_path, adapter.stem)
+    project = tmp_path / "project"
+    project.mkdir()
     result = subprocess.run(
-        [str(checkout / "specular"), "analyze", f"--agent={agent}", "footest"],
+        [str(checkout / "specular"), "analyze", f"--agent={adapter.stem}", "footest"],
         cwd=project,
         env=env,
         stdin=subprocess.DEVNULL,
@@ -128,5 +170,6 @@ def test_every_agent_runs_an_agent_command(tmp_path: Path, adapter: Path) -> Non
     )
     assert result.returncode == 0, result
     assert "OK  footest -> modeling-brief.md" in result.stdout, result
-    assert "# Code Analysis Task" in task.read_text(), result
-    assert not re.search(r"error|traceback", result.stderr, re.IGNORECASE), result
+    runs = task_runs(calls)
+    assert len(runs) == 1 and "# Code Analysis Task" in runs[0], (runs, result)
+    assert not errors(result.stderr), result
