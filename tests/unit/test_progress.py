@@ -169,7 +169,7 @@ class TestProgressParsing(unittest.TestCase):
                 "Split word  \n# Heading\n\n- **bold**  \nreading src/main.py\nrepeatrepeat\ntail\n",
             )
 
-    def test_cli_output_dates_an_armed_last_output_file_but_heartbeats_do_not(self) -> None:
+    def test_heartbeats_do_not_count_as_agent_output(self) -> None:
         heartbeat = {"type": "tool_progress", "tool_name": "Bash", "elapsed_time_seconds": 30, "heartbeat": True}
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

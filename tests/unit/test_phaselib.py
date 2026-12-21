@@ -1968,18 +1968,18 @@ class TestHandoffGate(PhaseCase):
         self.set_env("COUNT_FILE", str(count))
         self.set_env("CAPTURE_DIR", str(captures))
         self.patch_attr(phaselib, "_transient_resume_delay", lambda _attempt: 0.0)
-        self.patch_attr(phaselib, "SILENCE_MINUTE_SECONDS", 0.5)
+        self.patch_attr(phaselib, "SILENCE_MINUTE_SECONDS", 1.0)
         self.write_adapter(
             _silent_adapter_body(sleeper, 'printf "brief\\n" > "$SPECULAR_WORK_DIR/modeling-brief.md"\n')
         )
 
-        rc, out = self.run_analysis(options=["--silence-timeout=1"])
+        rc, out = self.run_analysis(options=["--silence-timeout=2"])
 
         self.assertEqual(rc, 0, out)
         self.assertEqual(count.read_text(), "xx")
         self.assertFalse(_is_running(int(sleeper.read_text())))
         self.assertEqual((captures / "prompt-2.md").read_text(), phaselib._STALL_SESSION_RESUME_PROMPT)
-        self.assertIn("no agent output for 1 min; stopping the agent", out)
+        self.assertIn("no agent output for 2 min; stopping the agent", out)
         self.assertIn("stalled agent invocation; resuming the exact session (1/3)", out)
 
     def test_manual_resume_uses_exact_session_latest_extra_and_attempt_archive(self) -> None:
@@ -3982,7 +3982,7 @@ class TestRunAgentBlocking(PhaseCase):
         adapter.chmod(0o755)
         self.set_env("COUNT_FILE", str(count))
         self.set_env("CAPTURE_DIR", str(captures))
-        self.patch_attr(phaselib, "SILENCE_MINUTE_SECONDS", 0.5)
+        self.patch_attr(phaselib, "SILENCE_MINUTE_SECONDS", 1.0)
         with mock.patch("specular.phaselib.time.sleep"):
             rc, _text = phaselib.run_agent_blocking(
                 adapter,
@@ -3992,7 +3992,7 @@ class TestRunAgentBlocking(PhaseCase):
                 phase_key="bug_confirmation",
                 work_dir=self.work_dir(),
                 claude_alias="profile",
-                silence_timeout=1,
+                silence_timeout=2,
             )
         self.assertEqual(rc, 0)
         self.assertEqual(count.read_text(), "xx")
