@@ -28,13 +28,13 @@ Confirm(c, n) == ...
 
 - `code`: what the operator models. Give names of functions, branches and types. Line numbers go stale after one update.
 - `abstraction`: something the model leaves out, merges or makes atomic. `assumption`: something the code takes for granted without checking it here.
-- `because`: the fact in the code that makes this safe today.
+- `because`: the fact in the code that makes this safe today. If the model already differs from the code, write `does not hold:` and what the code does instead.
 - `relies on`: every name whose change should cause a recheck. Include types, fields, constants and callers. A function that nobody edits can still break when it meets a new kind of value. Include the thing left out, so that a new use of it is found.
 - `held by`: `design` if the code enforces or documents it, `accident` if it is only a by-product of how the code works today, `nothing` if no code ensures it.
 - `if broken`: what goes wrong once the fact stops being true, and the property that concerns it if one exists.
-- `open`: optional. Something about this note that is not settled, such as a mismatch between the model and the code.
+- `open`: optional. A question that somebody still has to answer: a comparison that reading cannot settle, or something the last update broke that a property may depend on. A known difference between the model and the code is not a question. It belongs in `because`.
 
-A note is there for the next update, so it has to earn a recheck. Write it only when a plausible change to this code would make `because` false and leave the model or a property wrong. If `because` or `if broken` would say "none", or the note only explains how the model is written, leave it out. An operator without such a choice gets only its `code` line. A small helper needs no line. Keep each field to one line where possible.
+A note is there for the next update, so it has to earn a recheck. Write it only when a plausible change to this code would make `because` false and leave the model or a property wrong. If `because` or `if broken` would say "none", or the note only explains how the model is written, leave it out. An operator without such a choice gets only its `code` line. A small helper needs no line. Keep each field to one line where possible. Use only the labels above, and leave test counts, logs and the history of edits to the report.
 
 Choices shared by several operators go at the top of `base.tla` under the header below. So does code left out of the model on purpose. List it by name, and give it a full note when the model would be wrong if something modeled started to use it.
 
@@ -49,7 +49,7 @@ Use the model and the code at the revision it describes. Change comments only.
 1. For each action that `Next` or `Init` reaches, and each helper that models a function of its own, find the code and write the `code` line.
 2. Compare the operator with that code. Existing comments, the modeling brief and the analysis report often state a choice without its reason, or the reason in another file. Bring both here after checking them in the code.
 3. Look for choices nobody wrote down. Which values does a branch or a scan pass over silently? Which order, uniqueness or earlier step does it count on? Which steps became one, and what could run between them? Which code was left out because nothing uses it today?
-4. If the model is already wrong, leave it as it is and record the mismatch in an `open` line.
+4. If the model is already wrong, leave it as it is and record the difference in a note whose `because` starts with `does not hold:`.
 5. Reread the notes and delete those that would not earn a recheck.
 
 ## After an update
@@ -67,4 +67,4 @@ Then act on each note:
 - **An assumption no longer holds.** Model what the code does now. Do not add a guard that keeps the assumption true. Add a line `open: <what the update broke, with the code location>` for the property review.
 - **Unsure.** Add an `open` line saying what is missing. This includes any claim that the new code computes the same result as the model by another route, such as incrementally or with a cache. Reading cannot settle that. Name the two computations and the inputs to compare, so that action testing can run them.
 
-After editing the model, refresh the notes. Rewrite those whose reason changed, delete those whose choice is gone, add notes for new choices, correct the names in `code` and set the commit in the header. In the report, list the notes you rechecked and the unchanged code you opened in step 3. Give each one its result and the code that shows it.
+After editing the model, refresh the notes. Rewrite those whose reason changed, delete those whose choice is gone, add notes for new choices, correct the names in `code` and set the new commit in the header. The header names the commit only, not what the update did. If no input names it, write `<last known commit> plus later updates`. In the report, list the notes you rechecked and the unchanged code you opened in step 3. Give each one its result and the code that shows it.

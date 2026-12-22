@@ -24,7 +24,7 @@ case/
   new-source/
   spec/base.tla      plus any wrappers and configurations
   model-scope.md
-  update.patch       optional
+  update.patch       optional; `git show` output names the new commit for the notes
 ```
 
 ```sh

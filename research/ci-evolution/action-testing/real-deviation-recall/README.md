@@ -124,7 +124,7 @@ s05 cost $209: $186 for 42 runs, $22 for judges and CI-bench check grading.
 
 ## s06: a faithfulness skill
 
-In s05, most baseline misses were "faithful" verdicts backed by the handler alone. The deviation sat in a caller's filter, in a callee's side effect or one-way update, or in a guard judged from its comment. The skill [spec-code-faithfulness](../spec-code-faithfulness/SKILL.md) states what evidence a "faithful" verdict needs, with four wrong verdicts and one non-deviation from unrelated systems. The **skill** arm appends its text to the baseline prompt.
+In s05, most baseline misses were "faithful" verdicts backed by the handler alone. The deviation sat in a caller's filter, in a callee's side effect or one-way update, or in a guard judged from its comment. The skill [spec-code-faithfulness](../spec-code-faithfulness/SKILL.md) states what evidence a "faithful" verdict needs, with four wrong verdicts and one non-deviation from unrelated systems. The **skill** arm appends its text to the baseline prompt. The skill has since gained rules for `open` lines in the action notes and for repairs. The prompts in [prompts/](prompts/) hold the text tested here.
 
 The skill was written from the or004 and zk010 misses, so s06 also uses provisional specs that no earlier round used. inv-e2e produced three provisional specs per update (v0, v1 and v2), and each dataset above uses one of them. Leaving out or004 and zk010, s06 takes the lowest-numbered case per language and its first unused version: zk002-v0 (Java), cb003-v1 (Go) and or011-v1 (Rust). The s06 judges of or004 and zk010 grade the s05 baseline runs again, together with the skill runs.
 
