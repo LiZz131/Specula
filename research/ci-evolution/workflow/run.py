@@ -1,4 +1,4 @@
-"""Run two independent editing sessions on copies of an incremental TLA+ case."""
+"""Update a TLA+ model and its properties, with an optional independent TLC review."""
 
 import argparse
 import difflib
@@ -9,6 +9,8 @@ import os
 import shutil
 import subprocess
 from pathlib import Path
+
+import checking
 
 HERE = Path(__file__).resolve().parent
 ROLES = ("model", "properties")
@@ -74,6 +76,8 @@ def protected(work):
         if p.is_symlink():
             raise ValueError(f"Unexpected symlink {p}")
         if p.is_dir():
+            continue
+        if work.name.startswith("checking-") and path.parts[0] in {"work", ".runs"}:
             continue
         if work.name == "model" and path.parts[0] == "spec":
             continue
@@ -142,10 +146,10 @@ def record_reason(run, state, turn, report):
             pending.clear()
 
 
-def edit(run, state, role, feedback=""):
-    work = run / role
+def edit(run, state, role, feedback="", workspace=None):
+    work = workspace or (run / role)
     before = protected(work)
-    prior = state["sessions"].get(role)
+    prior = state["sessions"].get(role) if workspace is None else None
     turn = f"{len(state['turns']) + 1:02}-{role}"
     state["turns"].append(turn)
     state["status"] = f"running {turn}"
@@ -177,7 +181,15 @@ def edit(run, state, role, feedback=""):
             prompt += "\nSupply the missing five-line repair record for the previous model changes."
     try:
         with log.open("x") as stream:
-            subprocess.run([*command, "-"], input=prompt, text=True, cwd=work, stdout=stream, check=True)
+            subprocess.run(
+                [*command, "-"],
+                input=prompt,
+                text=True,
+                cwd=work,
+                stdout=stream,
+                check=True,
+                timeout=600 if role == "checking" else None,
+            )
     finally:
         if role == "properties":
             record_changes(run, state, turn, original, snapshot(work))
@@ -202,7 +214,8 @@ def edit(run, state, role, feedback=""):
     if role == "properties":
         record_reason(run, state, turn, report)
     state["sessions"][role] = sid
-    (run / f"{role}.md").write_text(report + "\n")
+    output = work / "report.md" if workspace else run / f"{role}.md"
+    output.write_text(report + "\n")
     save(run, state)
 
 
@@ -240,6 +253,34 @@ def validate(run, state):
         print(name, state["checks"][name], log, flush=True)
 
 
+def check_candidate(run, state):
+    gap = checking.upstream_gap(run, state)
+    if gap:
+        state["round3"] = {"skipped": gap}
+        return True
+    name = f"checking-{len(state['turns']) + 1:02}"
+    work = run / name
+    work.mkdir()
+    info = {"workspace": name, "report": f"{name}/report.md"}
+    state["round3"] = info
+    for part in ("old-source", "new-source", "old-spec", "model-scope.md", "update.patch", "spec"):
+        source = run / "properties" / part
+        if source.exists():
+            copy_input(source, work / part)
+    info["tlc_sha256"] = checking.install(work, state.get("tla2tools"))
+    # Reruns after a repair must not inherit observations of the previous model.
+    (run / "checking.prompt.md").write_text((HERE / "checking.md").read_text())
+    try:
+        edit(run, state, "checking", workspace=work)
+    except subprocess.TimeoutExpired:
+        if (work / "report.md").exists() or (work / "report.md").is_symlink():
+            raise ValueError(f"{name} wrote outside its role") from None
+        (work / "report.md").write_text("NEEDS_REVIEW\nThe ten-minute review limit expired.\n")
+    info.update(checking.finalize(work, (work / "report.md").read_text()))
+    print("Round 3:", work / "report.md", work / ".runs/report.json")
+    return bool(info["review"])
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
@@ -248,6 +289,9 @@ def main(argv=None):
     start.add_argument("run", type=Path)
     start.add_argument("--config", type=Path, default=HERE / "default.json")
     start.add_argument("--model")
+    start.add_argument("--round3", action="store_true", help="Run an independent TLC review after validation")
+    check = commands.add_parser("check", help="Check a finished two-round run in a fresh workspace")
+    check.add_argument("run", type=Path)
     repair = commands.add_parser("repair")
     repair.add_argument("run", type=Path)
     repair.add_argument("role", choices=ROLES)
@@ -255,47 +299,63 @@ def main(argv=None):
     args = parser.parse_args(argv)
     run = args.run.resolve()
     if args.action == "start":
+        if args.round3 and not Path(os.getenv("TLA2TOOLS", "")).is_file():
+            parser.error("Round 3 requires TLA2TOOLS pointing to a local jar")
         try:
             state = prepare(args.case.resolve(), run, args.config.resolve(), args.model)
         except (OSError, ValueError) as error:
             parser.error(str(error))
         role, feedback = "model", ""
+        if args.round3:
+            state["round3_enabled"] = True
     else:
         try:
             state = json.loads((run / "run.json").read_text())
         except (OSError, ValueError) as error:
             parser.error(str(error))
         if state["status"] not in ("completed", "needs_review"):
-            parser.error("Repair requires a finished pair of sessions")
-        role, feedback = args.role, args.feedback
-        if role not in state["sessions"]:
-            parser.error(f"No {role} session to resume")
+            parser.error("Check or repair requires a finished pair of sessions")
+        if args.action == "check":
+            state["round3_enabled"] = True
+        else:
+            role, feedback = args.role, args.feedback
+            if role not in state["sessions"]:
+                parser.error(f"No {role} session to resume")
     if jar := os.getenv("TLA2TOOLS"):
         state["tla2tools"] = str(Path(jar).resolve())
-    state["checks"] = {}
+    if state.get("round3_enabled") and not Path(state.get("tla2tools") or "").is_file():
+        parser.error("Round 3 requires TLA2TOOLS pointing to a local jar")
     try:
-        if role == "model":
-            edit(run, state, "model", feedback)
-            target = run / "properties/spec"
-            if target.exists():
-                target.rename(run / f"previous-spec-{len(state['turns']):02}")
-                state.pop("pending_repairs", None)
-            copy_input(run / "model/spec", target)
-            feedback = "The behavior model was revised. Review the fresh copy and reapply all justified property edits."
-        edit(run, state, "properties", feedback)
-        state["status"] = "validating"
-        save(run, state)
-        validate(run, state)
-        review = (run / "properties.md").read_text().lstrip("#* \n").startswith("NEEDS_MODEL_REVIEW")
-        review = review or state.get("pending_repairs") or "failed" in state["checks"].values()
+        if args.action != "check":
+            state["checks"] = {}
+            state.pop("round3", None)
+            if role == "model":
+                edit(run, state, "model", feedback)
+                target = run / "properties/spec"
+                if target.exists():
+                    target.rename(run / f"previous-spec-{len(state['turns']):02}")
+                    state.pop("pending_repairs", None)
+                copy_input(run / "model/spec", target)
+                feedback = (
+                    "The behavior model was revised. Review the fresh copy and reapply all justified property edits."
+                )
+            edit(run, state, "properties", feedback)
+            state["status"] = "validating"
+            save(run, state)
+            validate(run, state)
+        review = check_candidate(run, state) if state.get("round3_enabled") else checking.upstream_gap(run, state)
         state["status"] = "needs_review" if review else "completed"
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         state["status"] = "failed"
         raise SystemExit(f"{error} (see {run})") from error
     finally:
         save(run, state)
-    if not state["checks"]:
+    if not state["checks"] and not state.get("round3_enabled"):
         print("No validation checks configured")
+    if skipped := state.get("round3", {}).get("skipped"):
+        print("Round 3 skipped because", skipped)
+    for reason in state.get("round3", {}).get("review", []):
+        print("Review required:", reason)
     print(state["status"], run / "properties/spec")
     return 2 if state["status"] == "needs_review" else 0
 

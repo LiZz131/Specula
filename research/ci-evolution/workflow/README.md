@@ -1,13 +1,14 @@
-# Two-round model updates
+# Model updates and optional PR checks
 
-Run one behavior editor followed by an independent property reviewer on a single update. Python prepares the workspaces, loads the selected skills and runs optional checks. Neither round starts another session.
+Run one behavior editor followed by an independent property reviewer on a single update. Python prepares the workspaces, loads the selected skills and runs optional checks. Add an independent, read-only TLC review with `--round3`.
 
 | Round | Default skills | Writes |
 |---|---|---|
 | 1 · [Model](model.md) | [Action notes](../assumption-maintenance/action-notes/SKILL.md), [scope](../model-update/scope/tla-update-scope/SKILL.md), [assumptions](../assumption-maintenance/review-assumptions/SKILL.md) | A revised `spec/` with its action notes refreshed |
 | 2 · [Properties](properties.md) | [Property maintenance](../invariant-evolution/property-maintenance/SKILL.md), [clause review](../invariant-evolution/review-property/SKILL.md) | Properties in `spec/Update.tla` and `spec/Update*.cfg`, plus justified model repairs in its own copy |
+| 3 · [Check](checking.md) (optional) | [TLC Watch](watch/README.md) | A bounded report and evidence in `checking-NN/` |
 
-Both sessions get the same old specification and source revisions. Round 2 also receives a copy of the proposed model, whose action notes carry its assumptions. The runner keeps the first report and conversation out of that handoff. It rejects edits to protected files after each turn. The workspaces share a host and do not provide read isolation.
+The two editors get the same old specification and source revisions. Round 2 also receives a copy of the proposed model, whose action notes carry its assumptions. The runner keeps the first report and conversation out of that handoff. It rejects edits to protected files after each turn. The workspaces share a host and do not provide read isolation.
 
 ## Before the first update
 
@@ -35,6 +36,24 @@ Choose a fresh output directory outside the case. Add `--model NAME` to select a
 Read `model.md` and `properties.md` in the run directory. The combined candidate is in **`properties/spec/`**. For the next update, copy that suite into the next input case. Review notes with an `open` line first. The ones that ask for a comparison with the code are leads for [action testing](../action-testing/).
 
 The run directory also holds the exact prompts, session IDs, command events and check logs. Keep it private. Exit 0 means the workflow completed. It makes no claim of model equivalence. Exit 2 on a completed run with `needs_review` indicates a failed check or an explicit request for model review. Inspect `run.json` and the corresponding log.
+
+## Check an updated model
+
+Set `TLA2TOOLS` to an absolute path to the tested jar. Set `TLC_COMMUNITY_MODULES` if a suite needs the extra modules. Use the full JDK for Round 3. The default two rounds require no additional setup.
+
+```sh
+python3 run.py start /path/to/case /path/to/new-run --round3
+```
+
+To add checking to a finished two-round run, or run a fresh check on the same candidate, use the following command.
+
+```sh
+python3 run.py check /path/to/existing-run
+```
+
+Once enabled, checking also runs after a successful repair. Each check starts from a copy of `properties/spec/` with the old model and source snapshots. Earlier reports and conversations stay outside that workspace. Read the latest `checking-NN/report.md`, `.runs/evidence.csv` and `.runs/report.json` inside the indicated directory. A check has ten minutes of wall time, including up to 180 seconds of single-worker TLC time.
+
+A request for model review or full remodeling, an unexplained repair or a failed upstream check skips Round 3 and returns `needs_review`. Round 3 also requests review when the report flags an issue, a declared scenario lacks joint evidence, required state invariants lack measured returns, or a watched or supplied property fails. Scope, replay and temporal obligations remain subject to review. A completed check describes the explored scope only.
 
 ## Review a model repair
 
@@ -68,4 +87,4 @@ python3 run.py repair /path/to/new-run model "The current state merges two reque
 
 A property repair resumes only round 2. A model repair resumes round 1, archives the previous candidate in `previous-spec-*/` and resumes round 2 on the revised model. Both paths rerun the checks. Feedback is manual so a counterexample can be investigated before a property changes.
 
-Run `python3 test_run.py` for offline tests. Project-specific action and trace adapters and automatic routing of counterexamples remain TODOs. The [contract experiment](../model-update/delta-contract/) uses a separate multi-step protocol.
+Run `python3 -m unittest test_run test_checking` for offline tests. Set `TLA2TOOLS` to include real TLC integration tests. Project-specific action and trace adapters and automatic routing of counterexamples remain TODOs. The [contract experiment](../model-update/delta-contract/) uses a separate multi-step protocol.

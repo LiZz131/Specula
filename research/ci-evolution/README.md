@@ -2,7 +2,7 @@
 
 Use the `ci-development` branch for these research prototypes. Start with the question you need to answer. Each entry links to the implementation, an evaluation procedure and the available results.
 
-To apply the skills to one update, start with the [two-round workflow](workflow/). It runs the model editor and the property reviewer in separate sessions and accepts optional validation commands.
+Start with the [model update workflow](workflow/). The model editor and the property reviewer run in separate sessions. Add `--round3` for an independent TLC review, or run `python3 run.py check /path/to/existing-run` from the workflow directory to check an existing candidate.
 
 | Question | Entry point | What to inspect |
 |---|---|---|
@@ -11,6 +11,7 @@ To apply the skills to one update, start with the [two-round workflow](workflow/
 | Which facts about the code does the model depend on, and do they still hold? | [Assumption maintenance](assumption-maintenance/) | Notes kept above each action, and a worked OpenRaft example |
 | Which guarantees should change? | [Invariant evolution](invariant-evolution/) | First-pass property decisions and a separate review of individual clauses |
 | Does one model step match the code? | [Action testing](action-testing/) | Go and TLC adapters, paired observations and 13 model mutations |
+| Did all relevant invariants return in the same visit to a target state? | [TLC Watch](workflow/watch/) | Per-run evidence, violations and missing checks |
 | Do the checking configurations exercise changed actions with related properties enabled? | [Update coverage](update-coverage/) | Coverage matrix and configuration gaps |
 | Can a recorded execution reach a useful starting state? | [Prefix branching](prefix-branch/) | Replay a prefix and explore alternative continuations |
 | Can omitted actions affect an update property? | [Environment summary](env-update/) | Generate and check an `EnvUpdate` relation |
