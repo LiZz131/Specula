@@ -63,8 +63,6 @@ def prepare(case, run, config, model):
         if (case / "update.patch").exists():
             copy_input(case / "update.patch", work / "update.patch")
     copy_input(case / "spec", run / "model/spec")
-    if (case / "assumptions.md").exists():
-        copy_input(case / "assumptions.md", run / "model/prior-assumptions.md")
     return {"model": model, "config": cfg, "sessions": {}, "turns": [], "checks": {}}
 
 
@@ -77,7 +75,7 @@ def protected(work):
             raise ValueError(f"Unexpected symlink {p}")
         if p.is_dir():
             continue
-        if work.name == "model" and (path.parts[0] == "spec" or str(path) == "assumptions.md"):
+        if work.name == "model" and path.parts[0] == "spec":
             continue
         if work.name == "properties" and path.parent == Path("spec") and p.suffix in {".tla", ".cfg"}:
             continue
@@ -91,6 +89,11 @@ def snapshot(work):
         for p in (work / "spec").iterdir()
         if p.suffix in {".tla", ".cfg"} and p.is_file() and not p.is_symlink()
     }
+
+
+def without_notes(text):
+    """Drop whole-line comments, so that settling an action note is not a model repair."""
+    return [line for line in (text or b"").splitlines() if not line.lstrip().startswith(b"\\*")]
 
 
 def record_changes(run, state, turn, before, after):
@@ -108,7 +111,12 @@ def record_changes(run, state, turn, before, after):
             )
             for line in lines:
                 diff.write(line if line.endswith("\n") else line + "\n\\ No newline at end of file\n")
-    if any(n != "Update.tla" and not fnmatch.fnmatchcase(n, "Update*.cfg") for n in changed):
+    if any(
+        n != "Update.tla"
+        and not fnmatch.fnmatchcase(n, "Update*.cfg")
+        and without_notes(before.get(n)) != without_notes(after.get(n))
+        for n in changed
+    ):
         state.setdefault("pending_repairs", []).append(turn)
 
 
@@ -189,8 +197,8 @@ def edit(run, state, role, feedback=""):
         raise ValueError(f"Unexpected session for {turn}")
     if protected(work) != before:
         raise ValueError(f"{turn} modified files outside its role")
-    if not (work / "spec/base.tla").read_text().strip() or not (work / "assumptions.md").read_text().strip():
-        raise ValueError(f"{turn} left an empty model or assumptions file")
+    if not (work / "spec/base.tla").read_text().strip():
+        raise ValueError(f"{turn} left an empty model")
     if role == "properties":
         record_reason(run, state, turn, report)
     state["sessions"][role] = sid
@@ -273,7 +281,6 @@ def main(argv=None):
                 target.rename(run / f"previous-spec-{len(state['turns']):02}")
                 state.pop("pending_repairs", None)
             copy_input(run / "model/spec", target)
-            copy_input(run / "model/assumptions.md", run / "properties/assumptions.md")
             feedback = "The behavior model was revised. Review the fresh copy and reapply all justified property edits."
         edit(run, state, "properties", feedback)
         state["status"] = "validating"

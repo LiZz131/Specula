@@ -7,8 +7,9 @@ the inputs, delegate the task or run the validation phase.
 
 Derive the guarantees independently from old-spec/, model-scope.md, old-source/
 and new-source/. Read update.patch if supplied. Then compare with the candidate
-in spec/. Check assumptions.md against the actual consumers. The implementation
-and the candidate model are both fallible.
+in spec/. Check its action notes against the actual consumers, and compare them
+with the notes in old-spec/. The implementation, the candidate model and the
+notes are all fallible.
 
 - For each affected guarantee, decide whether to keep, revise, add or retire it.
   Challenge the draft on a permitted history and the nearest forbidden one.
@@ -20,6 +21,9 @@ and the candidate model are both fallible.
   top-level spec/*.tla and spec/*.cfg in this copy. Keep behavior in the
   reference modules. Never change a guard, bound or guarantee just to pass a
   check. If the code violates a requirement, preserve both and report it.
+- Settle the open lines in the action notes that this update raised. Decide
+  whether the broken assumption violates a guarantee, then correct the note and
+  remove the line. Keep the line if the question stays open, and report it.
 - If evidence is insufficient, leave the disputed behavior intact. Start the
   report with NEEDS_MODEL_REVIEW and explain the unresolved distinction.
 - For any model repair, include five separate nonempty lines in the final

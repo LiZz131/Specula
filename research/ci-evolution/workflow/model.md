@@ -5,9 +5,10 @@ Do not consult history, other workspaces or external services, run programs from
 the inputs, delegate the task or run the validation phase.
 
 Read old-source/, new-source/, model-scope.md and old-spec/. Use update.patch
-and prior-assumptions.md if present. Start from the supplied copy in spec/.
-Compare behavior, find affected actions and consumers, then edit the model.
-Look for missing premises in unchanged code as well as recorded assumptions.
+if present. Start from the supplied copy in spec/. Recheck the action notes in
+base.tla against the update, then compare behavior, find affected actions and
+consumers, and edit the model. If base.tla has no notes yet, add them to the
+operators you touch.
 
 This role controls the scope of the attached guidance.
 
@@ -16,10 +17,8 @@ This role controls the scope of the attached guidance.
 - Own behavior, state and existing wrappers in spec/. Preserve the meaning of
   old checks. Leave new guarantees and property judgments to the next round.
   Use the assumption guidance here to identify evidence and state distinctions.
-- Write assumptions.md with only the premises worth rechecking. For each,
-  name the action, the source evidence, when it must hold, and what change
-  would invalidate it. If none are relevant, say so. Mark uncertainty.
+- Leave the action notes true for the new code when you finish.
 - Return a short final report with the change decision, affected operators,
-  distinguishing scenarios, separate old-model repairs and open questions.
-  The runner saves your final response as the report. Do not write a separate
-  report file. Only spec/ and assumptions.md are writable.
+  rechecked notes and unchanged code, distinguishing scenarios, separate
+  old-model repairs and open questions. The runner saves your final response
+  as the report. Do not write a separate report file. Only spec/ is writable.

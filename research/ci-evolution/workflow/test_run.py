@@ -58,12 +58,10 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual((work / "old-spec/base.tla").read_text(), "old")
         if role == "model":
             (work / "spec/base.tla").write_text("updated")
-            (work / "assumptions.md").write_text("premise")
         else:
             self.assertFalse((work / "model.md").exists())
             if "resume" not in cmd:
                 self.assertEqual((work / "spec/base.tla").read_text(), "updated")
-            self.assertEqual((work / "assumptions.md").read_text(), "premise")
             (work / "spec/Update.tla").write_text("predicate")
             if self.revision:
                 (work / "spec/base.tla").write_text(self.revision)
@@ -81,6 +79,7 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual([role for role, _ in self.calls], ["model", "properties"])
         self.assertTrue(all("resume" not in cmd for _, cmd in self.calls))
         self.assertIn("tla-update-scope", (self.out / "model.prompt.md").read_text())
+        self.assertIn("name: action-notes", (self.out / "model.prompt.md").read_text())
         self.assertIn("review-property", (self.out / "properties.prompt.md").read_text())
         self.assertFalse((self.out / "model-repairs.md").exists())
         self.assertEqual(run.main(["repair", str(self.out), "properties", "check timing"]), 0)
@@ -118,6 +117,20 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn(REPAIR, record)
         self.assertIn("02-properties.diff", record)
         self.assertIn("03-properties.diff", record)
+
+    def test_settling_a_note_is_not_a_model_repair(self):
+        self.revision = "\\* assumption: settled\nupdated"
+        original = self.invoke
+
+        def notes_only(cmd, **kwargs):
+            original(cmd, **kwargs)
+            if kwargs["cwd"].name == "properties":
+                (kwargs["cwd"] / "spec/MC.tla").unlink()
+
+        with patch.object(run.subprocess, "run", side_effect=notes_only):
+            self.assertEqual(run.main(self.start), 0)
+        self.assertIn("+\\* assumption: settled", (self.out / "02-properties.diff").read_text())
+        self.assertFalse((self.out / "model-repairs.md").exists())
 
     def test_missing_evidence_requires_review_until_supplied(self):
         self.revision = "refined"

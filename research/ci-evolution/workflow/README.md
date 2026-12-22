@@ -4,10 +4,14 @@ Run one behavior editor followed by an independent property reviewer on a single
 
 | Round | Default skills | Writes |
 |---|---|---|
-| 1 · [Model](model.md) | [Scope](../model-update/scope/tla-update-scope/SKILL.md), [assumptions](../assumption-maintenance/review-assumptions/SKILL.md) | A revised `spec/` and short `assumptions.md` |
+| 1 · [Model](model.md) | [Action notes](../assumption-maintenance/action-notes/SKILL.md), [scope](../model-update/scope/tla-update-scope/SKILL.md), [assumptions](../assumption-maintenance/review-assumptions/SKILL.md) | A revised `spec/` with its action notes refreshed |
 | 2 · [Properties](properties.md) | [Property maintenance](../invariant-evolution/property-maintenance/SKILL.md), [clause review](../invariant-evolution/review-property/SKILL.md) | Properties in `spec/Update.tla` and `spec/Update*.cfg`, plus justified model repairs in its own copy |
 
-Both sessions get the same old specification and source revisions. Round 2 also receives a copy of the proposed model and its assumptions. The runner keeps the first report and conversation out of that handoff. It rejects edits to protected files after each turn. The workspaces share a host and do not provide read isolation.
+Both sessions get the same old specification and source revisions. Round 2 also receives a copy of the proposed model, whose action notes carry its assumptions. The runner keeps the first report and conversation out of that handoff. It rejects edits to protected files after each turn. The workspaces share a host and do not provide read isolation.
+
+## Before the first update
+
+Add [action notes](../assumption-maintenance/action-notes/) to the model once. They record which code each action models and which simplifications and assumptions it depends on. Round 1 rechecks them on every update. Without them the workflow still runs, and round 1 adds notes only to the operators it touches.
 
 ## Start
 
@@ -20,7 +24,6 @@ case/
   spec/base.tla      plus any wrappers and configurations
   model-scope.md
   update.patch       optional
-  assumptions.md     optional prior notes
 ```
 
 ```sh
@@ -29,7 +32,7 @@ python3 run.py start /path/to/case /path/to/new-run
 
 Choose a fresh output directory outside the case. Add `--model NAME` to select a model for both rounds. Set `TLA2TOOLS` to an absolute path to `tla2tools.jar` before starting to parse `base.tla` and any `Update.tla` with SANY.
 
-Read `model.md` and `properties.md` in the run directory. The combined candidate is in **`properties/spec/`**. For the next update, copy that suite and `properties/assumptions.md` into the next input case. Review unresolved items first.
+Read `model.md` and `properties.md` in the run directory. The combined candidate is in **`properties/spec/`**. For the next update, copy that suite into the next input case. Review notes with an `open` line first. The ones that ask for a comparison with the code are leads for [action testing](../action-testing/).
 
 The run directory also holds the exact prompts, session IDs, command events and check logs. Keep it private. Exit 0 means the workflow completed. It makes no claim of model equivalence. Exit 2 on a completed run with `needs_review` indicates a failed check or an explicit request for model review. Inspect `run.json` and the corresponding log.
 
@@ -37,7 +40,7 @@ The run directory also holds the exact prompts, session IDs, command events and 
 
 Round 2 may repair top-level `.tla` and `.cfg` files in its copy of `spec/` under the same evidence standard as round 1. The original candidate stays in `model/spec/`. A failed property alone cannot justify a behavior change.
 
-Each property turn that edits the suite produces a separate diff such as `02-properties.diff`. For changes outside `Update.tla` and `Update*.cfg`, the runner also appends the report and diff links to `model-repairs.md`. Missing motivation, problem, evidence, changes or impact triggers `needs_review`. Use `repair … properties` to supply the missing explanation. The runner checks field presence. Reviewers judge the evidence and the actual diff.
+Each property turn that edits the suite produces a separate diff such as `02-properties.diff`. For changes outside `Update.tla` and `Update*.cfg` other than comments, the runner also appends the report and diff links to `model-repairs.md`. Missing motivation, problem, evidence, changes or impact triggers `needs_review`. Use `repair … properties` to supply the missing explanation. The runner checks field presence. Reviewers judge the evidence and the actual diff.
 
 ## Swap components
 
@@ -65,4 +68,4 @@ python3 run.py repair /path/to/new-run model "The current state merges two reque
 
 A property repair resumes only round 2. A model repair resumes round 1, archives the previous candidate in `previous-spec-*/` and resumes round 2 on the revised model. Both paths rerun the checks. Feedback is manual so a counterexample can be investigated before a property changes.
 
-Run `python3 test_run.py` for offline tests. Project-specific action and trace adapters, automatic assumption discovery, and automatic routing of counterexamples remain TODOs. The [contract experiment](../model-update/delta-contract/) uses a separate multi-step protocol.
+Run `python3 test_run.py` for offline tests. Project-specific action and trace adapters and automatic routing of counterexamples remain TODOs. The [contract experiment](../model-update/delta-contract/) uses a separate multi-step protocol.
