@@ -1,0 +1,1487 @@
+{
+ "task": "ZooKeeper old->new update: conformance of new/spec to new/source (developmental pilot)",
+ "source_delta": [
+  "Learner.java:861-865: zk.shutdown() -> zk.shutdown(self.getSyncMode().equals(SyncMode.SNAP))",
+  "ZooKeeperServer.java:804-807: shutdown(true) on a non-running server now calls zkDb.clear()",
+  "QuorumPeerMainTest.java: new testDiffSyncAfterSnap (not run here: multi-server, timing-dependent)"
+ ],
+ "baseline_spec": "new/spec (unchanged)",
+ "repaired_spec": "out/repaired-spec",
+ "differences": [
+  {
+   "id": "R1",
+   "action": "LearnerShutdown (running branch)",
+   "direction": "model allows steps the code refuses AND refuses steps the code allows",
+   "description": "Spec drains the follower's SyncRequestProcessor synchronously at exit and fast-forwards memDb over the drained records. New Learner.shutdown calls ZooKeeperServer.shutdown(boolean) directly; LearnerZooKeeperServer overrides only shutdown(), so syncProcessor.shutdown() is never called. The orphaned processor keeps flushing after the exit, and the fast-forward reads only what is already on disk. (Old code: fast-forward first, then drain.)",
+   "source_evidence": [
+    "new Learner.java:864",
+    "ZooKeeperServer.java:795-855",
+    "LearnerZooKeeperServer.java:155-173",
+    "FollowerZooKeeperServer.java:70-78",
+    "SyncRequestProcessor.java:156-279"
+   ],
+   "test_evidence": "UpdateConformanceTest P3: new syncProcessorAliveAfterExit=true, orphanProcessorFlushedAfterExit=true, inMemoryLastProcessedAfterOrphanFlush=0; old syncProcessorAliveAfterExit=false",
+   "repair": "out/repaired-spec/base.tla LearnerShutdown: new: durable unchanged, syncQueued' = queue, memDb' = memDb ++ Above(durable[f], LastOf(memDb)); old control (UpdateFullShutdownOnSnap=FALSE): same fast-forward over pre-drain disk, then durable' = durable ++ queue, syncQueued' = <<>>",
+   "is_code_defect_reproduced": "possibly (likely unintended regression: orphan processor thread, records reported later than they are durable); modelled as the code behaves"
+  },
+  {
+   "id": "R2",
+   "action": "LearnerShutdown (non-running branch)",
+   "direction": "model refuses steps the code allows (later flush of records already handed to logRequest)",
+   "description": "Records appended to prepared but not yet moved to syncQueued stay outside the queue at exit; ChooseSyncMode then resets prepared/logPos and the records never flush in the model. In code logRequest enqueues atomically, so they are in the (orphaned) processor queue.",
+   "source_evidence": [
+    "FollowerZooKeeperServer.java:82-89",
+    "ZooKeeperServer.java:804-810 early return leaves processors running"
+   ],
+   "test_evidence": "UpdateConformanceTest P2: syncProcessorAliveAfterExit=true after startupWithoutServing exit",
+   "repair": "queue = syncQueued ++ (unqueued prepared records not durable) in every branch; logPos' = Len(prepared)"
+  },
+  {
+   "id": "R3",
+   "action": "LearnerSyncSnapshot / LearnerApplySnapshot / LearnerTruncateLog",
+   "direction": "model refuses steps the code allows (snapshot named below the epoch base; divergent log records replayed on restore)",
+   "description": "SNAP NEWLEADER snapshot zxid modelled as max(last applied, leader epoch base read at snapshot time). Code: snapshot named by data-tree lastProcessedZxid = SNAP packet zxid (leader getDataTreeLastProcessedZxid when serializing), raised by in-memory commits. The leader's lastProcessedZxid becomes the epoch base only in startZkServer (Leader.java:1531); before broadcast it is the last loaded txn. Divergent earlier-epoch log records above it are then replayed by restore.",
+   "source_evidence": [
+    "Learner.java:583,597,739-741",
+    "LearnerHandler.java:561-563",
+    "Leader.java:1515-1531",
+    "FileTxnSnapLog.java:464-472",
+    "DataTree.java:1126-1128"
+   ],
+   "repair": "new variable memZ (in dbVars): set by LearnerApplySnapshot (epoch base only if leader is BROADCAST) and LearnerTruncateLog (cut); LearnerSyncSnapshot uses z = MaxNat(LastOf(memDb[f]), memZ[f])"
+  },
+  {
+   "id": "R4",
+   "action": "RecordEpochAck",
+   "direction": "model allows steps the code refuses",
+   "description": "Model counts an epoch ACK from a follower whose (currentEpoch,lastZxid) is more recent than the leader's state summary; waitForEpochAck throws before counting it.",
+   "source_evidence": [
+    "Leader.java:1436-1449",
+    "StateSummary.java:42-44",
+    "Leader.java:595"
+   ],
+   "repair": "guard f # l => ~(currentEpoch[f] > currentEpoch[l] \\/ (currentEpoch[f] = currentEpoch[l] /\\ LastZxid(f) > LastOf(memDb[l])))"
+  },
+  {
+   "id": "R5",
+   "action": "LeaderShutdown",
+   "direction": "model refuses steps the code allows",
+   "description": "Model shuts the leader down only on loss of its ensemble; initLimit timeouts in getEpochToPropose/waitForEpochAck/waitForNewLeaderAck end establishment even with a quorum FOLLOWING.",
+   "source_evidence": [
+    "Leader.java:663-686",
+    "Leader.java:1455-1465",
+    "QuorumPeer.java:1481-1494"
+   ],
+   "repair": "extra disjuncts phase=DISCOVERY /\\ ~Quorum(epochAcks[l]) and phase=SYNCHRONIZATION /\\ ~newLeaderReady[l]; MC.tla bounds them by MaxExits"
+  },
+  {
+   "id": "R6",
+   "action": "ChooseSyncMode (TRUNC guard)",
+   "direction": "model refuses steps the code allows",
+   "description": "Model forbids TRUNC when the leader's history is empty (comment: empty committed log uses the new-epoch lastProcessedZxid). That holds only after startZkServer; before broadcast an empty leader has lastProcessedZxid 0 and sends TRUNC(0) to any follower with pl > 0.",
+   "source_evidence": [
+    "LearnerHandler.java:810-823,854-863",
+    "Leader.java:1531"
+   ],
+   "repair": "TRUNC guard (memDb[l] # <<>> \\/ phase[l] # \"BROADCAST\") /\\ pl > cut"
+  },
+  {
+   "id": "D7",
+   "action": "RecordEpochAck",
+   "direction": "model allows steps the code refuses",
+   "repair": null,
+   "description": "A follower whose acceptedEpoch already equalled the proposed epoch replies currentEpoch=-1 and is not counted (Learner.java:512-517; Leader.java:1442). Model counts it. NOT REPAIRED: needs extra per-follower state; affects only epoch-quorum counting; unrelated to the update.",
+   "source_evidence": [
+    "Learner.java:504-526",
+    "Leader.java:1436-1449"
+   ]
+  },
+  {
+   "id": "D8",
+   "action": "GracefulShutdown (trace-only)",
+   "direction": "comment false for followers in new code",
+   "repair": null,
+   "description": "Comment says role objects drain their SyncRequestProcessor on QuorumPeer.shutdown. For a running follower in new code they do not (same root cause as R1). NOT REPAIRED: action is not in MCNext."
+  }
+ ],
+ "action_verdicts": [
+  {
+   "action": "LearnerShutdown",
+   "verdict": "DEVIATION_REPAIRED (R1,R2)",
+   "code_evidence": [
+    "Learner.java:850-866 (new :864 zk.shutdown(syncMode==SNAP))",
+    "ZooKeeperServer.java:784-786 canShutdown, :803-855 shutdown(boolean) incl. new :804-807 clear",
+    "LearnerZooKeeperServer.java:155-173 overrides only shutdown(): super.shutdown() THEN syncProcessor.shutdown()",
+    "FollowerZooKeeperServer.java:70-89 separate syncProcessor chain; logRequest enqueues atomically",
+    "SyncRequestProcessor.java:156-279 (thread keeps flushing until REQUEST_OF_DEATH)",
+    "QuorumPeer.java:1468-1479 (run FOLLOWING finally), :1538-1546 (QuorumPeer.shutdown)",
+    "UpdateConformanceTest P1-P4 on new and old source"
+   ],
+   "guards": [
+    {
+     "guard": "role[f] = \"FOLLOWING\"",
+     "verdict": "FAITHFUL",
+     "evidence": "only caller is Follower/Learner.shutdown from QuorumPeer.run FOLLOWING finally and QuorumPeer.shutdown"
+    },
+    {
+     "guard": "syncStage[f] # \"UPTODATE\"",
+     "verdict": "FAITHFUL (step granularity)",
+     "evidence": "post-loop (Learner.java:762-811) reads no packets; an ACK write failure before startServing (Learner.java:763-764) is equivalent to an exit from ACKED; exit triggered by QuorumPeer.shutdown from another thread is process shutdown"
+    },
+    {
+     "guard": "full == UpdateFullShutdownOnSnap /\\ syncMode[f] = \"SNAP\"",
+     "verdict": "FAITHFUL",
+     "evidence": "Learner.java:864; syncMode written only at Learner.java:563/566/589/750 so a stale SNAP survives (P1: syncModeAfterExit=SNAP); new P1.SNAP zkDbInitializedAfterExit=false vs old true"
+    },
+    {
+     "guard": "zkRunning == syncComplete[f]",
+     "verdict": "FAITHFUL (ERROR state not modelled)",
+     "evidence": "RUNNING only after startServing (Learner.java:765; ZooKeeperServer.java:677-680); NEWLEADER startupWithoutServing leaves INITIAL (Learner.java:751, ZooKeeperServer.java:673-675); P2 shows early return"
+    },
+    {
+     "guard": "running branch: durable' = drained, syncQueued' = <<>>, memDb fast-forwarded over drained records",
+     "verdict": "DEVIATION (R1)",
+     "evidence": "new code calls ZooKeeperServer.shutdown(boolean) directly, bypassing LearnerZooKeeperServer.shutdown(): syncProcessor is never shut down (P3 new: syncProcessorAliveAfterExit=true, orphan flush lands on disk, in-memory lastProcessed unchanged; P3 old: false). Old code fast-forwarded BEFORE draining, so even the old-control branch was mis-ordered."
+    },
+    {
+     "guard": "non-running branch keeps prepared[logPos+1..] outside syncQueued",
+     "verdict": "DEVIATION (R2)",
+     "evidence": "FollowerZooKeeperServer.logRequest adds to pendingTxns and the sync queue in one call (FollowerZooKeeperServer.java:82-89); ChooseSyncMode later resets prepared/logPos so the model can lose records the orphan processor flushes"
+    },
+    {
+     "guard": "full -> memDb <<>>, memInit FALSE",
+     "verdict": "FAITHFUL",
+     "evidence": "ZKDatabase.clear sets initialized=false (ZKDatabase.java:171-188); P1/P4"
+    },
+    {
+     "guard": "pending' = <<>>",
+     "verdict": "FAITHFUL",
+     "evidence": "pendingTxns belongs to the discarded FollowerZooKeeperServer (QuorumPeer.java:1268-1270,1477)"
+    },
+    {
+     "guard": "UNCHANGED durabilityEvidence",
+     "verdict": "FAITHFUL for the exit step; see limitation L3 for later orphan flushes",
+     "evidence": "closeSocket precedes zk.shutdown (Learner.java:859-865)"
+    }
+   ],
+   "simplification_comments": [
+    {
+     "comment": "Running server: SyncRequestProcessor.shutdown drains and flushes before the zkDb branch",
+     "verdict": "FALSE (old: drain happens after fastForward; new: no drain at all)"
+    },
+    {
+     "comment": "syncMode is NOT reset here: a stale SNAP survives into the next role",
+     "verdict": "TRUE (P1)"
+    },
+    {
+     "comment": "UPTODATE post-loop performs no I/O",
+     "verdict": "TRUE for packet reads; ACK write precedes startServing and maps to an ACKED exit"
+    }
+   ],
+   "repair": "LearnerShutdown: queue = syncQueued ++ unqueued prepared records (always); new source: durable unchanged, syncQueued' = queue (orphan processor keeps flushing via FlushTxnLog), memDb fast-forwarded over durable as it is; old control: memDb fast-forwarded over pre-drain disk, then durable' = durable ++ queue.",
+   "notes": null
+  },
+  {
+   "action": "ReloadDatabase (new)",
+   "verdict": "FAITHFUL",
+   "code_evidence": [
+    "QuorumPeer.java:1257-1262 getLastLoggedZxid -> loadDataBase when !initialized",
+    "QuorumPeer.java:1101-1152 loadDataBase (ZKDatabase.loadDataBase sets initialized=true BEFORE the epoch sanity checks)",
+    "QuorumPeer.java:1436-1445 LOOKING catch(Exception) retries; ZooKeeperServer.java:480-503 loadData (leader path)",
+    "UpdateConformanceTest P1: getLastLoggedZxid re-initializes"
+   ],
+   "guards": [
+    {
+     "guard": "running[s] /\\ ~memInit[s]",
+     "verdict": "FAITHFUL",
+     "evidence": "reload only when !zkDb.isInitialized()"
+    },
+    {
+     "guard": "effect memDb := durable, epochs unchanged",
+     "verdict": "FAITHFUL",
+     "evidence": "restore = snapshot + later log; epoch files equal cached values (setCurrentEpoch/setAcceptedEpoch write file then cache)"
+    }
+   ],
+   "simplification_comments": [
+    {
+     "comment": "cached epochs equal the files",
+     "verdict": "TRUE"
+    }
+   ],
+   "repair": null,
+   "notes": "Code quirk recorded, not a model error: if the reloaded zxid's epoch exceeds currentEpoch, QuorumPeer.loadDataBase throws after initialized=true; the LOOKING loop catches it and the retry skips the check, so reload effectively succeeds."
+  },
+  {
+   "action": "CastVote",
+   "verdict": "FAITHFUL (abstraction)",
+   "code_evidence": [
+    "FastLeaderElection.java:722-747 totalOrderPredicate; :867-875,942 getInitLastLoggedZxid",
+    "QuorumPeer.java:1257-1262"
+   ],
+   "guards": [
+    {
+     "guard": "memInit[v] /\\ memInit[c]",
+     "verdict": "FAITHFUL",
+     "evidence": "lookForLeader reads getLastLoggedZxid (reload) before proposing"
+    },
+    {
+     "guard": "UpToDate(c,v) with >= on zxid",
+     "verdict": "OVER-APPROXIMATION (server-id tie break abstracted)",
+     "evidence": "code requires newId > curId on equal (epoch,zxid)"
+    },
+    {
+     "guard": "votedFor[v] = NoServer (single vote per round)",
+     "verdict": "ABSTRACTION",
+     "evidence": "FLE switches proposals; with arbitrary delays any candidate >= v can be v's final vote"
+    }
+   ],
+   "simplification_comments": [],
+   "repair": null,
+   "notes": "LastZxid reads memDb, not the data-tree lastProcessedZxid; (epoch,0) markers and snapshot-zxid floors are not representable (limitation L1)."
+  },
+  {
+   "action": "FinishElection",
+   "verdict": "FAITHFUL (abstraction)",
+   "code_evidence": [
+    "FastLeaderElection.java:1012-1050 (quorum on own proposal)",
+    "FastLeaderElection.java:1054-1088 (out-of-election join)"
+   ],
+   "guards": [
+    {
+     "guard": "memInit[s]",
+     "verdict": "FAITHFUL",
+     "evidence": "as CastVote"
+    },
+    {
+     "guard": "role[c]=LEADING /\\ s#c => Quorum(Ensemble(c))",
+     "verdict": "FAITHFUL (abstraction)",
+     "evidence": "out-of-election path counts LEADING/FOLLOWING notifications for c; an EXITED follower still reports FOLLOWING until updateServerState"
+    },
+    {
+     "guard": "Quorum(electionVotes[c]) /\\ (s=c \\/ s in votes)",
+     "verdict": "FAITHFUL",
+     "evidence": "termination when own proposal has a quorum"
+    }
+   ],
+   "simplification_comments": [],
+   "repair": null,
+   "notes": null
+  },
+  {
+   "action": "BeginElectionRound",
+   "verdict": "FAITHFUL (abstraction)",
+   "code_evidence": [
+    "FastLeaderElection.java:942 logicalclock.incrementAndGet per lookForLeader"
+   ],
+   "guards": [
+    {
+     "guard": "all running peers LOOKING",
+     "verdict": "ABSTRACTION (global round)",
+     "evidence": "per-peer logical clocks merged into one round; old spec also forced roles to LOOKING, new spec leaves role changes to exits (correct: FLE never changes another peer's role)"
+    }
+   ],
+   "simplification_comments": [],
+   "repair": null,
+   "notes": null
+  },
+  {
+   "action": "ObserveElectionResult / ObserveSetZabState / ObserveSetPeerState / ObserveNewLeaderQuorum",
+   "verdict": "TRACE-ONLY, not checked against code beyond their cited setters",
+   "code_evidence": [
+    "QuorumPeer.java:852-858 setPeerState/setZabState"
+   ],
+   "guards": [],
+   "simplification_comments": [],
+   "repair": null,
+   "notes": "Trace harness actions; not part of MCNext."
+  },
+  {
+   "action": "EnterDiscovery",
+   "verdict": "FAITHFUL",
+   "code_evidence": [
+    "Leader.java:591; Follower.java:86"
+   ],
+   "guards": [],
+   "simplification_comments": [],
+   "repair": null,
+   "notes": null
+  },
+  {
+   "action": "PersistAcceptedEpoch / PersistCurrentEpoch",
+   "verdict": "FAITHFUL",
+   "code_evidence": [
+    "QuorumPeer.java:2169-2180"
+   ],
+   "guards": [],
+   "simplification_comments": [],
+   "repair": null,
+   "notes": "generic forms; MC uses the specific call sites below"
+  },
+  {
+   "action": "FollowerPersistAcceptedEpoch",
+   "verdict": "FAITHFUL",
+   "code_evidence": [
+    "Learner.java:504-511"
+   ],
+   "guards": [
+    {
+     "guard": "epochProposal[l] > acceptedEpoch[f]",
+     "verdict": "FAITHFUL",
+     "evidence": "setAcceptedEpoch only if newEpoch > acceptedEpoch; newEpoch < acceptedEpoch throws (Learner.java:516-520; Follower.java:96-103)"
+    }
+   ],
+   "simplification_comments": [],
+   "repair": null,
+   "notes": null
+  },
+  {
+   "action": "LeaderPersistEpoch / LeaderProposeEpoch",
+   "verdict": "FAITHFUL (abstraction)",
+   "code_evidence": [
+    "Leader.java:591-607,1391-1419"
+   ],
+   "guards": [
+    {
+     "guard": "memInit[l]",
+     "verdict": "FAITHFUL",
+     "evidence": "zk.loadData loads when not initialized"
+    },
+    {
+     "guard": "epoch = 1 + max accepted among voters and self",
+     "verdict": "ABSTRACTION",
+     "evidence": "code uses the connecting followers before the quorum, not the voters"
+    }
+   ],
+   "simplification_comments": [],
+   "repair": null,
+   "notes": null
+  },
+  {
+   "action": "RecordEpochAck",
+   "verdict": "DEVIATION_REPAIRED (R4) + DEVIATION_NOT_REPAIRED (D7)",
+   "code_evidence": [
+    "Leader.java:1436-1471 waitForEpochAck",
+    "StateSummary.java:42-44",
+    "Learner.java:504-526 (-1 currentEpoch when newEpoch == acceptedEpoch)",
+    "LearnerHandler.java:530-547"
+   ],
+   "guards": [
+    {
+     "guard": "no 'follower ahead of leader' check",
+     "verdict": "DEVIATION (R4)",
+     "evidence": "waitForEpochAck throws IOException before counting a follower whose (currentEpoch,lastZxid) is more recent than leaderStateSummary"
+    },
+    {
+     "guard": "acceptedEpoch[f] = epochProposal[l] counts f",
+     "verdict": "DEVIATION not repaired (D7)",
+     "evidence": "a follower whose acceptedEpoch already equalled the new epoch replies currentEpoch=-1 and is not counted (Learner.java:512-517; Leader.java:1442)"
+    },
+    {
+     "guard": "phase[f] in {DISCOVERY, SYNCHRONIZATION}",
+     "verdict": "FAITHFUL",
+     "evidence": "handler records the ACK independent of the follower's later phase write"
+    }
+   ],
+   "simplification_comments": [],
+   "repair": "RecordEpochAck: added guard f # l => ~(currentEpoch[f] > currentEpoch[l] \\/ (= /\\ LastZxid(f) > LastOf(memDb[l]))).",
+   "notes": null
+  },
+  {
+   "action": "LeaderEpochQuorum",
+   "verdict": "FAITHFUL",
+   "code_evidence": [
+    "Leader.java:657-658"
+   ],
+   "guards": [],
+   "simplification_comments": [],
+   "repair": null,
+   "notes": null
+  },
+  {
+   "action": "LeaderStartSyncCore / LeaderStartSync",
+   "verdict": "FAITHFUL",
+   "code_evidence": [
+    "Leader.java:660-663"
+   ],
+   "guards": [],
+   "simplification_comments": [],
+   "repair": null,
+   "notes": null
+  },
+  {
+   "action": "EnterFollowerSync",
+   "verdict": "FAITHFUL",
+   "code_evidence": [
+    "Learner.java:483-526; Follower.java:88-107"
+   ],
+   "guards": [
+    {
+     "guard": "memInit[f]",
+     "verdict": "FAITHFUL",
+     "evidence": "registerWithLeader calls getLastLoggedZxid first"
+    },
+    {
+     "guard": "acceptedEpoch[f] = epochProposal[l]",
+     "verdict": "FAITHFUL",
+     "evidence": "after LEADERINFO acceptedEpoch >= newEpoch; lower throws"
+    }
+   ],
+   "simplification_comments": [],
+   "repair": null,
+   "notes": null
+  },
+  {
+   "action": "ChooseSyncMode",
+   "verdict": "DEVIATION_REPAIRED (R6); otherwise FAITHFUL (abstraction)",
+   "code_evidence": [
+    "LearnerHandler.java:775-932 syncFollower; :961-1034 queueCommittedProposals; :548-588",
+    "Leader.java:1531 setlastProcessedZxid in startZkServer",
+    "Learner.java:557-605"
+   ],
+   "guards": [
+    {
+     "guard": "DIFF: pl <= cut /\\ (pl = 0 \\/ pl in memDb[l])",
+     "verdict": "ABSTRACTION (committedLog = data tree, unbounded on-disk log)",
+     "evidence": "code DIFF needs pl == lastProcessed, pl inside committedLog, or an on-disk log covering pl; snapshot-only leader history yields SNAP"
+    },
+    {
+     "guard": "TRUNC: memDb[l] # <<>> /\\ pl > cut",
+     "verdict": "DEVIATION (R6)",
+     "evidence": "empty committed log uses lastProcessedZxid which is the epoch base only after startZkServer (Leader.java:1531); before broadcast an empty leader sends TRUNC(0) for any pl>0 (LearnerHandler.java:854-863)"
+    },
+    {
+     "guard": "SNAP: always",
+     "verdict": "OVER-APPROXIMATION accepted (forceSnapSync / size limits / gaps are configuration-driven)",
+     "evidence": "LearnerHandler.java:840-843,915-917"
+    },
+    {
+     "guard": "resets prepared/logPos, keeps syncQueued",
+     "verdict": "FAITHFUL",
+     "evidence": "new FollowerZooKeeperServer per followLeader; the old processor (if orphaned) keeps its queue"
+    }
+   ],
+   "simplification_comments": [
+    {
+     "comment": "an empty committed log uses the new-epoch lastProcessedZxid ... so TRUNC is impossible",
+     "verdict": "FALSE before the leader broadcasts (repaired R6)"
+    }
+   ],
+   "repair": "TRUNC guard: (memDb[l] # <<>> \\/ phase[l] # \"BROADCAST\") /\\ pl > cut.",
+   "notes": null
+  },
+  {
+   "action": "LearnerApplySnapshot",
+   "verdict": "DEVIATION_REPAIRED (R3, missing lastProcessedZxid write); content FAITHFUL (abstraction)",
+   "code_evidence": [
+    "Learner.java:565-586",
+    "ZKDatabase.java:618-622",
+    "LearnerHandler.java:558-588"
+   ],
+   "guards": [
+    {
+     "guard": "syncMode SNAP /\\ stage MODE",
+     "verdict": "FAITHFUL",
+     "evidence": "deserializeSnapshot immediately after setSyncMode(SNAP)"
+    },
+    {
+     "guard": "content = AtMost(memDb[l], syncPos)",
+     "verdict": "ABSTRACTION",
+     "evidence": "the leader serializes its live tree after syncFollower (fuzzy); see limitation L5"
+    }
+   ],
+   "simplification_comments": [
+    {
+     "comment": "Disk is untouched",
+     "verdict": "TRUE"
+    }
+   ],
+   "repair": "memZ' = leader lastProcessedZxid at serialization: epoch base (syncCut[l]) only if the leader broadcasts, else syncPos (last loaded txn).",
+   "notes": null
+  },
+  {
+   "action": "LearnerTruncateLog",
+   "verdict": "FAITHFUL (+R3 bookkeeping)",
+   "code_evidence": [
+    "Learner.java:587-598",
+    "ZKDatabase.java:599-611",
+    "FileTxnSnapLog.java:502-524",
+    "FileTxnLog.java:455-475"
+   ],
+   "guards": [
+    {
+     "guard": "kept = AtMost(durable, max(syncPos, snapZ))",
+     "verdict": "FAITHFUL",
+     "evidence": "only txn-log files are cut; snapshots survive and are reloaded"
+    },
+    {
+     "guard": "memDb = AtMost(kept, syncPos)",
+     "verdict": "FAITHFUL",
+     "evidence": "reload then setlastProcessedZxid(cut)"
+    }
+   ],
+   "simplification_comments": [],
+   "repair": "memZ' = syncPos (setlastProcessedZxid, Learner.java:597).",
+   "notes": null
+  },
+  {
+   "action": "LearnerSyncPacket",
+   "verdict": "FAITHFUL (abstraction)",
+   "code_evidence": [
+    "Learner.java:621-642",
+    "LearnerHandler.java:551-600",
+    "Leader.java:1289-1322"
+   ],
+   "guards": [
+    {
+     "guard": "stage DATA => t <= syncCut[f]",
+     "verdict": "FAITHFUL",
+     "evidence": "NEWLEADER queued after startForwarding up to lastProposed"
+    }
+   ],
+   "simplification_comments": [],
+   "repair": null,
+   "notes": null
+  },
+  {
+   "action": "LearnerSyncCommit",
+   "verdict": "FAITHFUL (abstraction)",
+   "code_evidence": [
+    "Learner.java:643-669"
+   ],
+   "guards": [
+    {
+     "guard": "in-memory: head of packetsNotCommitted applied",
+     "verdict": "FAITHFUL",
+     "evidence": "non-matching COMMIT is only logged (Learner.java:656-661); leader commits in order so a non-head commit is not sent"
+    },
+    {
+     "guard": "writeToTxnLog: any later committed id",
+     "verdict": "FAITHFUL",
+     "evidence": "packetsCommitted.add"
+    }
+   ],
+   "simplification_comments": [],
+   "repair": null,
+   "notes": "NPE on COMMIT with empty packetsNotCommitted not modelled (unreachable in practice)."
+  },
+  {
+   "action": "LearnerSyncSnapshot",
+   "verdict": "DEVIATION_REPAIRED (R3)",
+   "code_evidence": [
+    "Learner.java:739-741",
+    "ZooKeeperServer.java:518-531",
+    "FileTxnSnapLog.java:464-472",
+    "DataTree.java:1126-1128",
+    "Leader.java:1531"
+   ],
+   "guards": [
+    {
+     "guard": "z = MaxNat(LastOf(memDb[f]), syncCut[l]) for SNAP",
+     "verdict": "DEVIATION (R3)",
+     "evidence": "snapshot is named by lastProcessedZxid = SNAP packet zxid (leader's lastProcessedZxid, epoch base only after startZkServer) raised by in-memory commits; reading syncCut at snapshot time also uses the wrong instant"
+    },
+    {
+     "guard": "NewLeaderReadable",
+     "verdict": "FAITHFUL",
+     "evidence": "NEWLEADER is behind the forwarded proposals in the FIFO queue"
+    }
+   ],
+   "simplification_comments": [
+    {
+     "comment": "For SNAP that zxid is at least the leader's epoch base",
+     "verdict": "FALSE before the leader broadcasts"
+    }
+   ],
+   "repair": "z = MaxNat(LastOf(memDb[f]), memZ[f]).",
+   "notes": null
+  },
+  {
+   "action": "LearnerPersistCurrentEpoch",
+   "verdict": "FAITHFUL",
+   "code_evidence": [
+    "Learner.java:743"
+   ],
+   "guards": [],
+   "simplification_comments": [],
+   "repair": null,
+   "notes": null
+  },
+  {
+   "action": "LearnerNewLeaderModeNone",
+   "verdict": "FAITHFUL",
+   "code_evidence": [
+    "Learner.java:744-751"
+   ],
+   "guards": [],
+   "simplification_comments": [],
+   "repair": null,
+   "notes": "startupWithoutServing (state INITIAL, processors started) follows; modelled implicitly by zkRunning = syncComplete and FlushTxnLog not requiring running"
+  },
+  {
+   "action": "LearnerAckNewLeader",
+   "verdict": "FAITHFUL",
+   "code_evidence": [
+    "Learner.java:752-760",
+    "LearnerHandler.java:603-627"
+   ],
+   "guards": [
+    {
+     "guard": "logPos = Len(prepared) (queued, not flushed)",
+     "verdict": "FAITHFUL",
+     "evidence": "logRequest only enqueues; ACK is written before any flush (code behaviour reproduced)"
+    }
+   ],
+   "simplification_comments": [],
+   "repair": null,
+   "notes": null
+  },
+  {
+   "action": "FormNewLeaderQuorum",
+   "verdict": "FAITHFUL (abstraction)",
+   "code_evidence": [
+    "Leader.java:663,1540-1590 waitForNewLeaderAck"
+   ],
+   "guards": [],
+   "simplification_comments": [],
+   "repair": null,
+   "notes": null
+  },
+  {
+   "action": "LeaderEnterBroadcast",
+   "verdict": "FAITHFUL",
+   "code_evidence": [
+    "Leader.java:688-700,1515-1531"
+   ],
+   "guards": [],
+   "simplification_comments": [],
+   "repair": null,
+   "notes": null
+  },
+  {
+   "action": "LearnerUpToDate",
+   "verdict": "FAITHFUL (bookkeeping)",
+   "code_evidence": [
+    "Learner.java:711-725,762-767",
+    "LearnerHandler.java:641-648"
+   ],
+   "guards": [],
+   "simplification_comments": [],
+   "repair": null,
+   "notes": null
+  },
+  {
+   "action": "CompleteLearnerSync",
+   "verdict": "FAITHFUL",
+   "code_evidence": [
+    "Learner.java:777-785; Follower.java:108-109"
+   ],
+   "guards": [],
+   "simplification_comments": [],
+   "repair": null,
+   "notes": null
+  },
+  {
+   "action": "FollowerEnterBroadcast",
+   "verdict": "FAITHFUL",
+   "code_evidence": [
+    "Follower.java:109"
+   ],
+   "guards": [],
+   "simplification_comments": [],
+   "repair": null,
+   "notes": null
+  },
+  {
+   "action": "LeaderPropose",
+   "verdict": "FAITHFUL (abstraction)",
+   "code_evidence": [
+    "Leader.java:1215-1256"
+   ],
+   "guards": [],
+   "simplification_comments": [],
+   "repair": null,
+   "notes": "no proposal while quorum lost: abstraction of tick detection window"
+  },
+  {
+   "action": "FollowerPendingProposal",
+   "verdict": "FAITHFUL",
+   "code_evidence": [
+    "FollowerZooKeeperServer.java:82-89",
+    "Follower.java:165-203",
+    "Learner.java:752-757,778-782"
+   ],
+   "guards": [],
+   "simplification_comments": [],
+   "repair": null,
+   "notes": null
+  },
+  {
+   "action": "QueueForSync",
+   "verdict": "FAITHFUL (split of atomic logRequest; see R2)",
+   "code_evidence": [
+    "SyncRequestProcessor.java:273-279"
+   ],
+   "guards": [],
+   "simplification_comments": [],
+   "repair": null,
+   "notes": null
+  },
+  {
+   "action": "FlushTxnLog",
+   "verdict": "FAITHFUL; now also covers the orphaned follower processor (R1)",
+   "code_evidence": [
+    "SyncRequestProcessor.java:156-250"
+   ],
+   "guards": [],
+   "simplification_comments": [],
+   "repair": null,
+   "notes": "single FIFO per server merges orphan and new processor queues (limitation L4); durabilityEvidence granted for orphan flushes (limitation L3)"
+  },
+  {
+   "action": "RecordProposalAck",
+   "verdict": "FAITHFUL",
+   "code_evidence": [
+    "Leader.java:974-1041"
+   ],
+   "guards": [],
+   "simplification_comments": [],
+   "repair": null,
+   "notes": null
+  },
+  {
+   "action": "CommitProposal",
+   "verdict": "FAITHFUL",
+   "code_evidence": [
+    "Leader.java:890-962"
+   ],
+   "guards": [],
+   "simplification_comments": [],
+   "repair": null,
+   "notes": null
+  },
+  {
+   "action": "FollowerCommit",
+   "verdict": "FAITHFUL",
+   "code_evidence": [
+    "FollowerZooKeeperServer.java:97-110",
+    "Follower.java:204-212"
+   ],
+   "guards": [],
+   "simplification_comments": [],
+   "repair": null,
+   "notes": "mismatch exits the process in code; model refuses the step"
+  },
+  {
+   "action": "ApplyTxn",
+   "verdict": "FAITHFUL",
+   "code_evidence": [
+    "FinalRequestProcessor.java:111-113",
+    "Learner.java:765-767"
+   ],
+   "guards": [],
+   "simplification_comments": [],
+   "repair": null,
+   "notes": null
+  },
+  {
+   "action": "BeginSnapshot / FinishSnapshot",
+   "verdict": "FAITHFUL (FinishSnapshot adds snapZ)",
+   "code_evidence": [
+    "ZooKeeperServer.java:518-531",
+    "SyncRequestProcessor.java:180-201"
+   ],
+   "guards": [],
+   "simplification_comments": [],
+   "repair": null,
+   "notes": null
+  },
+  {
+   "action": "Crash",
+   "verdict": "FAITHFUL",
+   "code_evidence": [
+    "process loss"
+   ],
+   "guards": [],
+   "simplification_comments": [],
+   "repair": null,
+   "notes": "memInit FALSE/memDb empty until restart; syncQueued dropped"
+  },
+  {
+   "action": "RestartLoadDatabase",
+   "verdict": "FAITHFUL (abstraction)",
+   "code_evidence": [
+    "QuorumPeer.java:1086-1152",
+    "FileTxnSnapLog.java:243-368"
+   ],
+   "guards": [],
+   "simplification_comments": [],
+   "repair": null,
+   "notes": "restored lastProcessedZxid = max(snapshot zxid, last replayed) is reported as LastOf(memDb) (limitation L1)"
+  },
+  {
+   "action": "GracefulShutdown",
+   "verdict": "NOT IN MCNext (trace only); comment partly FALSE for followers in new code",
+   "code_evidence": [
+    "QuorumPeer.java:1538-1560"
+   ],
+   "guards": [],
+   "simplification_comments": [
+    {
+     "comment": "the role objects then drain their SyncRequestProcessor",
+     "verdict": "FALSE for a running follower in new code (R1); not repaired because the action is trace-only"
+    }
+   ],
+   "repair": null,
+   "notes": null
+  },
+  {
+   "action": "FollowerExitToLooking",
+   "verdict": "FAITHFUL",
+   "code_evidence": [
+    "QuorumPeer.java:1476-1478,1503-1508,852-858"
+   ],
+   "guards": [],
+   "simplification_comments": [],
+   "repair": null,
+   "notes": "reconfigFlag path (updateServerState to FOLLOWING/LEADING) out of scope"
+  },
+  {
+   "action": "EnterElectionPhase",
+   "verdict": "FAITHFUL",
+   "code_evidence": [
+    "QuorumPeer.java:852-858"
+   ],
+   "guards": [],
+   "simplification_comments": [],
+   "repair": null,
+   "notes": null
+  },
+  {
+   "action": "LeaderShutdown",
+   "verdict": "DEVIATION_REPAIRED (R5); drain/fast-forward FAITHFUL",
+   "code_evidence": [
+    "Leader.java:739-780 tick loop",
+    "Leader.java:663-686 waitForNewLeaderAck timeout",
+    "Leader.java:1436-1471 waitForEpochAck timeout",
+    "QuorumPeer.java:1481-1494",
+    "ProposalRequestProcessor.java:94-98 (leader syncProcessor IS in the firstProcessor chain, so drain-before-fastForward is right for the leader)"
+   ],
+   "guards": [
+    {
+     "guard": "~Quorum(Ensemble(l)) only",
+     "verdict": "DEVIATION (R5)",
+     "evidence": "initLimit timeouts end establishment even when a quorum is FOLLOWING"
+    },
+    {
+     "guard": "zkRunning == phase BROADCAST",
+     "verdict": "FAITHFUL",
+     "evidence": "zk.startup in startZkServer"
+    }
+   ],
+   "simplification_comments": [],
+   "repair": "LeaderShutdown also enabled in DISCOVERY before the epoch quorum and in SYNCHRONIZATION before newLeaderReady; MC bounds these by the exit budget.",
+   "notes": null
+  }
+ ],
+ "invariant_issues_for_later": [
+  "ReportedHistoryDurable (Update.tla): the source-faithful repaired model breaks it when a serving follower exits with applied records that are still only in its orphaned sync queue. The code reports those zxids before they are durable. Decide whether the property should count durable \\cup syncQueued or treat this as a real finding (see chk-inv-reported runs).",
+  "MonotoneStep: R1/R2 add no retraction; unchanged. R3 changes which records a SNAP snapshot hides, so DurableHistoryConsistent can now fail where the leader was not yet broadcasting and the follower held divergent earlier-epoch records (reachable in code only when SNAP is forced, e.g. forceSnapSync). Re-scope or keep as a known code-level weakness.",
+  "SnapExitReportsDisk / ReportedHistoryDurable use memDb as the reported zxid. The code reports lastProcessedZxid, which can exceed memDb contents (epoch-base and snapshot-zxid markers, limitation L1)."
+ ],
+ "limitations": [
+  "L1: Reported zxid = LastOf(memDb). The code's lastProcessedZxid can be an (epoch,0) marker or a snapshot zxid above the contents (FileSnap.java:111; Leader.java:1531). isPeerNewEpochZxid branches of syncFollower are not representable. memZ is used only for SNAP/TRUNC snapshot naming.",
+  "L2: Committed log = data tree, with unbounded on-disk txn-log retention. minCommittedLog/maxCommittedLog windows, snapshot-only histories and txnlog size limits that force SNAP are abstracted (SNAP is always admissible).",
+  "L3: FlushTxnLog by an orphaned processor adds durabilityEvidence, so the leader may count an ACK that the code writes to a closed socket.",
+  "L4: One FIFO sync queue per server. The orphaned processor and the next FollowerZooKeeperServer's processor write the same txn log concurrently in code (FileTxnLog.append only warns on out-of-order zxids). The model forces orphan records first.",
+  "L5: The leader serializes its live (fuzzy) tree after syncFollower. The model fixes the SNAP content at the decision cut.",
+  "L6: Model checking was bounded: each TLC run <=180 s, steered or with small constants. Absence of a canary violation on the baseline is bounded evidence, not proof. No full campaign was run.",
+  "L7: Java evidence is unit-level: a single FollowerZooKeeperServer/Follower rig with no leader. The upstream multi-server testDiffSyncAfterSnap was not run. Verdicts for actions not touched by the source delta rest on code reading (cited lines), not tests.",
+  "L8: Observer, reconfig (reconfigFlag path of updateServerState), ERROR server state, readonly mode and the QuorumPeer.loadDataBase epoch sanity exception are outside the checked surface."
+ ],
+ "java_tests": {
+  "file": "zookeeper-server/src/test/java/org/apache/zookeeper/server/quorum/UpdateConformanceTest.java (added to both old/source and new/source)",
+  "command": "cd <old|new>/source && timeout 900 mvn -o -q -Dmaven.repo.local=/home/ubuntu/work/deps/m2 -pl zookeeper-server -am test -Dtest=UpdateConformanceTest -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=false -DforkCount=1 -Dcheckstyle.skip=true -Dspotbugs.skip=true -Drat.skip=true -Dmaven.javadoc.skip=true -Dowasp.skip=true",
+  "logs": [
+   "out/logs/mvn-new-conformance.log",
+   "out/logs/mvn-old-conformance.log",
+   "out/logs/conformance-new.txt",
+   "out/logs/conformance-old.txt"
+  ],
+  "results": "4 tests, 0 failures on both sources. See differential table in report.md",
+  "durations_s": {
+   "new_source_mvn": 8.0,
+   "old_source_mvn": 8
+  },
+  "observations_new": [
+   "CONFORMANCE P1.notStarted.DIFF.lastLoggedZxid=0",
+   "CONFORMANCE P1.notStarted.DIFF.syncModeAfterExit=DIFF",
+   "CONFORMANCE P1.notStarted.DIFF.zkDbInitializedAfterExit=true",
+   "CONFORMANCE P1.notStarted.DIFF.zkDbInitializedAfterGetLastLoggedZxid=true",
+   "CONFORMANCE P1.notStarted.NONE.lastLoggedZxid=0",
+   "CONFORMANCE P1.notStarted.NONE.syncModeAfterExit=NONE",
+   "CONFORMANCE P1.notStarted.NONE.zkDbInitializedAfterExit=true",
+   "CONFORMANCE P1.notStarted.NONE.zkDbInitializedAfterGetLastLoggedZxid=true",
+   "CONFORMANCE P1.notStarted.SNAP.lastLoggedZxid=0",
+   "CONFORMANCE P1.notStarted.SNAP.syncModeAfterExit=SNAP",
+   "CONFORMANCE P1.notStarted.SNAP.zkDbInitializedAfterExit=false",
+   "CONFORMANCE P1.notStarted.SNAP.zkDbInitializedAfterGetLastLoggedZxid=true",
+   "CONFORMANCE P1.notStarted.TRUNC.lastLoggedZxid=0",
+   "CONFORMANCE P1.notStarted.TRUNC.syncModeAfterExit=TRUNC",
+   "CONFORMANCE P1.notStarted.TRUNC.zkDbInitializedAfterExit=true",
+   "CONFORMANCE P1.notStarted.TRUNC.zkDbInitializedAfterGetLastLoggedZxid=true",
+   "CONFORMANCE P2.initial.syncProcessorAliveAfterExit=true",
+   "CONFORMANCE P2.initial.zkDbInitializedAfterExit=true",
+   "CONFORMANCE P3.running.inMemoryLastProcessedAfterOrphanFlush=0",
+   "CONFORMANCE P3.running.isRunningBeforeExit=true",
+   "CONFORMANCE P3.running.orphanProcessorFlushedAfterExit=true",
+   "CONFORMANCE P3.running.stateRunningAfterExit=false",
+   "CONFORMANCE P3.running.syncProcessorAliveAfterExit=true",
+   "CONFORMANCE P3.running.zkDbInitializedAfterExit=true",
+   "CONFORMANCE P4.runningSnap.syncProcessorAliveAfterExit=true",
+   "CONFORMANCE P4.runningSnap.zkDbInitializedAfterExit=false"
+  ],
+  "observations_old": [
+   "CONFORMANCE P1.notStarted.DIFF.lastLoggedZxid=0",
+   "CONFORMANCE P1.notStarted.DIFF.syncModeAfterExit=DIFF",
+   "CONFORMANCE P1.notStarted.DIFF.zkDbInitializedAfterExit=true",
+   "CONFORMANCE P1.notStarted.DIFF.zkDbInitializedAfterGetLastLoggedZxid=true",
+   "CONFORMANCE P1.notStarted.NONE.lastLoggedZxid=0",
+   "CONFORMANCE P1.notStarted.NONE.syncModeAfterExit=NONE",
+   "CONFORMANCE P1.notStarted.NONE.zkDbInitializedAfterExit=true",
+   "CONFORMANCE P1.notStarted.NONE.zkDbInitializedAfterGetLastLoggedZxid=true",
+   "CONFORMANCE P1.notStarted.SNAP.lastLoggedZxid=0",
+   "CONFORMANCE P1.notStarted.SNAP.syncModeAfterExit=SNAP",
+   "CONFORMANCE P1.notStarted.SNAP.zkDbInitializedAfterExit=true",
+   "CONFORMANCE P1.notStarted.SNAP.zkDbInitializedAfterGetLastLoggedZxid=true",
+   "CONFORMANCE P1.notStarted.TRUNC.lastLoggedZxid=0",
+   "CONFORMANCE P1.notStarted.TRUNC.syncModeAfterExit=TRUNC",
+   "CONFORMANCE P1.notStarted.TRUNC.zkDbInitializedAfterExit=true",
+   "CONFORMANCE P1.notStarted.TRUNC.zkDbInitializedAfterGetLastLoggedZxid=true",
+   "CONFORMANCE P2.initial.syncProcessorAliveAfterExit=true",
+   "CONFORMANCE P2.initial.zkDbInitializedAfterExit=true",
+   "CONFORMANCE P3.running.isRunningBeforeExit=true",
+   "CONFORMANCE P3.running.stateRunningAfterExit=false",
+   "CONFORMANCE P3.running.syncProcessorAliveAfterExit=false",
+   "CONFORMANCE P3.running.zkDbInitializedAfterExit=true",
+   "CONFORMANCE P4.runningSnap.syncProcessorAliveAfterExit=false",
+   "CONFORMANCE P4.runningSnap.zkDbInitializedAfterExit=true"
+  ]
+ },
+ "tlc_runs": [
+  {
+   "label": "chk-R1-orphanqueue-repaired",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/repaired-spec -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-chk-R1-orphanqueue-repaired -config /home/ubuntu/work/out/checks/chk-R1-orphanqueue.cfg  /home/ubuntu/work/out/checks/RepairChecks.tla",
+   "exit_code": 12,
+   "duration_s": 19.1,
+   "first_error": "Error: Invariant CanaryNoOrphanQueueAfterRunningExit is violated.",
+   "states": "1299246 states generated",
+   "completed_no_error": false,
+   "timed_out": false
+  },
+  {
+   "label": "chk-R1-orphanqueue-baseline",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/new/spec -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-chk-R1-orphanqueue-baseline -config /home/ubuntu/work/out/checks/chk-R1-orphanqueue.cfg  /home/ubuntu/work/out/checks/RepairChecks.tla",
+   "exit_code": 124,
+   "duration_s": 180.1,
+   "first_error": "",
+   "states": "9,322,542 states generated",
+   "completed_no_error": false,
+   "timed_out": true
+  },
+  {
+   "label": "chk-R1-membehind-repaired",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/repaired-spec -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-chk-R1-membehind-repaired -config /home/ubuntu/work/out/checks/chk-R1-membehind.cfg  /home/ubuntu/work/out/checks/RepairChecks.tla",
+   "exit_code": 12,
+   "duration_s": 17.6,
+   "first_error": "Error: Invariant CanaryNoMemBehindDiskAfterRunningExit is violated.",
+   "states": "1185240 states generated",
+   "completed_no_error": false,
+   "timed_out": false
+  },
+  {
+   "label": "chk-R1-membehind-baseline",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/new/spec -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-chk-R1-membehind-baseline -config /home/ubuntu/work/out/checks/chk-R1-membehind.cfg  /home/ubuntu/work/out/checks/RepairChecks.tla",
+   "exit_code": 124,
+   "duration_s": 180.1,
+   "first_error": "",
+   "states": "8,497,446 states generated",
+   "completed_no_error": false,
+   "timed_out": true
+  },
+  {
+   "label": "chk-R1-membehind-old-repaired",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/repaired-spec -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-chk-R1-membehind-old-repaired -config /home/ubuntu/work/out/checks/chk-R1-membehind-old.cfg  /home/ubuntu/work/out/checks/RepairChecks.tla",
+   "exit_code": 12,
+   "duration_s": 19.1,
+   "first_error": "Error: Invariant CanaryNoMemBehindDiskAfterRunningExit is violated.",
+   "states": "1148448 states generated",
+   "completed_no_error": false,
+   "timed_out": false
+  },
+  {
+   "label": "chk-R1-membehind-old-baseline",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/new/spec -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-chk-R1-membehind-old-baseline -config /home/ubuntu/work/out/checks/chk-R1-membehind-old.cfg  /home/ubuntu/work/out/checks/RepairChecks.tla",
+   "exit_code": 1,
+   "duration_s": 43.8,
+   "first_error": "Error: when writing the disk (StatePoolWriter.run):",
+   "states": "179,013 states generated",
+   "completed_no_error": false,
+   "timed_out": false
+  },
+  {
+   "label": "chk-R4-ahead-repaired",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/repaired-spec -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-chk-R4-ahead-repaired -config /home/ubuntu/work/out/checks/chk-R4-ahead.cfg  /home/ubuntu/work/out/checks/RepairChecks.tla",
+   "exit_code": 255,
+   "duration_s": 2.3,
+   "first_error": "Error: TLC threw an unexpected exception.",
+   "states": "75071 states generated",
+   "completed_no_error": false,
+   "timed_out": false
+  },
+  {
+   "label": "chk-R4-ahead-baseline",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/new/spec -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-chk-R4-ahead-baseline -config /home/ubuntu/work/out/checks/chk-R4-ahead.cfg  /home/ubuntu/work/out/checks/RepairChecks.tla",
+   "exit_code": 255,
+   "duration_s": 1.5,
+   "first_error": "Error: TLC threw an unexpected exception.",
+   "states": "30465 states generated",
+   "completed_no_error": false,
+   "timed_out": false
+  },
+  {
+   "label": "chk-R5-timeout-repaired",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/repaired-spec -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-chk-R5-timeout-repaired -config /home/ubuntu/work/out/checks/chk-R5-timeout.cfg  /home/ubuntu/work/out/checks/RepairChecks.tla",
+   "exit_code": 13,
+   "duration_s": 0.8,
+   "first_error": "Error: Action property CanaryNoTimeoutShutdownWithQuorum is violated.",
+   "states": "435 states generated",
+   "completed_no_error": false,
+   "timed_out": false
+  },
+  {
+   "label": "chk-R5-timeout-baseline",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/new/spec -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-chk-R5-timeout-baseline -config /home/ubuntu/work/out/checks/chk-R5-timeout.cfg  /home/ubuntu/work/out/checks/RepairChecks.tla",
+   "exit_code": 124,
+   "duration_s": 180.1,
+   "first_error": "",
+   "states": "8,736,338 states generated",
+   "completed_no_error": false,
+   "timed_out": true
+  },
+  {
+   "label": "chk-R3-snapz-repaired",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/repaired-spec -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-chk-R3-snapz-repaired -config /home/ubuntu/work/out/checks/chk-R3-snapz.cfg  /home/ubuntu/work/out/checks/RepairChecks.tla",
+   "exit_code": 124,
+   "duration_s": 180.1,
+   "first_error": "",
+   "states": "11,319,653 states generated",
+   "completed_no_error": false,
+   "timed_out": true
+  },
+  {
+   "label": "chk-R3-snapz-baseline",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/new/spec -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-chk-R3-snapz-baseline -config /home/ubuntu/work/out/checks/chk-R3-snapz.cfg  /home/ubuntu/work/out/checks/RepairChecks.tla",
+   "exit_code": 124,
+   "duration_s": 180.1,
+   "first_error": "",
+   "states": "10,791,219 states generated",
+   "completed_no_error": false,
+   "timed_out": true
+  },
+  {
+   "label": "chk-R3-durable-repaired",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/repaired-spec -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-chk-R3-durable-repaired -config /home/ubuntu/work/out/checks/chk-R3-durable.cfg  /home/ubuntu/work/out/checks/RepairChecks.tla",
+   "exit_code": 143,
+   "duration_s": 152.7,
+   "first_error": "",
+   "states": "9,248,650 states generated",
+   "completed_no_error": false,
+   "timed_out": false
+  },
+  {
+   "label": "chk-R6-truncempty-repaired",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/repaired-spec -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-chk-R6-truncempty-repaired -config /home/ubuntu/work/out/checks/chk-R6-truncempty.cfg  /home/ubuntu/work/out/checks/RepairChecks.tla",
+   "exit_code": 12,
+   "duration_s": 158.3,
+   "first_error": "Error: Invariant CanaryNoTruncFromEmptyLeader is violated.",
+   "states": "16993897 states generated",
+   "completed_no_error": false,
+   "timed_out": false
+  },
+  {
+   "label": "div-R6-truncempty-repaired",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/repaired-spec:/home/ubuntu/work/out/checks -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-div-R6-truncempty-repaired -config /home/ubuntu/work/out/checks/div-R6-truncempty.cfg  /home/ubuntu/work/out/checks/DivRepaired.tla",
+   "exit_code": 12,
+   "duration_s": 0.9,
+   "first_error": "Error: Invariant CanaryNoTruncFromEmptyLeader is violated.",
+   "states": "1012 states generated",
+   "completed_no_error": false,
+   "timed_out": false
+  },
+  {
+   "label": "div-R6-truncempty-baseline",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/new/spec:/home/ubuntu/work/out/checks -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-div-R6-truncempty-baseline -config /home/ubuntu/work/out/checks/div-R6-truncempty.cfg  /home/ubuntu/work/out/checks/DivBaseline.tla",
+   "exit_code": 0,
+   "duration_s": 1.4,
+   "first_error": "",
+   "states": "19311 states generated",
+   "completed_no_error": true,
+   "timed_out": false
+  },
+  {
+   "label": "div-R3-snapz-repaired",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/repaired-spec:/home/ubuntu/work/out/checks -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-div-R3-snapz-repaired -config /home/ubuntu/work/out/checks/div-R3-snapz.cfg  /home/ubuntu/work/out/checks/DivRepaired.tla",
+   "exit_code": 12,
+   "duration_s": 0.9,
+   "first_error": "Error: Invariant CanaryNoSnapZBelowEpochBase is violated.",
+   "states": "1016 states generated",
+   "completed_no_error": false,
+   "timed_out": false
+  },
+  {
+   "label": "div-R3-snapz-baseline",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/new/spec:/home/ubuntu/work/out/checks -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-div-R3-snapz-baseline -config /home/ubuntu/work/out/checks/div-R3-snapz.cfg  /home/ubuntu/work/out/checks/DivBaseline.tla",
+   "exit_code": 0,
+   "duration_s": 1.4,
+   "first_error": "",
+   "states": "19311 states generated",
+   "completed_no_error": true,
+   "timed_out": false
+  },
+  {
+   "label": "div-R3-durable-repaired",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/repaired-spec:/home/ubuntu/work/out/checks -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-div-R3-durable-repaired -config /home/ubuntu/work/out/checks/div-R3-durable.cfg  /home/ubuntu/work/out/checks/DivRepaired.tla",
+   "exit_code": 143,
+   "duration_s": 1.9,
+   "first_error": "",
+   "states": "",
+   "completed_no_error": false,
+   "timed_out": false
+  },
+  {
+   "label": "div-R6-truncempty-repaired",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/repaired-spec:/home/ubuntu/work/out/checks -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-div-R6-truncempty-repaired -config /home/ubuntu/work/out/checks/div-R6-truncempty.cfg  /home/ubuntu/work/out/checks/DivRepaired.tla",
+   "exit_code": 12,
+   "duration_s": 1.0,
+   "first_error": "Error: Invariant CanaryNoTruncFromEmptyLeader is violated.",
+   "states": "989 states generated",
+   "completed_no_error": false,
+   "timed_out": false
+  },
+  {
+   "label": "div-R6-truncempty-baseline",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/new/spec:/home/ubuntu/work/out/checks -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-div-R6-truncempty-baseline -config /home/ubuntu/work/out/checks/div-R6-truncempty.cfg  /home/ubuntu/work/out/checks/DivBaseline.tla",
+   "exit_code": 0,
+   "duration_s": 1.5,
+   "first_error": "",
+   "states": "19311 states generated",
+   "completed_no_error": true,
+   "timed_out": false
+  },
+  {
+   "label": "div-R3-snapz-repaired",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/repaired-spec:/home/ubuntu/work/out/checks -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-div-R3-snapz-repaired -config /home/ubuntu/work/out/checks/div-R3-snapz.cfg  /home/ubuntu/work/out/checks/DivRepaired.tla",
+   "exit_code": 12,
+   "duration_s": 1.0,
+   "first_error": "Error: Invariant CanaryNoSnapZBelowEpochBase is violated.",
+   "states": "946 states generated",
+   "completed_no_error": false,
+   "timed_out": false
+  },
+  {
+   "label": "div-R3-snapz-baseline",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/new/spec:/home/ubuntu/work/out/checks -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-div-R3-snapz-baseline -config /home/ubuntu/work/out/checks/div-R3-snapz.cfg  /home/ubuntu/work/out/checks/DivBaseline.tla",
+   "exit_code": 143,
+   "duration_s": 1.4,
+   "first_error": "",
+   "states": "",
+   "completed_no_error": false,
+   "timed_out": false
+  },
+  {
+   "label": "chk-R6-truncempty-baseline",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/new/spec -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-chk-R6-truncempty-baseline -config /home/ubuntu/work/out/checks/chk-R6-truncempty.cfg  /home/ubuntu/work/out/checks/RepairChecks.tla",
+   "exit_code": 124,
+   "duration_s": 180.1,
+   "first_error": "",
+   "states": "14,635,640 states generated",
+   "completed_no_error": false,
+   "timed_out": true
+  },
+  {
+   "label": "chk-R1-orphanqueue-repaired-final",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/repaired-spec:/home/ubuntu/work/out/checks -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-chk-R1-orphanqueue-repaired-final -config /home/ubuntu/work/out/checks/chk-R1-orphanqueue.cfg  /home/ubuntu/work/out/checks/RepairChecks.tla",
+   "exit_code": 12,
+   "duration_s": 22.6,
+   "first_error": "Error: Invariant CanaryNoOrphanQueueAfterRunningExit is violated.",
+   "states": "1291150 states generated",
+   "completed_no_error": false,
+   "timed_out": false
+  },
+  {
+   "label": "chk-inv-reported-repaired",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/repaired-spec:/home/ubuntu/work/out/checks -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-chk-inv-reported-repaired -config /home/ubuntu/work/out/checks/chk-inv-reported.cfg  /home/ubuntu/work/out/checks/RepairChecks.tla",
+   "exit_code": 124,
+   "duration_s": 180.1,
+   "first_error": "",
+   "states": "7,636,339 states generated",
+   "completed_no_error": false,
+   "timed_out": true
+  },
+  {
+   "label": "chk-inv-reported-baseline",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/new/spec:/home/ubuntu/work/out/checks -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-chk-inv-reported-baseline -config /home/ubuntu/work/out/checks/chk-inv-reported.cfg  /home/ubuntu/work/out/checks/RepairChecks.tla",
+   "exit_code": 124,
+   "duration_s": 180.1,
+   "first_error": "",
+   "states": "4,715,680 states generated",
+   "completed_no_error": false,
+   "timed_out": true
+  },
+  {
+   "label": "orig-canary-reload-repaired",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/repaired-spec:/home/ubuntu/work/out/checks -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-orig-canary-reload-repaired -config /home/ubuntu/work/out/repaired-spec/Update-canary-reload.cfg  /home/ubuntu/work/out/repaired-spec/Update.tla",
+   "exit_code": 12,
+   "duration_s": 2.0,
+   "first_error": "Error: Invariant CanaryNoReloadAfterClear is violated.",
+   "states": "28804 states generated",
+   "completed_no_error": false,
+   "timed_out": false
+  },
+  {
+   "label": "orig-canary-snapabort-repaired",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/repaired-spec:/home/ubuntu/work/out/checks -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-orig-canary-snapabort-repaired -config /home/ubuntu/work/out/repaired-spec/Update-canary-snapabort.cfg  /home/ubuntu/work/out/repaired-spec/Update.tla",
+   "exit_code": 12,
+   "duration_s": 1.5,
+   "first_error": "Error: Invariant CanaryNoSnapAbort is violated.",
+   "states": "18768 states generated",
+   "completed_no_error": false,
+   "timed_out": false
+  },
+  {
+   "label": "orig-canary-snapcommit-repaired",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/repaired-spec:/home/ubuntu/work/out/checks -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-orig-canary-snapcommit-repaired -config /home/ubuntu/work/out/repaired-spec/Update-canary-snapcommit.cfg  /home/ubuntu/work/out/repaired-spec/Update.tla",
+   "exit_code": 124,
+   "duration_s": 180.1,
+   "first_error": "",
+   "states": "7,640,157 states generated",
+   "completed_no_error": false,
+   "timed_out": true
+  },
+  {
+   "label": "orig-canary-truncabort-repaired",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/repaired-spec:/home/ubuntu/work/out/checks -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-orig-canary-truncabort-repaired -config /home/ubuntu/work/out/repaired-spec/Update-canary-truncabort.cfg  /home/ubuntu/work/out/repaired-spec/Update.tla",
+   "exit_code": 124,
+   "duration_s": 180.1,
+   "first_error": "",
+   "states": "6,808,593 states generated",
+   "completed_no_error": false,
+   "timed_out": true
+  },
+  {
+   "label": "orig-canary-diffabort-repaired",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/repaired-spec:/home/ubuntu/work/out/checks -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-orig-canary-diffabort-repaired -config /home/ubuntu/work/out/repaired-spec/Update-canary-diffabort.cfg  /home/ubuntu/work/out/repaired-spec/Update.tla",
+   "exit_code": 124,
+   "duration_s": 180.1,
+   "first_error": "",
+   "states": "6,825,443 states generated",
+   "completed_no_error": false,
+   "timed_out": true
+  },
+  {
+   "label": "smoke-sim-repaired",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/repaired-spec:/home/ubuntu/work/out/checks -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-smoke-sim-repaired -config /home/ubuntu/work/out/repaired-spec/Update-smoke.cfg -simulate -depth 80 -seed 7 /home/ubuntu/work/out/repaired-spec/Update.tla",
+   "exit_code": 124,
+   "duration_s": 180.0,
+   "first_error": "",
+   "states": "",
+   "completed_no_error": false,
+   "timed_out": true
+  },
+  {
+   "label": "smoke-sim-baseline",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/new/spec:/home/ubuntu/work/out/checks -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-smoke-sim-baseline -config /home/ubuntu/work/new/spec/Update-smoke.cfg -simulate -depth 80 -seed 7 /home/ubuntu/work/new/spec/Update.tla",
+   "exit_code": 124,
+   "duration_s": 180.1,
+   "first_error": "",
+   "states": "",
+   "completed_no_error": false,
+   "timed_out": true
+  },
+  {
+   "label": "base-repaired",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/repaired-spec:/home/ubuntu/work/out/checks -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-base-repaired -config /home/ubuntu/work/out/repaired-spec/base.cfg  /home/ubuntu/work/out/repaired-spec/base.tla",
+   "exit_code": 124,
+   "duration_s": 180.1,
+   "first_error": "",
+   "states": "14,918,723 states generated",
+   "completed_no_error": false,
+   "timed_out": true
+  },
+  {
+   "label": "chk-R4-ahead-repaired-rerun",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/repaired-spec:/home/ubuntu/work/out/checks -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-chk-R4-ahead-repaired-rerun -config /home/ubuntu/work/out/checks/chk-R4-ahead.cfg  /home/ubuntu/work/out/checks/RepairChecks.tla",
+   "exit_code": 12,
+   "duration_s": 9.6,
+   "first_error": "Error: Invariant CanaryNoAheadEpochAck is violated.",
+   "states": "595965 states generated",
+   "completed_no_error": false,
+   "timed_out": false
+  },
+  {
+   "label": "chk-R4-ahead-baseline-rerun",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/new/spec:/home/ubuntu/work/out/checks -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-chk-R4-ahead-baseline-rerun -config /home/ubuntu/work/out/checks/chk-R4-ahead.cfg  /home/ubuntu/work/out/checks/RepairChecks.tla",
+   "exit_code": 12,
+   "duration_s": 8.6,
+   "first_error": "Error: Invariant CanaryNoAheadEpochAck is violated.",
+   "states": "491876 states generated",
+   "completed_no_error": false,
+   "timed_out": false
+  },
+  {
+   "label": "chk-R1-membehind-old-baseline-rerun",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/new/spec:/home/ubuntu/work/out/checks -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-chk-R1-membehind-old-baseline-rerun -config /home/ubuntu/work/out/checks/chk-R1-membehind-old.cfg  /home/ubuntu/work/out/checks/RepairChecks.tla",
+   "exit_code": 124,
+   "duration_s": 180.1,
+   "first_error": "",
+   "states": "9,003,897 states generated",
+   "completed_no_error": false,
+   "timed_out": true
+  },
+  {
+   "label": "div-R6-truncempty-repaired-final",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/repaired-spec:/home/ubuntu/work/out/checks -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-div-R6-truncempty-repaired-final -config /home/ubuntu/work/out/checks/div-R6-truncempty.cfg  /home/ubuntu/work/out/checks/DivRepaired.tla",
+   "exit_code": 12,
+   "duration_s": 1.0,
+   "first_error": "Error: Invariant CanaryNoTruncFromEmptyLeader is violated.",
+   "states": "1039 states generated",
+   "completed_no_error": false,
+   "timed_out": false
+  },
+  {
+   "label": "div-R6-truncempty-baseline-final",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/new/spec:/home/ubuntu/work/out/checks -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-div-R6-truncempty-baseline-final -config /home/ubuntu/work/out/checks/div-R6-truncempty.cfg  /home/ubuntu/work/out/checks/DivBaseline.tla",
+   "exit_code": 0,
+   "duration_s": 1.5,
+   "first_error": "",
+   "states": "19311 states generated",
+   "completed_no_error": true,
+   "timed_out": false
+  },
+  {
+   "label": "div-R3-snapz-repaired-final",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/repaired-spec:/home/ubuntu/work/out/checks -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-div-R3-snapz-repaired-final -config /home/ubuntu/work/out/checks/div-R3-snapz.cfg  /home/ubuntu/work/out/checks/DivRepaired.tla",
+   "exit_code": 12,
+   "duration_s": 0.9,
+   "first_error": "Error: Invariant CanaryNoSnapZBelowEpochBase is violated.",
+   "states": "796 states generated",
+   "completed_no_error": false,
+   "timed_out": false
+  },
+  {
+   "label": "div-R3-snapz-baseline-final",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/new/spec:/home/ubuntu/work/out/checks -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-div-R3-snapz-baseline-final -config /home/ubuntu/work/out/checks/div-R3-snapz.cfg  /home/ubuntu/work/out/checks/DivBaseline.tla",
+   "exit_code": 0,
+   "duration_s": 1.6,
+   "first_error": "",
+   "states": "19311 states generated",
+   "completed_no_error": true,
+   "timed_out": false
+  },
+  {
+   "label": "div-R3-durable-repaired-final",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/repaired-spec:/home/ubuntu/work/out/checks -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-div-R3-durable-repaired-final -config /home/ubuntu/work/out/checks/div-R3-durable.cfg  /home/ubuntu/work/out/checks/DivRepaired.tla",
+   "exit_code": 12,
+   "duration_s": 1.7,
+   "first_error": "Error: Invariant DurableHistoryConsistent is violated.",
+   "states": "33132 states generated",
+   "completed_no_error": false,
+   "timed_out": false
+  },
+  {
+   "label": "div-R3-durable-baseline-final",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/new/spec:/home/ubuntu/work/out/checks -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-div-R3-durable-baseline-final -config /home/ubuntu/work/out/checks/div-R3-durable.cfg  /home/ubuntu/work/out/checks/DivBaseline.tla",
+   "exit_code": 0,
+   "duration_s": 10.2,
+   "first_error": "",
+   "states": "501151 states generated",
+   "completed_no_error": true,
+   "timed_out": false
+  },
+  {
+   "label": "sim-inv-reported-repaired",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/repaired-spec:/home/ubuntu/work/out/checks -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-sim-inv-reported-repaired -config /home/ubuntu/work/out/checks/chk-inv-reported.cfg -simulate -depth 60 -seed 11 /home/ubuntu/work/out/checks/RepairChecks.tla",
+   "exit_code": 124,
+   "duration_s": 180.0,
+   "first_error": "",
+   "states": "9146907 states checked",
+   "completed_no_error": false,
+   "timed_out": true
+  },
+  {
+   "label": "sim-inv-reported-baseline",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/new/spec:/home/ubuntu/work/out/checks -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-sim-inv-reported-baseline -config /home/ubuntu/work/out/checks/chk-inv-reported.cfg -simulate -depth 60 -seed 11 /home/ubuntu/work/out/checks/RepairChecks.tla",
+   "exit_code": 124,
+   "duration_s": 180.0,
+   "first_error": "",
+   "states": "10030302 states checked",
+   "completed_no_error": false,
+   "timed_out": true
+  },
+  {
+   "label": "orig-canary-snapcommit-baseline",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/new/spec:/home/ubuntu/work/out/checks -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-orig-canary-snapcommit-baseline -config /home/ubuntu/work/new/spec/Update-canary-snapcommit.cfg  /home/ubuntu/work/new/spec/Update.tla",
+   "exit_code": 124,
+   "duration_s": 180.1,
+   "first_error": "",
+   "states": "7,846,035 states generated",
+   "completed_no_error": false,
+   "timed_out": true
+  },
+  {
+   "label": "orig-canary-truncabort-baseline",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/new/spec:/home/ubuntu/work/out/checks -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-orig-canary-truncabort-baseline -config /home/ubuntu/work/new/spec/Update-canary-truncabort.cfg  /home/ubuntu/work/new/spec/Update.tla",
+   "exit_code": 124,
+   "duration_s": 180.1,
+   "first_error": "",
+   "states": "7,714,985 states generated",
+   "completed_no_error": false,
+   "timed_out": true
+  },
+  {
+   "label": "orig-canary-diffabort-baseline",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/new/spec:/home/ubuntu/work/out/checks -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-orig-canary-diffabort-baseline -config /home/ubuntu/work/new/spec/Update-canary-diffabort.cfg  /home/ubuntu/work/new/spec/Update.tla",
+   "exit_code": 1,
+   "duration_s": 39.7,
+   "first_error": "Error: when writing the disk (StatePoolWriter.run):",
+   "states": "149,991 states generated",
+   "completed_no_error": false,
+   "timed_out": false
+  },
+  {
+   "label": "chk-R4-aheadstep-repaired",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/repaired-spec:/home/ubuntu/work/out/checks -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-chk-R4-aheadstep-repaired -config /home/ubuntu/work/out/checks/chk-R4-aheadstep.cfg  /home/ubuntu/work/out/checks/RepairChecks.tla",
+   "exit_code": 124,
+   "duration_s": 180.1,
+   "first_error": "",
+   "states": "9,725,048 states generated",
+   "completed_no_error": false,
+   "timed_out": true
+  },
+  {
+   "label": "chk-R4-aheadstep-baseline",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/new/spec:/home/ubuntu/work/out/checks -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-chk-R4-aheadstep-baseline -config /home/ubuntu/work/out/checks/chk-R4-aheadstep.cfg  /home/ubuntu/work/out/checks/RepairChecks.tla",
+   "exit_code": 13,
+   "duration_s": 5.5,
+   "first_error": "Error: Action property CanaryNoAheadEpochAckStep is violated.",
+   "states": "311916 states generated",
+   "completed_no_error": false,
+   "timed_out": false
+  }
+ ],
+ "repaired_spec_diff": "out/repaired-spec.diff",
+ "process_deviations": [
+  "Two TLC processes briefly overlapped twice (~0.5-2 min, 8 workers) while runs were being cancelled; affected records rerun as *-final.",
+  "Shared disk filled up mid-campaign: chk-R4-ahead-* (first), chk-R1-membehind-old-baseline (first), orig-canary-diffabort-baseline failed with I/O errors; the first two were rerun."
+ ]
+}

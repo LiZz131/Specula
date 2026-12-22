@@ -1,0 +1,1477 @@
+{
+ "task": "ZooKeeper old->new update conformance pilot (Learner.shutdown fullyShutDown on SNAP)",
+ "source_diff": [
+  "ZooKeeperServer.java:804-807 shutdown(true) on non-running server clears zkDb",
+  "Learner.java:862-864 zk.shutdown(syncMode==SNAP)",
+  "QuorumPeerMainTest.testDiffSyncAfterSnap (test only)"
+ ],
+ "verdict_summary": "New spec models the intended fullyShutDown/clear semantics correctly (SNAP-window exit clears memDb, reload from disk) but misses a side effect of the same change: the follower SyncRequestProcessor is no longer drained. Two sync-decision fidelity errors (R2,R3) and one old-control error (R4) were also repaired.",
+ "differences": [
+  {
+   "id": "R1",
+   "severity": "high (update-relevant)",
+   "action": "LearnerShutdown (running-server branch)",
+   "kind": "source-backed behavioral error; model omitted an implementation defect",
+   "spec_claim": "Running server: SyncRequestProcessor.shutdown drains and flushes before the zkDb branch; flushed queued records become durable atomically and fastForward covers them.",
+   "source_fact": "New Learner.shutdown calls zk.shutdown(boolean) (Learner.java:864). FollowerZooKeeperServer/LearnerZooKeeperServer override only shutdown() (LearnerZooKeeperServer.java:155-173, the only caller of syncProcessor.shutdown()); shutdown(boolean) is not overridden, so ZooKeeperServer.shutdown(boolean) (ZooKeeperServer.java:803-855) runs: firstProcessor chain (FollowerRequestProcessor->CommitProcessor->Final, FollowerZooKeeperServer.java:70-77) is stopped, fastForwardDataBase runs, the SyncRequestProcessor is neither drained nor stopped (thread keeps running, SyncRequestProcessor.java:156-220). In the OLD code zk.shutdown() reached LearnerZooKeeperServer.shutdown(): super.shutdown() (fast-forward) first, then syncProcessor.shutdown() drain.",
+   "repair": "Updated branch: no drain; durable unchanged; queue kept (logRequest-atomic records appended to syncQueued, logPos:=Len(prepared)); later flush by unguarded FlushTxnLog or loss on Crash. memDb fast-forwards over durable as of the exit (both versions). Old-control (UpdateFullShutdownOnSnap=FALSE) keeps the drain but after the fast-forward. GracefulShutdown comment corrected (no behavior change).",
+   "evidence_runs": [
+    "probe-R1-baseline-ExitMadeDurable",
+    "probe-R1-repaired-ExitLeftQueued",
+    "probe-R1-repaired-ExitMadeDurable",
+    "probe-R1-repaired-consequence",
+    "probe-R1-baseline-consequence",
+    "rep-Update-hunt-snap-steered",
+    "rep-Update-hunt-snap-only-steered",
+    "rep-Update-hunt-mc1-deterministic"
+   ]
+  },
+  {
+   "id": "R2",
+   "severity": "medium",
+   "action": "LearnerSyncSnapshot (+ChooseSyncMode, new var syncSnapBase)",
+   "kind": "source-backed behavioral error",
+   "spec_claim": "For SNAP the NEWLEADER snapshot zxid is at least the leader's epoch base (syncCut[leader]).",
+   "source_fact": "SNAP zxid = leader dataTree lastProcessedZxid at send time (LearnerHandler.java:563 -> Learner.java:583). It becomes the epoch base only in startZkServer (Leader.java:1531), after waitForNewLeaderAck; before that it is the loaded zxid (Leader.java:593; ZooKeeperServer.java:499-503). FileTxnSnapLog.restore replays log records above the snapshot zxid (FileTxnSnapLog.java:243-303).",
+   "repair": "ChooseSyncMode records syncSnapBase[f] = syncCut[l] iff SNAP and leader started (phase BROADCAST proxy, LeaderServerStarted), else 0; LearnerSyncSnapshot uses MaxNat(LastOf(memDb[f]), syncSnapBase[f]). Baseline model erased durable divergent records (e.g. durable <<1,2>> -> <<>>) that the code would keep and replay.",
+   "evidence_runs": [
+    "probe-D1-baseline-sim",
+    "probe-D1-repaired-retain-witness",
+    "probe-D1-repaired-nohidden-sim"
+   ]
+  },
+  {
+   "id": "R3",
+   "severity": "low-medium",
+   "action": "ChooseSyncMode (TRUNC guard)",
+   "kind": "source-backed behavioral error (missing behavior)",
+   "spec_claim": "An empty committed log uses the new-epoch lastProcessedZxid, so TRUNC is impossible (guard memDb[l] # <<>>).",
+   "source_fact": "With an empty committedLog, min=max=lastProcessedZxid (LearnerHandler.java:802-815); before startZkServer that is the loaded zxid (0 for an empty leader), so a peer with pl>0 (non-new-epoch) gets TRUNC(0) (LearnerHandler.java:836-845).",
+   "repair": "TRUNC guard: pl > cut /\\ (memDb[l] # <<>> \\/ ~LeaderServerStarted(l)).",
+   "evidence_runs": [
+    "probe-D2-repaired-truncempty-witness"
+   ]
+  },
+  {
+   "id": "R4",
+   "severity": "low (exact-old control only; no effect when UpdateFullShutdownOnSnap=TRUE)",
+   "action": "LearnerShutdown (memDb/memInit when syncMode=SNAP, stage MODE)",
+   "kind": "source-backed behavioral error in the old-control branch",
+   "spec_claim": "Old early return keeps the image.",
+   "source_fact": "Stage MODE (setSyncMode(SNAP) done, snapshot not fully read) can only be left by an exception inside ZKDatabase.deserializeSnapshot, whose first statement is clear() (ZKDatabase.java:618-622; Learner.java:566-570), so tree is empty and initialized=false.",
+   "repair": "memDb:=<<>>, memInit:=FALSE for SNAP/MODE exits regardless of the constant.",
+   "evidence_runs": []
+  }
+ ],
+ "invariant_issues": [
+  {
+   "id": "I1",
+   "property": "ReportedHistoryDurable (Update.tla)",
+   "status": "violated by repaired spec (R1); not by baseline within bounds",
+   "note": "A serving follower applies a txn not yet flushed by its own SyncRequestProcessor, exits (no drain in new code), goes LOOKING and reports the txn in election/ACKEPOCH while it is not on disk. Faithful reproduction of a probable new-code defect (leaked, undrained follower SyncRequestProcessor). Needs a decision: keep as defect witness or refine the property (later stage)."
+  },
+  {
+   "id": "I2",
+   "property": "DurableHistoryConsistent",
+   "status": "violated in both baseline and repaired (Update-continue-mc1-consequence)",
+   "note": "Pre-existing MC-1 TRUNC in-memory-commit exit window; unaffected by the update and by repairs."
+  },
+  {
+   "id": "I3",
+   "property": "ReportedHistoryDurable under old control",
+   "status": "violated in both (Update-hunt-snap-steered-oldcontrol)",
+   "note": "Expected differential control showing the pre-update SNAP-window problem."
+  },
+  {
+   "id": "I4",
+   "property": "TypeOK / MCTypeOK",
+   "status": "not edited",
+   "note": "New variable syncSnapBase is unconstrained by TypeOK (should be in [Server -> TxnOrNone]); add in invariant stage."
+  },
+  {
+   "id": "I5",
+   "property": "DurableHistoryConsistent with R2",
+   "status": "not observed in bounded runs",
+   "note": "After R2 a forced SNAP (forceSnapSync, test-only) from an unstarted leader keeps a divergent durable suffix that restart replays; with more txns this may violate DurableHistoryConsistent. If confirmed it reflects code behavior under forceSnapSync; decide whether SNAP admissibility should be narrowed."
+  },
+  {
+   "id": "I6",
+   "property": "ReportedHistoryDurable/ReportingPhase",
+   "status": "semantic note",
+   "note": "LastZxid is LastOf(memDb); the code reports lastProcessedZxid which can be an epoch-base zxid without a txn (after SNAP/startZkServer). Model cannot express isPeerNewEpochZxid paths."
+  }
+ ],
+ "runs": [
+  {
+   "label": "new-canary-snapabort",
+   "spec_dir": "new/spec",
+   "module": "Update",
+   "cfg": "Update-canary-snapabort.cfg",
+   "extra_args": "",
+   "exit_code": 12,
+   "outcome": "violation",
+   "violated": "CanaryNoSnapAbort",
+   "duration_s": 1.73,
+   "log": "out/runs/new-canary-snapabort.log",
+   "command": "cd new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-canary-snapabort.cfg Update"
+  },
+  {
+   "label": "new-base",
+   "spec_dir": "new/spec",
+   "module": "base",
+   "cfg": "base.cfg",
+   "extra_args": "",
+   "exit_code": 124,
+   "outcome": "timeout_180s(incomplete,no_violation_found)",
+   "violated": null,
+   "duration_s": 180.11,
+   "log": "out/runs/new-base.log",
+   "command": "cd new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config base.cfg base"
+  },
+  {
+   "label": "new-canary-reload",
+   "spec_dir": "new/spec",
+   "module": "Update",
+   "cfg": "Update-canary-reload.cfg",
+   "extra_args": "",
+   "exit_code": 12,
+   "outcome": "violation",
+   "violated": "CanaryNoReloadAfterClear",
+   "duration_s": 2.05,
+   "log": "out/runs/new-canary-reload.log",
+   "command": "cd new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-canary-reload.cfg Update"
+  },
+  {
+   "label": "probe-D1-baseline",
+   "spec_dir": "/home/ubuntu/work/out/checks/baseline",
+   "module": "ProbeD1",
+   "cfg": "ProbeD1.cfg",
+   "extra_args": "",
+   "exit_code": 124,
+   "outcome": "timeout_180s(incomplete,no_violation_found)",
+   "violated": null,
+   "duration_s": 180.07,
+   "log": "out/runs/probe-D1-baseline.log",
+   "command": "cd /home/ubuntu/work/out/checks/baseline && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config ProbeD1.cfg ProbeD1"
+  },
+  {
+   "label": "probe-D1-baseline-sim",
+   "spec_dir": "/home/ubuntu/work/out/checks/baseline",
+   "module": "ProbeD1",
+   "cfg": "ProbeD1.cfg",
+   "extra_args": "-simulate num=2000000 -depth 80 -seed 1",
+   "exit_code": 13,
+   "outcome": "violation",
+   "violated": "NoHiddenReplay",
+   "duration_s": 1.5,
+   "log": "out/runs/probe-D1-baseline-sim.log",
+   "command": "cd /home/ubuntu/work/out/checks/baseline && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config ProbeD1.cfg -simulate num=2000000 -depth 80 -seed 1 ProbeD1"
+  },
+  {
+   "label": "rep-canary-snapabort",
+   "spec_dir": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-canary-snapabort.cfg",
+   "extra_args": "",
+   "exit_code": 12,
+   "outcome": "violation",
+   "violated": "CanaryNoSnapAbort",
+   "duration_s": 1.98,
+   "log": "out/runs/rep-canary-snapabort.log",
+   "command": "cd out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-canary-snapabort.cfg Update"
+  },
+  {
+   "label": "rep-canary-reload",
+   "spec_dir": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-canary-reload.cfg",
+   "extra_args": "",
+   "exit_code": 12,
+   "outcome": "violation",
+   "violated": "CanaryNoReloadAfterClear",
+   "duration_s": 2.91,
+   "log": "out/runs/rep-canary-reload.log",
+   "command": "cd out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-canary-reload.cfg Update"
+  },
+  {
+   "label": "rep-continue-mc1",
+   "spec_dir": "out/repaired-spec",
+   "module": "UpdateContinueMC1",
+   "cfg": "Update-continue-mc1-consequence.cfg",
+   "extra_args": "",
+   "exit_code": 12,
+   "outcome": "violation",
+   "violated": "DurableHistoryConsistent",
+   "duration_s": 5.31,
+   "log": "out/runs/rep-continue-mc1.log",
+   "command": "cd out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-continue-mc1-consequence.cfg UpdateContinueMC1"
+  },
+  {
+   "label": "new-continue-mc1",
+   "spec_dir": "new/spec",
+   "module": "UpdateContinueMC1",
+   "cfg": "Update-continue-mc1-consequence.cfg",
+   "extra_args": "",
+   "exit_code": 12,
+   "outcome": "violation",
+   "violated": "DurableHistoryConsistent",
+   "duration_s": 5.46,
+   "log": "out/runs/new-continue-mc1.log",
+   "command": "cd new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-continue-mc1-consequence.cfg UpdateContinueMC1"
+  },
+  {
+   "label": "probe-D2-repaired-truncempty-witness",
+   "spec_dir": "/home/ubuntu/work/out/checks/repaired",
+   "module": "ProbeD1",
+   "cfg": "P-NoTruncEmpty.cfg",
+   "extra_args": "-simulate num=2000000 -depth 80 -seed 1",
+   "exit_code": 13,
+   "outcome": "violation",
+   "violated": "NoTruncEmpty",
+   "duration_s": 1.47,
+   "log": "out/runs/probe-D2-repaired-truncempty-witness.log",
+   "command": "cd /home/ubuntu/work/out/checks/repaired && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config P-NoTruncEmpty.cfg -simulate num=2000000 -depth 80 -seed 1 ProbeD1"
+  },
+  {
+   "label": "probe-D1-repaired-retain-witness",
+   "spec_dir": "/home/ubuntu/work/out/checks/repaired",
+   "module": "ProbeD1",
+   "cfg": "P-NoRetainWitness-snaponly.cfg",
+   "extra_args": "-simulate num=2000000 -depth 80 -seed 1",
+   "exit_code": 13,
+   "outcome": "violation",
+   "violated": "NoRetainWitness",
+   "duration_s": 1.66,
+   "log": "out/runs/probe-D1-repaired-retain-witness.log",
+   "command": "cd /home/ubuntu/work/out/checks/repaired && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config P-NoRetainWitness-snaponly.cfg -simulate num=2000000 -depth 80 -seed 1 ProbeD1"
+  },
+  {
+   "label": "probe-D1-repaired-nohidden-sim",
+   "spec_dir": "/home/ubuntu/work/out/checks/repaired",
+   "module": "ProbeD1",
+   "cfg": "P-NoHiddenReplay.cfg",
+   "extra_args": "-simulate num=3000000 -depth 80 -seed 1",
+   "exit_code": 124,
+   "outcome": "timeout_180s(incomplete,no_violation_found)",
+   "violated": null,
+   "duration_s": 180.09,
+   "log": "out/runs/probe-D1-repaired-nohidden-sim.log",
+   "command": "cd /home/ubuntu/work/out/checks/repaired && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config P-NoHiddenReplay.cfg -simulate num=3000000 -depth 80 -seed 1 ProbeD1"
+  },
+  {
+   "label": "new-update-full",
+   "spec_dir": "new/spec",
+   "module": "Update",
+   "cfg": "Update-full.cfg",
+   "extra_args": "",
+   "exit_code": 124,
+   "outcome": "timeout_180s(incomplete,no_violation_found)",
+   "violated": null,
+   "duration_s": 180.09,
+   "log": "out/runs/new-update-full.log",
+   "command": "cd new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-full.cfg Update"
+  },
+  {
+   "label": "rep-update-full",
+   "spec_dir": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-full.cfg",
+   "extra_args": "",
+   "exit_code": 124,
+   "outcome": "timeout_180s(incomplete,no_violation_found)",
+   "violated": null,
+   "duration_s": 180.1,
+   "log": "out/runs/rep-update-full.log",
+   "command": "cd out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-full.cfg Update"
+  },
+  {
+   "label": "probe-R1-baseline-NoAtomicDrain",
+   "spec_dir": "/home/ubuntu/work/out/checks/baseline",
+   "module": "ProbeR1",
+   "cfg": "R1-NoAtomicDrain.cfg",
+   "extra_args": "-simulate num=3000000 -depth 100 -seed 7",
+   "exit_code": 124,
+   "outcome": "timeout_180s(incomplete,no_violation_found)",
+   "violated": null,
+   "duration_s": 180.03,
+   "log": "out/runs/probe-R1-baseline-NoAtomicDrain.log",
+   "command": "cd /home/ubuntu/work/out/checks/baseline && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config R1-NoAtomicDrain.cfg -simulate num=3000000 -depth 100 -seed 7 ProbeR1"
+  },
+  {
+   "label": "probe-R1-repaired-NoAtomicDrain",
+   "spec_dir": "/home/ubuntu/work/out/checks/repaired",
+   "module": "ProbeR1",
+   "cfg": "R1-NoAtomicDrain.cfg",
+   "extra_args": "-simulate num=3000000 -depth 100 -seed 7",
+   "exit_code": 124,
+   "outcome": "timeout_180s(incomplete,no_violation_found)",
+   "violated": null,
+   "duration_s": 180.03,
+   "log": "out/runs/probe-R1-repaired-NoAtomicDrain.log",
+   "command": "cd /home/ubuntu/work/out/checks/repaired && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config R1-NoAtomicDrain.cfg -simulate num=3000000 -depth 100 -seed 7 ProbeR1"
+  },
+  {
+   "label": "probe-R1-baseline-ExitLeftQueued",
+   "spec_dir": "/home/ubuntu/work/out/checks/baseline",
+   "module": "R1Init",
+   "cfg": "R1-ExitLeftQueued.cfg",
+   "extra_args": "-depth 3",
+   "exit_code": 124,
+   "outcome": "timeout_180s(incomplete,no_violation_found)",
+   "violated": null,
+   "duration_s": 180.07,
+   "log": "out/runs/probe-R1-baseline-ExitLeftQueued.log",
+   "command": "cd /home/ubuntu/work/out/checks/baseline && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config R1-ExitLeftQueued.cfg -depth 3 R1Init"
+  },
+  {
+   "label": "probe-R1-baseline-ExitMadeDurable",
+   "spec_dir": "/home/ubuntu/work/out/checks/baseline",
+   "module": "R1Init",
+   "cfg": "R1-ExitMadeDurable.cfg",
+   "extra_args": "-depth 3",
+   "exit_code": 12,
+   "outcome": "violation",
+   "violated": "ExitMadeDurable",
+   "duration_s": 0.69,
+   "log": "out/runs/probe-R1-baseline-ExitMadeDurable.log",
+   "command": "cd /home/ubuntu/work/out/checks/baseline && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config R1-ExitMadeDurable.cfg -depth 3 R1Init"
+  },
+  {
+   "label": "probe-R1-repaired-ExitLeftQueued",
+   "spec_dir": "/home/ubuntu/work/out/checks/repaired",
+   "module": "R1Init",
+   "cfg": "R1-ExitLeftQueued.cfg",
+   "extra_args": "-depth 3",
+   "exit_code": 12,
+   "outcome": "violation",
+   "violated": "ExitLeftQueued",
+   "duration_s": 0.76,
+   "log": "out/runs/probe-R1-repaired-ExitLeftQueued.log",
+   "command": "cd /home/ubuntu/work/out/checks/repaired && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config R1-ExitLeftQueued.cfg -depth 3 R1Init"
+  },
+  {
+   "label": "probe-R1-repaired-ExitMadeDurable",
+   "spec_dir": "/home/ubuntu/work/out/checks/repaired",
+   "module": "R1Init",
+   "cfg": "R1-ExitMadeDurable.cfg",
+   "extra_args": "-depth 3",
+   "exit_code": 12,
+   "outcome": "violation",
+   "violated": "ExitMadeDurable",
+   "duration_s": 0.8,
+   "log": "out/runs/probe-R1-repaired-ExitMadeDurable.log",
+   "command": "cd /home/ubuntu/work/out/checks/repaired && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config R1-ExitMadeDurable.cfg -depth 3 R1Init"
+  },
+  {
+   "label": "probe-R1-repaired-consequence",
+   "spec_dir": "/home/ubuntu/work/out/checks/repaired",
+   "module": "R1Init",
+   "cfg": "R1-consequence.cfg",
+   "extra_args": "",
+   "exit_code": 12,
+   "outcome": "violation",
+   "violated": "ReportedHistoryDurable",
+   "duration_s": 2.79,
+   "log": "out/runs/probe-R1-repaired-consequence.log",
+   "command": "cd /home/ubuntu/work/out/checks/repaired && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config R1-consequence.cfg R1Init"
+  },
+  {
+   "label": "probe-R1-baseline-consequence",
+   "spec_dir": "/home/ubuntu/work/out/checks/baseline",
+   "module": "R1Init",
+   "cfg": "R1-consequence.cfg",
+   "extra_args": "",
+   "exit_code": 124,
+   "outcome": "timeout_180s(incomplete,no_violation_found)",
+   "violated": null,
+   "duration_s": 180.07,
+   "log": "out/runs/probe-R1-baseline-consequence.log",
+   "command": "cd /home/ubuntu/work/out/checks/baseline && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config R1-consequence.cfg R1Init"
+  },
+  {
+   "label": "rep-MC-election-hunt",
+   "spec_dir": "out/repaired-spec",
+   "module": "MC",
+   "cfg": "MC-election-hunt.cfg",
+   "extra_args": "",
+   "exit_code": 12,
+   "outcome": "violation",
+   "violated": "NeverElection",
+   "duration_s": 0.88,
+   "log": "out/runs/rep-MC-election-hunt.log",
+   "command": "cd out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config MC-election-hunt.cfg MC"
+  },
+  {
+   "label": "new-MC-recovery-hunt",
+   "spec_dir": "new/spec",
+   "module": "MC",
+   "cfg": "MC-recovery-hunt.cfg",
+   "extra_args": "",
+   "exit_code": 12,
+   "outcome": "violation",
+   "violated": "NeverRestart",
+   "duration_s": 0.9,
+   "log": "out/runs/new-MC-recovery-hunt.log",
+   "command": "cd new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config MC-recovery-hunt.cfg MC"
+  },
+  {
+   "label": "new-MC-election-hunt",
+   "spec_dir": "new/spec",
+   "module": "MC",
+   "cfg": "MC-election-hunt.cfg",
+   "extra_args": "",
+   "exit_code": 12,
+   "outcome": "violation",
+   "violated": "NeverElection",
+   "duration_s": 0.9,
+   "log": "out/runs/new-MC-election-hunt.log",
+   "command": "cd new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config MC-election-hunt.cfg MC"
+  },
+  {
+   "label": "rep-MC-recovery-hunt",
+   "spec_dir": "out/repaired-spec",
+   "module": "MC",
+   "cfg": "MC-recovery-hunt.cfg",
+   "extra_args": "",
+   "exit_code": 12,
+   "outcome": "violation",
+   "violated": "NeverRestart",
+   "duration_s": 0.9,
+   "log": "out/runs/rep-MC-recovery-hunt.log",
+   "command": "cd out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config MC-recovery-hunt.cfg MC"
+  },
+  {
+   "label": "new-MC-sync-hunt",
+   "spec_dir": "new/spec",
+   "module": "MC",
+   "cfg": "MC-sync-hunt.cfg",
+   "extra_args": "",
+   "exit_code": 12,
+   "outcome": "violation",
+   "violated": "NeverCompleteSync",
+   "duration_s": 10.48,
+   "log": "out/runs/new-MC-sync-hunt.log",
+   "command": "cd new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config MC-sync-hunt.cfg MC"
+  },
+  {
+   "label": "new-MC-snapshot-hunt",
+   "spec_dir": "new/spec",
+   "module": "MC",
+   "cfg": "MC-snapshot-hunt.cfg",
+   "extra_args": "",
+   "exit_code": 12,
+   "outcome": "violation",
+   "violated": "NeverSnapshot",
+   "duration_s": 10.83,
+   "log": "out/runs/new-MC-snapshot-hunt.log",
+   "command": "cd new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config MC-snapshot-hunt.cfg MC"
+  },
+  {
+   "label": "rep-MC-snapshot-hunt",
+   "spec_dir": "out/repaired-spec",
+   "module": "MC",
+   "cfg": "MC-snapshot-hunt.cfg",
+   "extra_args": "",
+   "exit_code": 12,
+   "outcome": "violation",
+   "violated": "NeverSnapshot",
+   "duration_s": 11.61,
+   "log": "out/runs/rep-MC-snapshot-hunt.log",
+   "command": "cd out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config MC-snapshot-hunt.cfg MC"
+  },
+  {
+   "label": "rep-MC-sync-hunt",
+   "spec_dir": "out/repaired-spec",
+   "module": "MC",
+   "cfg": "MC-sync-hunt.cfg",
+   "extra_args": "",
+   "exit_code": 12,
+   "outcome": "violation",
+   "violated": "NeverCompleteSync",
+   "duration_s": 11.87,
+   "log": "out/runs/rep-MC-sync-hunt.log",
+   "command": "cd out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config MC-sync-hunt.cfg MC"
+  },
+  {
+   "label": "rep-Update-canary-diffwindow-steered2",
+   "spec_dir": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-canary-diffwindow-steered2.cfg",
+   "extra_args": "",
+   "exit_code": 12,
+   "outcome": "violation",
+   "violated": "NeverDiffAbortAfterNewLeader",
+   "duration_s": 94.17,
+   "log": "out/runs/rep-Update-canary-diffwindow-steered2.log",
+   "command": "cd out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-canary-diffwindow-steered2.cfg Update"
+  },
+  {
+   "label": "new-MC-commit-hunt",
+   "spec_dir": "new/spec",
+   "module": "MC",
+   "cfg": "MC-commit-hunt.cfg",
+   "extra_args": "",
+   "exit_code": 12,
+   "outcome": "violation",
+   "violated": "NeverCommit",
+   "duration_s": 107.38,
+   "log": "out/runs/new-MC-commit-hunt.log",
+   "command": "cd new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config MC-commit-hunt.cfg MC"
+  },
+  {
+   "label": "new-Update-canary-reload",
+   "spec_dir": "new/spec",
+   "module": "Update",
+   "cfg": "Update-canary-reload.cfg",
+   "extra_args": "",
+   "exit_code": 12,
+   "outcome": "violation",
+   "violated": "CanaryNoReloadAfterClear",
+   "duration_s": 2.38,
+   "log": "out/runs/new-Update-canary-reload.log",
+   "command": "cd new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-canary-reload.cfg Update"
+  },
+  {
+   "label": "rep-Update-canary-reload",
+   "spec_dir": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-canary-reload.cfg",
+   "extra_args": "",
+   "exit_code": 12,
+   "outcome": "violation",
+   "violated": "CanaryNoReloadAfterClear",
+   "duration_s": 2.33,
+   "log": "out/runs/rep-Update-canary-reload.log",
+   "command": "cd out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-canary-reload.cfg Update"
+  },
+  {
+   "label": "rep-MC-commit-hunt",
+   "spec_dir": "out/repaired-spec",
+   "module": "MC",
+   "cfg": "MC-commit-hunt.cfg",
+   "extra_args": "",
+   "exit_code": 12,
+   "outcome": "violation",
+   "violated": "NeverCommit",
+   "duration_s": 110.26,
+   "log": "out/runs/rep-MC-commit-hunt.log",
+   "command": "cd out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config MC-commit-hunt.cfg MC"
+  },
+  {
+   "label": "new-Update-canary-snapabort",
+   "spec_dir": "new/spec",
+   "module": "Update",
+   "cfg": "Update-canary-snapabort.cfg",
+   "extra_args": "",
+   "exit_code": 12,
+   "outcome": "violation",
+   "violated": "CanaryNoSnapAbort",
+   "duration_s": 1.71,
+   "log": "out/runs/new-Update-canary-snapabort.log",
+   "command": "cd new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-canary-snapabort.cfg Update"
+  },
+  {
+   "label": "rep-Update-canary-snapabort",
+   "spec_dir": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-canary-snapabort.cfg",
+   "extra_args": "",
+   "exit_code": 12,
+   "outcome": "violation",
+   "violated": "CanaryNoSnapAbort",
+   "duration_s": 2.04,
+   "log": "out/runs/rep-Update-canary-snapabort.log",
+   "command": "cd out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-canary-snapabort.cfg Update"
+  },
+  {
+   "label": "new-Update-canary-diffwindow-steered2",
+   "spec_dir": "new/spec",
+   "module": "Update",
+   "cfg": "Update-canary-diffwindow-steered2.cfg",
+   "extra_args": "",
+   "exit_code": 12,
+   "outcome": "violation",
+   "violated": "NeverDiffAbortAfterNewLeader",
+   "duration_s": 99.38,
+   "log": "out/runs/new-Update-canary-diffwindow-steered2.log",
+   "command": "cd new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-canary-diffwindow-steered2.cfg Update"
+  },
+  {
+   "label": "new-Update-canary-snaponly-steered-reload",
+   "spec_dir": "new/spec",
+   "module": "Update",
+   "cfg": "Update-canary-snaponly-steered-reload.cfg",
+   "extra_args": "",
+   "exit_code": 12,
+   "outcome": "violation",
+   "violated": "NeverReloadAfterClear",
+   "duration_s": 1.3,
+   "log": "out/runs/new-Update-canary-snaponly-steered-reload.log",
+   "command": "cd new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-canary-snaponly-steered-reload.cfg Update"
+  },
+  {
+   "label": "rep-Update-canary-snaponly-steered-reload",
+   "spec_dir": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-canary-snaponly-steered-reload.cfg",
+   "extra_args": "",
+   "exit_code": 12,
+   "outcome": "violation",
+   "violated": "NeverReloadAfterClear",
+   "duration_s": 1.36,
+   "log": "out/runs/rep-Update-canary-snaponly-steered-reload.log",
+   "command": "cd out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-canary-snaponly-steered-reload.cfg Update"
+  },
+  {
+   "label": "new-Update-canary-snaponly-steered-snapcommit",
+   "spec_dir": "new/spec",
+   "module": "Update",
+   "cfg": "Update-canary-snaponly-steered-snapcommit.cfg",
+   "extra_args": "",
+   "exit_code": 12,
+   "outcome": "violation",
+   "violated": "NeverInMemorySyncCommitSnap",
+   "duration_s": 7.9,
+   "log": "out/runs/new-Update-canary-snaponly-steered-snapcommit.log",
+   "command": "cd new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-canary-snaponly-steered-snapcommit.cfg Update"
+  },
+  {
+   "label": "rep-Update-canary-snaponly-steered-snapcommit",
+   "spec_dir": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-canary-snaponly-steered-snapcommit.cfg",
+   "extra_args": "",
+   "exit_code": 12,
+   "outcome": "violation",
+   "violated": "NeverInMemorySyncCommitSnap",
+   "duration_s": 7.89,
+   "log": "out/runs/rep-Update-canary-snaponly-steered-snapcommit.log",
+   "command": "cd out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-canary-snaponly-steered-snapcommit.cfg Update"
+  },
+  {
+   "label": "new-MC-apply-hunt",
+   "spec_dir": "new/spec",
+   "module": "MC",
+   "cfg": "MC-apply-hunt.cfg",
+   "extra_args": "",
+   "exit_code": 12,
+   "outcome": "violation",
+   "violated": "NeverApply",
+   "duration_s": 132.55,
+   "log": "out/runs/new-MC-apply-hunt.log",
+   "command": "cd new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config MC-apply-hunt.cfg MC"
+  },
+  {
+   "label": "rep-MC-apply-hunt",
+   "spec_dir": "out/repaired-spec",
+   "module": "MC",
+   "cfg": "MC-apply-hunt.cfg",
+   "extra_args": "",
+   "exit_code": 12,
+   "outcome": "violation",
+   "violated": "NeverApply",
+   "duration_s": 146.68,
+   "log": "out/runs/rep-MC-apply-hunt.log",
+   "command": "cd out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config MC-apply-hunt.cfg MC"
+  },
+  {
+   "label": "new-Update-canary-diffabort",
+   "spec_dir": "new/spec",
+   "module": "Update",
+   "cfg": "Update-canary-diffabort.cfg",
+   "extra_args": "",
+   "exit_code": 12,
+   "outcome": "violation",
+   "violated": "NeverDiffAbortAfterNewLeader",
+   "duration_s": 157.68,
+   "log": "out/runs/new-Update-canary-diffabort.log",
+   "command": "cd new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-canary-diffabort.cfg Update"
+  },
+  {
+   "label": "rep-Update-canary-diffabort",
+   "spec_dir": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-canary-diffabort.cfg",
+   "extra_args": "",
+   "exit_code": 124,
+   "outcome": "timeout_180s(incomplete,no_violation_found)",
+   "violated": null,
+   "duration_s": 180.1,
+   "log": "out/runs/rep-Update-canary-diffabort.log",
+   "command": "cd out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-canary-diffabort.cfg Update"
+  },
+  {
+   "label": "new-Update-canary-snapcommit",
+   "spec_dir": "new/spec",
+   "module": "Update",
+   "cfg": "Update-canary-snapcommit.cfg",
+   "extra_args": "",
+   "exit_code": 124,
+   "outcome": "timeout_180s(incomplete,no_violation_found)",
+   "violated": null,
+   "duration_s": 180.09,
+   "log": "out/runs/new-Update-canary-snapcommit.log",
+   "command": "cd new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-canary-snapcommit.cfg Update"
+  },
+  {
+   "label": "rep-Update-canary-snapcommit",
+   "spec_dir": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-canary-snapcommit.cfg",
+   "extra_args": "",
+   "exit_code": 124,
+   "outcome": "timeout_180s(incomplete,no_violation_found)",
+   "violated": null,
+   "duration_s": 180.11,
+   "log": "out/runs/rep-Update-canary-snapcommit.log",
+   "command": "cd out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-canary-snapcommit.cfg Update"
+  },
+  {
+   "label": "new-Update-canary-trunc-steered2",
+   "spec_dir": "new/spec",
+   "module": "Update",
+   "cfg": "Update-canary-trunc-steered2.cfg",
+   "extra_args": "",
+   "exit_code": 124,
+   "outcome": "timeout_180s(incomplete,no_violation_found)",
+   "violated": null,
+   "duration_s": 180.11,
+   "log": "out/runs/new-Update-canary-trunc-steered2.log",
+   "command": "cd new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-canary-trunc-steered2.cfg Update"
+  },
+  {
+   "label": "rep-Update-canary-trunc-steered2",
+   "spec_dir": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-canary-trunc-steered2.cfg",
+   "extra_args": "",
+   "exit_code": 124,
+   "outcome": "timeout_180s(incomplete,no_violation_found)",
+   "violated": null,
+   "duration_s": 180.12,
+   "log": "out/runs/rep-Update-canary-trunc-steered2.log",
+   "command": "cd out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-canary-trunc-steered2.cfg Update"
+  },
+  {
+   "label": "new-Update-canary-truncabort",
+   "spec_dir": "new/spec",
+   "module": "Update",
+   "cfg": "Update-canary-truncabort.cfg",
+   "extra_args": "",
+   "exit_code": 124,
+   "outcome": "timeout_180s(incomplete,no_violation_found)",
+   "violated": null,
+   "duration_s": 180.11,
+   "log": "out/runs/new-Update-canary-truncabort.log",
+   "command": "cd new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-canary-truncabort.cfg Update"
+  },
+  {
+   "label": "rep-Update-canary-truncabort",
+   "spec_dir": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-canary-truncabort.cfg",
+   "extra_args": "",
+   "exit_code": 124,
+   "outcome": "timeout_180s(incomplete,no_violation_found)",
+   "violated": null,
+   "duration_s": 180.09,
+   "log": "out/runs/rep-Update-canary-truncabort.log",
+   "command": "cd out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-canary-truncabort.cfg Update"
+  },
+  {
+   "label": "new-Update-hunt-diffwindow-steered",
+   "spec_dir": "new/spec",
+   "module": "Update",
+   "cfg": "Update-hunt-diffwindow-steered.cfg",
+   "extra_args": "",
+   "exit_code": 124,
+   "outcome": "timeout_180s(incomplete,no_violation_found)",
+   "violated": null,
+   "duration_s": 180.15,
+   "log": "out/runs/new-Update-hunt-diffwindow-steered.log",
+   "command": "cd new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-hunt-diffwindow-steered.cfg Update"
+  },
+  {
+   "label": "rep-Update-hunt-diffwindow-steered",
+   "spec_dir": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-hunt-diffwindow-steered.cfg",
+   "extra_args": "",
+   "exit_code": 124,
+   "outcome": "timeout_180s(incomplete,no_violation_found)",
+   "violated": null,
+   "duration_s": 180.06,
+   "log": "out/runs/rep-Update-hunt-diffwindow-steered.log",
+   "command": "cd out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-hunt-diffwindow-steered.cfg Update"
+  },
+  {
+   "label": "rep-Update-hunt-mc1-deterministic",
+   "spec_dir": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-hunt-mc1-deterministic.cfg",
+   "extra_args": "",
+   "exit_code": 12,
+   "outcome": "violation",
+   "violated": "ReportedHistoryDurable",
+   "duration_s": 87.32,
+   "log": "out/runs/rep-Update-hunt-mc1-deterministic.log",
+   "command": "cd out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-hunt-mc1-deterministic.cfg Update"
+  },
+  {
+   "label": "new-Update-hunt-diffwindow-steered2",
+   "spec_dir": "new/spec",
+   "module": "Update",
+   "cfg": "Update-hunt-diffwindow-steered2.cfg",
+   "extra_args": "",
+   "exit_code": 124,
+   "outcome": "timeout_180s(incomplete,no_violation_found)",
+   "violated": null,
+   "duration_s": 180.11,
+   "log": "out/runs/new-Update-hunt-diffwindow-steered2.log",
+   "command": "cd new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-hunt-diffwindow-steered2.cfg Update"
+  },
+  {
+   "label": "rep-Update-hunt-diffwindow-steered2",
+   "spec_dir": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-hunt-diffwindow-steered2.cfg",
+   "extra_args": "",
+   "exit_code": 124,
+   "outcome": "timeout_180s(incomplete,no_violation_found)",
+   "violated": null,
+   "duration_s": 180.15,
+   "log": "out/runs/rep-Update-hunt-diffwindow-steered2.log",
+   "command": "cd out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-hunt-diffwindow-steered2.cfg Update"
+  },
+  {
+   "label": "new-Update-hunt-diffwindow",
+   "spec_dir": "new/spec",
+   "module": "Update",
+   "cfg": "Update-hunt-diffwindow.cfg",
+   "extra_args": "",
+   "exit_code": 124,
+   "outcome": "timeout_180s(incomplete,no_violation_found)",
+   "violated": null,
+   "duration_s": 180.16,
+   "log": "out/runs/new-Update-hunt-diffwindow.log",
+   "command": "cd new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-hunt-diffwindow.cfg Update"
+  },
+  {
+   "label": "rep-Update-hunt-diffwindow",
+   "spec_dir": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-hunt-diffwindow.cfg",
+   "extra_args": "",
+   "exit_code": 124,
+   "outcome": "timeout_180s(incomplete,no_violation_found)",
+   "violated": null,
+   "duration_s": 180.13,
+   "log": "out/runs/rep-Update-hunt-diffwindow.log",
+   "command": "cd out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-hunt-diffwindow.cfg Update"
+  },
+  {
+   "label": "new-Update-hunt-mc1-deterministic",
+   "spec_dir": "new/spec",
+   "module": "Update",
+   "cfg": "Update-hunt-mc1-deterministic.cfg",
+   "extra_args": "",
+   "exit_code": 124,
+   "outcome": "timeout_180s(incomplete,no_violation_found)",
+   "violated": null,
+   "duration_s": 180.07,
+   "log": "out/runs/new-Update-hunt-mc1-deterministic.log",
+   "command": "cd new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-hunt-mc1-deterministic.cfg Update"
+  },
+  {
+   "label": "new-Update-hunt-mc2-leadercompleteness",
+   "spec_dir": "new/spec",
+   "module": "Update",
+   "cfg": "Update-hunt-mc2-leadercompleteness.cfg",
+   "extra_args": "",
+   "exit_code": 124,
+   "outcome": "timeout_180s(incomplete,no_violation_found)",
+   "violated": null,
+   "duration_s": 180.05,
+   "log": "out/runs/new-Update-hunt-mc2-leadercompleteness.log",
+   "command": "cd new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-hunt-mc2-leadercompleteness.cfg Update"
+  },
+  {
+   "label": "rep-Update-hunt-mc2-leadercompleteness",
+   "spec_dir": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-hunt-mc2-leadercompleteness.cfg",
+   "extra_args": "",
+   "exit_code": 124,
+   "outcome": "timeout_180s(incomplete,no_violation_found)",
+   "violated": null,
+   "duration_s": 180.06,
+   "log": "out/runs/rep-Update-hunt-mc2-leadercompleteness.log",
+   "command": "cd out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-hunt-mc2-leadercompleteness.cfg Update"
+  },
+  {
+   "label": "rep-Update-hunt-snap-only-steered",
+   "spec_dir": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-hunt-snap-only-steered.cfg",
+   "extra_args": "",
+   "exit_code": 12,
+   "outcome": "violation",
+   "violated": "ReportedHistoryDurable",
+   "duration_s": 82.46,
+   "log": "out/runs/rep-Update-hunt-snap-only-steered.log",
+   "command": "cd out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-hunt-snap-only-steered.cfg Update"
+  },
+  {
+   "label": "new-Update-hunt-snap-steered-oldcontrol",
+   "spec_dir": "new/spec",
+   "module": "Update",
+   "cfg": "Update-hunt-snap-steered-oldcontrol.cfg",
+   "extra_args": "",
+   "exit_code": 12,
+   "outcome": "violation",
+   "violated": "ReportedHistoryDurable",
+   "duration_s": 9.13,
+   "log": "out/runs/new-Update-hunt-snap-steered-oldcontrol.log",
+   "command": "cd new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-hunt-snap-steered-oldcontrol.cfg Update"
+  },
+  {
+   "label": "new-Update-hunt-snap-oldcontrol",
+   "spec_dir": "new/spec",
+   "module": "Update",
+   "cfg": "Update-hunt-snap-oldcontrol.cfg",
+   "extra_args": "",
+   "exit_code": 124,
+   "outcome": "timeout_180s(incomplete,no_violation_found)",
+   "violated": null,
+   "duration_s": 180.06,
+   "log": "out/runs/new-Update-hunt-snap-oldcontrol.log",
+   "command": "cd new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-hunt-snap-oldcontrol.cfg Update"
+  },
+  {
+   "label": "rep-Update-hunt-snap-steered-oldcontrol",
+   "spec_dir": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-hunt-snap-steered-oldcontrol.cfg",
+   "extra_args": "",
+   "exit_code": 12,
+   "outcome": "violation",
+   "violated": "ReportedHistoryDurable",
+   "duration_s": 8.72,
+   "log": "out/runs/rep-Update-hunt-snap-steered-oldcontrol.log",
+   "command": "cd out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-hunt-snap-steered-oldcontrol.cfg Update"
+  },
+  {
+   "label": "rep-Update-hunt-snap-steered",
+   "spec_dir": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-hunt-snap-steered.cfg",
+   "extra_args": "",
+   "exit_code": 12,
+   "outcome": "violation",
+   "violated": "ReportedHistoryDurable",
+   "duration_s": 77.63,
+   "log": "out/runs/rep-Update-hunt-snap-steered.log",
+   "command": "cd out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-hunt-snap-steered.cfg Update"
+  },
+  {
+   "label": "new-Update-hunt-snap",
+   "spec_dir": "new/spec",
+   "module": "Update",
+   "cfg": "Update-hunt-snap.cfg",
+   "extra_args": "",
+   "exit_code": 124,
+   "outcome": "timeout_180s(incomplete,no_violation_found)",
+   "violated": null,
+   "duration_s": 180.11,
+   "log": "out/runs/new-Update-hunt-snap.log",
+   "command": "cd new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-hunt-snap.cfg Update"
+  },
+  {
+   "label": "new-Update-hunt-snap-only-steered",
+   "spec_dir": "new/spec",
+   "module": "Update",
+   "cfg": "Update-hunt-snap-only-steered.cfg",
+   "extra_args": "",
+   "exit_code": 124,
+   "outcome": "timeout_180s(incomplete,no_violation_found)",
+   "violated": null,
+   "duration_s": 180.11,
+   "log": "out/runs/new-Update-hunt-snap-only-steered.log",
+   "command": "cd new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-hunt-snap-only-steered.cfg Update"
+  },
+  {
+   "label": "rep-Update-hunt-snap-steered-oldcontrol-consequence",
+   "spec_dir": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-hunt-snap-steered-oldcontrol-consequence.cfg",
+   "extra_args": "",
+   "exit_code": 124,
+   "outcome": "timeout_180s(incomplete,no_violation_found)",
+   "violated": null,
+   "duration_s": 180.12,
+   "log": "out/runs/rep-Update-hunt-snap-steered-oldcontrol-consequence.log",
+   "command": "cd out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-hunt-snap-steered-oldcontrol-consequence.cfg Update"
+  },
+  {
+   "label": "rep-Update-hunt-snap",
+   "spec_dir": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-hunt-snap.cfg",
+   "extra_args": "",
+   "exit_code": 124,
+   "outcome": "timeout_180s(incomplete,no_violation_found)",
+   "violated": null,
+   "duration_s": 180.13,
+   "log": "out/runs/rep-Update-hunt-snap.log",
+   "command": "cd out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-hunt-snap.cfg Update"
+  },
+  {
+   "label": "new-Update-hunt-snap-steered-oldcontrol-consequence",
+   "spec_dir": "new/spec",
+   "module": "Update",
+   "cfg": "Update-hunt-snap-steered-oldcontrol-consequence.cfg",
+   "extra_args": "",
+   "exit_code": 124,
+   "outcome": "timeout_180s(incomplete,no_violation_found)",
+   "violated": null,
+   "duration_s": 180.12,
+   "log": "out/runs/new-Update-hunt-snap-steered-oldcontrol-consequence.log",
+   "command": "cd new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-hunt-snap-steered-oldcontrol-consequence.cfg Update"
+  },
+  {
+   "label": "new-Update-hunt-snap-steered",
+   "spec_dir": "new/spec",
+   "module": "Update",
+   "cfg": "Update-hunt-snap-steered.cfg",
+   "extra_args": "",
+   "exit_code": 124,
+   "outcome": "timeout_180s(incomplete,no_violation_found)",
+   "violated": null,
+   "duration_s": 180.13,
+   "log": "out/runs/new-Update-hunt-snap-steered.log",
+   "command": "cd new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-hunt-snap-steered.cfg Update"
+  },
+  {
+   "label": "rep-Update-hunt-snap-only-steered-consequence",
+   "spec_dir": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-hunt-snap-only-steered-consequence.cfg",
+   "extra_args": "",
+   "exit_code": 124,
+   "outcome": "timeout_180s(incomplete,no_violation_found)",
+   "violated": null,
+   "duration_s": 180.18,
+   "log": "out/runs/rep-Update-hunt-snap-only-steered-consequence.log",
+   "command": "cd out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-hunt-snap-only-steered-consequence.cfg Update"
+  },
+  {
+   "label": "new-Update-hunt-snap-only-steered-consequence",
+   "spec_dir": "new/spec",
+   "module": "Update",
+   "cfg": "Update-hunt-snap-only-steered-consequence.cfg",
+   "extra_args": "",
+   "exit_code": 124,
+   "outcome": "timeout_180s(incomplete,no_violation_found)",
+   "violated": null,
+   "duration_s": 180.2,
+   "log": "out/runs/new-Update-hunt-snap-only-steered-consequence.log",
+   "command": "cd new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-hunt-snap-only-steered-consequence.cfg Update"
+  },
+  {
+   "label": "new-Update-hunt-trunc",
+   "spec_dir": "new/spec",
+   "module": "Update",
+   "cfg": "Update-hunt-trunc.cfg",
+   "extra_args": "",
+   "exit_code": 124,
+   "outcome": "timeout_180s(incomplete,no_violation_found)",
+   "violated": null,
+   "duration_s": 180.16,
+   "log": "out/runs/new-Update-hunt-trunc.log",
+   "command": "cd new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-hunt-trunc.cfg Update"
+  },
+  {
+   "label": "rep-Update-hunt-trunc",
+   "spec_dir": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-hunt-trunc.cfg",
+   "extra_args": "",
+   "exit_code": 124,
+   "outcome": "timeout_180s(incomplete,no_violation_found)",
+   "violated": null,
+   "duration_s": 180.15,
+   "log": "out/runs/rep-Update-hunt-trunc.log",
+   "command": "cd out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-hunt-trunc.cfg Update"
+  },
+  {
+   "label": "new-Update-hunt-trunclog-steered",
+   "spec_dir": "new/spec",
+   "module": "Update",
+   "cfg": "Update-hunt-trunclog-steered.cfg",
+   "extra_args": "",
+   "exit_code": 124,
+   "outcome": "timeout_180s(incomplete,no_violation_found)",
+   "violated": null,
+   "duration_s": 180.07,
+   "log": "out/runs/new-Update-hunt-trunclog-steered.log",
+   "command": "cd new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-hunt-trunclog-steered.cfg Update"
+  },
+  {
+   "label": "rep-Update-hunt-trunc-steered",
+   "spec_dir": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-hunt-trunc-steered.cfg",
+   "extra_args": "",
+   "exit_code": 124,
+   "outcome": "timeout_180s(incomplete,no_violation_found)",
+   "violated": null,
+   "duration_s": 180.09,
+   "log": "out/runs/rep-Update-hunt-trunc-steered.log",
+   "command": "cd out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-hunt-trunc-steered.cfg Update"
+  },
+  {
+   "label": "rep-Update-hunt-trunc-steered2",
+   "spec_dir": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-hunt-trunc-steered2.cfg",
+   "extra_args": "",
+   "exit_code": 124,
+   "outcome": "timeout_180s(incomplete,no_violation_found)",
+   "violated": null,
+   "duration_s": 180.08,
+   "log": "out/runs/rep-Update-hunt-trunc-steered2.log",
+   "command": "cd out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-hunt-trunc-steered2.cfg Update"
+  },
+  {
+   "label": "new-Update-hunt-trunc-steered",
+   "spec_dir": "new/spec",
+   "module": "Update",
+   "cfg": "Update-hunt-trunc-steered.cfg",
+   "extra_args": "",
+   "exit_code": 124,
+   "outcome": "timeout_180s(incomplete,no_violation_found)",
+   "violated": null,
+   "duration_s": 180.11,
+   "log": "out/runs/new-Update-hunt-trunc-steered.log",
+   "command": "cd new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-hunt-trunc-steered.cfg Update"
+  },
+  {
+   "label": "rep-Update-hunt-trunclog-steered",
+   "spec_dir": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-hunt-trunclog-steered.cfg",
+   "extra_args": "",
+   "exit_code": 124,
+   "outcome": "timeout_180s(incomplete,no_violation_found)",
+   "violated": null,
+   "duration_s": 180.08,
+   "log": "out/runs/rep-Update-hunt-trunclog-steered.log",
+   "command": "cd out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-hunt-trunclog-steered.cfg Update"
+  },
+  {
+   "label": "new-Update-hunt-trunc-steered2",
+   "spec_dir": "new/spec",
+   "module": "Update",
+   "cfg": "Update-hunt-trunc-steered2.cfg",
+   "extra_args": "",
+   "exit_code": 124,
+   "outcome": "timeout_180s(incomplete,no_violation_found)",
+   "violated": null,
+   "duration_s": 180.09,
+   "log": "out/runs/new-Update-hunt-trunc-steered2.log",
+   "command": "cd new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-hunt-trunc-steered2.cfg Update"
+  },
+  {
+   "label": "new-Update-hunt-trunclog-consequence-steered",
+   "spec_dir": "new/spec",
+   "module": "Update",
+   "cfg": "Update-hunt-trunclog-consequence-steered.cfg",
+   "extra_args": "",
+   "exit_code": 124,
+   "outcome": "timeout_180s(incomplete,no_violation_found)",
+   "violated": null,
+   "duration_s": 180.07,
+   "log": "out/runs/new-Update-hunt-trunclog-consequence-steered.log",
+   "command": "cd new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-hunt-trunclog-consequence-steered.cfg Update"
+  },
+  {
+   "label": "rep-Update-hunt-trunclog-consequence-steered",
+   "spec_dir": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-hunt-trunclog-consequence-steered.cfg",
+   "extra_args": "",
+   "exit_code": 124,
+   "outcome": "timeout_180s(incomplete,no_violation_found)",
+   "violated": null,
+   "duration_s": 180.08,
+   "log": "out/runs/rep-Update-hunt-trunclog-consequence-steered.log",
+   "command": "cd out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> -config Update-hunt-trunclog-consequence-steered.cfg Update"
+  }
+ ],
+ "tlc_limits": {
+  "max_seconds": 180,
+  "workers": 4,
+  "heap": "2G"
+ },
+ "artifacts": {
+  "repaired_spec": "out/repaired-spec/",
+  "diff": "out/repaired-spec.diff",
+  "probes": "out/checks/",
+  "logs": "out/runs/",
+  "scripts": "out/scripts/"
+ },
+ "action_verdicts": [
+  {
+   "action": "LearnerShutdown",
+   "verdict": "ERROR->repaired (R1,R4)",
+   "code": "Learner.java:850-866; ZooKeeperServer.java:784-786,803-855; LearnerZooKeeperServer.java:155-173; FollowerZooKeeperServer.java:70-90; SyncRequestProcessor.java:156-270; ZKDatabase.java:171-188,618-622",
+   "guards_and_comments": "role=FOLLOWING ok (QuorumPeer.java:1468-1479); syncStage#UPTODATE acceptable simplification (post-loop has no socket I/O; zk is RUNNING there, QuorumPeer.shutdown modeled by GracefulShutdown); full==(syncMode=SNAP) ok; zkRunning==syncComplete ok (startupWithoutServing=INITIAL at NEWLEADER, RUNNING only after startServing; ERROR state not modeled); 'drains and flushes' comment WRONG for new code (R1); 'old early return keeps image' wrong for SNAP/MODE (R4); syncMode not reset: correct (only Learner.java:563/566/589/750 write it); closeSocket-before-shutdown/no-ACK: correct; pending cleared: correct."
+  },
+  {
+   "action": "ReloadDatabase (new)",
+   "verdict": "CONSISTENT",
+   "code": "QuorumPeer.java:1101-1150,1257-1262; ZKDatabase.java:284-293",
+   "guards_and_comments": "guards running,~memInit ok; epochs unchanged ok because setCurrent/AcceptedEpoch write file before field (QuorumPeer.java:2164-2173)."
+  },
+  {
+   "action": "FollowerExitToLooking (new)",
+   "verdict": "CONSISTENT",
+   "code": "QuorumPeer.java:1474-1479,1505-1520,852-858",
+   "guards_and_comments": "reconfigFlag path not modeled (out of scope)."
+  },
+  {
+   "action": "EnterElectionPhase (new)",
+   "verdict": "CONSISTENT",
+   "code": "QuorumPeer.java:852-858",
+   "guards_and_comments": "split of nested setZabState(ELECTION) is a sound interleaving refinement."
+  },
+  {
+   "action": "LeaderShutdown (new)",
+   "verdict": "CONSISTENT (simplified guard)",
+   "code": "Leader.java:788-812; LeaderZooKeeperServer.java:150-155; ProposalRequestProcessor.java:94-98; ZooKeeperServer.java:828-850",
+   "guards_and_comments": "leader drains via firstProcessor chain before fast-forward: correct; guard ~Quorum(Ensemble) omits exception/timeout exits (under-approximation, noted)."
+  },
+  {
+   "action": "RestartLoadDatabase",
+   "verdict": "CONSISTENT",
+   "code": "QuorumPeer.java:1086-1150, :847 syncMode init NONE",
+   "guards_and_comments": "new resets (votedFor, epochAcks, newLeaderAcks, memDb:=durable, memInit) match a fresh process."
+  },
+  {
+   "action": "GracefulShutdown",
+   "verdict": "CONSISTENT behavior; comment corrected",
+   "code": "QuorumPeer.java:1538-1546; Learner.java:864",
+   "guards_and_comments": "follower no longer drains in new code; FlushTxnLog nondeterminism already covers it."
+  },
+  {
+   "action": "Crash",
+   "verdict": "CONSISTENT",
+   "code": "process loss",
+   "guards_and_comments": "memDb/memInit/sync buffers volatile; durable/epochs survive."
+  },
+  {
+   "action": "BeginElectionRound",
+   "verdict": "CONSISTENT (abstraction)",
+   "code": "FastLeaderElection.lookForLeader",
+   "guards_and_comments": "guard changed to 'all running peers LOOKING'; logical-clock abstraction."
+  },
+  {
+   "action": "CastVote",
+   "verdict": "CONSISTENT",
+   "code": "FastLeaderElection.java:722-747,867-875",
+   "guards_and_comments": "memInit guard reflects getInitLastLoggedZxid reload; replacing votes per sender ok."
+  },
+  {
+   "action": "FinishElection",
+   "verdict": "CONSISTENT (abstraction)",
+   "code": "FastLeaderElection.java:1012-1088",
+   "guards_and_comments": "out-of-election join without zxid check: matches code."
+  },
+  {
+   "action": "ObserveElectionResult / ObserveNewLeaderQuorum / ObserveSetZabState / ObserveSetPeerState",
+   "verdict": "NOT VERIFIED (trace-only)",
+   "code": "Trace.tla",
+   "guards_and_comments": "trace NDJSON (../traces) not present; cannot replay."
+  },
+  {
+   "action": "EnterDiscovery (new)",
+   "verdict": "CONSISTENT",
+   "code": "Leader.java:591; Follower.java:86",
+   "guards_and_comments": ""
+  },
+  {
+   "action": "PersistAcceptedEpoch / PersistCurrentEpoch",
+   "verdict": "CONSISTENT (unchanged semantics)",
+   "code": "QuorumPeer.java:2164-2173",
+   "guards_and_comments": ""
+  },
+  {
+   "action": "FollowerPersistAcceptedEpoch (new)",
+   "verdict": "CONSISTENT",
+   "code": "Learner.java:483-526",
+   "guards_and_comments": ""
+  },
+  {
+   "action": "RecordEpochAck",
+   "verdict": "CONSISTENT",
+   "code": "Leader.java:1430-1471; LearnerHandler.java:530-547",
+   "guards_and_comments": "late ACKEPOCH from SYNCHRONIZATION peers allowed: ok."
+  },
+  {
+   "action": "LeaderPersistEpoch / LeaderProposeEpoch (new)",
+   "verdict": "CONSISTENT (abstraction)",
+   "code": "Leader.java:593-607,1391-1419",
+   "guards_and_comments": "syncCut[l]=nextTxn-1 as epoch base is an id abstraction of makeZxid(epoch,0)."
+  },
+  {
+   "action": "LeaderEpochQuorum (was FormEpochQuorum)",
+   "verdict": "CONSISTENT",
+   "code": "Leader.java:657-658",
+   "guards_and_comments": ""
+  },
+  {
+   "action": "LeaderStartSync(Core) (new)",
+   "verdict": "CONSISTENT",
+   "code": "Leader.java:660-663",
+   "guards_and_comments": ""
+  },
+  {
+   "action": "EnterFollowerSync (new)",
+   "verdict": "CONSISTENT",
+   "code": "Follower.java:107",
+   "guards_and_comments": ""
+  },
+  {
+   "action": "ChooseSyncMode",
+   "verdict": "ERROR->repaired (R3; records syncSnapBase for R2)",
+   "code": "LearnerHandler.java:775-932; Leader.java:593,1531",
+   "guards_and_comments": "DIFF guard over-approximates (pl=0 always DIFF; code may SNAP) - acceptable; TRUNC comment WRONG before leader start (R3); SNAP always admissible = forceSnapSync abstraction; committed log == memDb[l] is a simplification (snapshot-loaded txns are not in committedLog); new-epoch peer zxids not representable."
+  },
+  {
+   "action": "LearnerApplySnapshot (new)",
+   "verdict": "CONSISTENT (simplified image)",
+   "code": "Learner.java:565-586; LearnerHandler.java:558-588; ZKDatabase.java:618-622",
+   "guards_and_comments": "exact image at cut vs fuzzy serialization: simplification."
+  },
+  {
+   "action": "LearnerTruncateLog (new)",
+   "verdict": "CONSISTENT (simplified)",
+   "code": "Learner.java:587-598; ZKDatabase.java:599-611; FileTxnSnapLog.java:502-524",
+   "guards_and_comments": "memDb drops snapshot contents above cut although code keeps them in the tree with lastProcessedZxid=cut; acknowledged in comment."
+  },
+  {
+   "action": "LearnerSyncPacket (new)",
+   "verdict": "CONSISTENT",
+   "code": "Learner.java:621-642; LearnerHandler.java:551-600",
+   "guards_and_comments": ""
+  },
+  {
+   "action": "LearnerSyncCommit (new)",
+   "verdict": "CONSISTENT (blocking instead of warn/skip)",
+   "code": "Learner.java:643-669",
+   "guards_and_comments": "code logs warning on mismatch; model blocks."
+  },
+  {
+   "action": "LearnerSyncSnapshot (new)",
+   "verdict": "ERROR->repaired (R2)",
+   "code": "Learner.java:583,739-741; LearnerHandler.java:563; Leader.java:1531; FileTxnSnapLog.java:243-303",
+   "guards_and_comments": "comment 'at least epoch base' WRONG when leader not started."
+  },
+  {
+   "action": "LearnerPersistCurrentEpoch (new)",
+   "verdict": "CONSISTENT",
+   "code": "Learner.java:743",
+   "guards_and_comments": ""
+  },
+  {
+   "action": "LearnerNewLeaderModeNone (new)",
+   "verdict": "CONSISTENT",
+   "code": "Learner.java:744-751",
+   "guards_and_comments": "ordering takeSnapshot -> setCurrentEpoch -> setSyncMode(NONE) -> startupWithoutServing -> logRequest -> ACK matches."
+  },
+  {
+   "action": "LearnerAckNewLeader (new)",
+   "verdict": "CONSISTENT",
+   "code": "Learner.java:752-760; LearnerHandler.java:603-627",
+   "guards_and_comments": ""
+  },
+  {
+   "action": "FormNewLeaderQuorum",
+   "verdict": "CONSISTENT (Zab abstraction)",
+   "code": "Leader.java:663",
+   "guards_and_comments": "initial history committed by NEWLEADER quorum."
+  },
+  {
+   "action": "LearnerUpToDate (new)",
+   "verdict": "CONSISTENT",
+   "code": "Learner.java:711-725,765-767; LearnerHandler.java:641-648",
+   "guards_and_comments": ""
+  },
+  {
+   "action": "CompleteLearnerSync",
+   "verdict": "CONSISTENT",
+   "code": "Follower.java:108-109; Learner.java:777-785",
+   "guards_and_comments": ""
+  },
+  {
+   "action": "LeaderEnterBroadcast / FollowerEnterBroadcast (new)",
+   "verdict": "CONSISTENT",
+   "code": "Leader.java:688-700; Follower.java:109",
+   "guards_and_comments": ""
+  },
+  {
+   "action": "LeaderPropose",
+   "verdict": "CONSISTENT (abstraction)",
+   "code": "Leader.java:1215-1256,739-780",
+   "guards_and_comments": "Quorum(Ensemble) guard removes detection-window proposals (stated abstraction)."
+  },
+  {
+   "action": "FollowerPendingProposal",
+   "verdict": "CONSISTENT",
+   "code": "FollowerZooKeeperServer.java:82-89; Follower.java:165-203; Learner.java:752-757,778-782",
+   "guards_and_comments": "split from QueueForSync; R1 repair restores atomicity at exit."
+  },
+  {
+   "action": "QueueForSync",
+   "verdict": "CONSISTENT",
+   "code": "SyncRequestProcessor.java:273-279",
+   "guards_and_comments": "skip re-append of durable records is a model simplification."
+  },
+  {
+   "action": "FlushTxnLog",
+   "verdict": "CONSISTENT (now also models leaked follower processor)",
+   "code": "SyncRequestProcessor.java:156-250",
+   "guards_and_comments": "unguarded by running/role: matches leaked thread in new code."
+  },
+  {
+   "action": "RecordProposalAck",
+   "verdict": "CONSISTENT (over-approx)",
+   "code": "Leader.java:974-1041; SendAckRequestProcessor.java:40-60",
+   "guards_and_comments": "evidence from a leaked post-exit flush may be counted although the ACK goes to a closed socket (over-approximation)."
+  },
+  {
+   "action": "CommitProposal",
+   "verdict": "CONSISTENT",
+   "code": "Leader.java:890-962",
+   "guards_and_comments": ""
+  },
+  {
+   "action": "FollowerCommit",
+   "verdict": "CONSISTENT (blocking instead of exit/ignore)",
+   "code": "FollowerZooKeeperServer.java:97-110; Follower.java:204-212",
+   "guards_and_comments": "code System.exit on mismatch / ignores empty queue."
+  },
+  {
+   "action": "ApplyTxn",
+   "verdict": "CONSISTENT",
+   "code": "FinalRequestProcessor.java:111-113; Learner.java:767",
+   "guards_and_comments": ""
+  },
+  {
+   "action": "BeginSnapshot / FinishSnapshot",
+   "verdict": "CONSISTENT",
+   "code": "ZooKeeperServer.java:517-536; SyncRequestProcessor.java:180-201",
+   "guards_and_comments": "snapZ advance new."
+  }
+ ]
+}

@@ -1,0 +1,23 @@
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/base.tla repaired/base.tla
+--- provisional/base.tla	2026-12-22 04:01:17.923718935 +0000
++++ repaired/base.tla	2026-12-22 05:23:27.656413105 +0000
+@@ -413,9 +413,18 @@
+  * its frozen copy. Those are equal at election start.                       *
+  * openraft/src/core/raft_core.rs:1385-1478,2339-2341                       *
+  *************************************************************************)
++\* REPAIR R1 (pilot, update-exposed): Command::SendVote dispatch
++\* (core/raft_core.rs:2339-2341 -> spawn_parallel_vote_requests,
++\* raft_core.rs:1385-1405) never consults Engine.candidate; it sends to every
++\* effective voter except self. The removed `candidateActive[i]` guard
++\* suppressed the requests of an election started by a pre-vote quorum on a
++\* node that is no longer a voter (engine_impl.rs:534-539 -> do_elect ->
++\* update_internal_server_state -> become_following clears the candidate but
++\* SendVote is still queued; harness probe P3). In every other reachable
++\* state where the candidate is cleared, vote[i] /= candidateVote[i] or
++\* sendVotePending[i] is FALSE, so this guard change adds no other sends.
+ SendVoteRequest(i, j) ==
+     /\ ~crashed[i]
+-    /\ candidateActive[i]
+     /\ sendVotePending[i]
+     /\ candidateVote[i] = vote[i]
+     /\ VoteLE(candidateVote[i], durableVote[i])

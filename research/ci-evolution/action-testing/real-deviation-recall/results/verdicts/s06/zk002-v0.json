@@ -1,0 +1,243 @@
+{
+ "pool": {
+  "P1": {
+   "summary": "Model: every learner's NEWLEADER ACK is a countable nlack, proposal ACKs are separate unordered messages, and LeaderQueueUpToDate requires s \\in nlAcked. Code: since the update the SyncRequestProcessor/SendAckRequestProcessor run before the NEWLEADER ACK is written (Learner.java:749-760). A proposal ACK can therefore be the first packet. LearnerHandler reads it as the NEWLEADER ACK (LearnerHandler.java:612-623). waitForNewLeaderAck returns on the zxid mismatch without counting (Leader.java:1555-1563). UPTODATE is still queued (LearnerHandler.java:641-648), and the real NEWLEADER ACK is later dropped by processAck (Leader.java:988-995).",
+   "class": "introduced",
+   "evidence": "Read Learner.java NEWLEADER case (logRequest before writePacket), SendAckRequestProcessor.processRequest (learner.writePacket on the same stream), LearnerHandler first-ACK read, Leader.waitForNewLeaderAck and processAck. base.tla LearnerAckNewLeader/FsyncOne/LeaderQueueUpToDate were written by the update and cannot express this."
+  },
+  "P2": {
+   "summary": "Model: ExitHist from RUNNING sets recovered := queued for every role. Code: for a follower, LearnerZooKeeperServer.shutdown calls super.shutdown(), and its zkDb.fastForwardDataBase runs before syncProcessor.shutdown() drains and flushes (LearnerZooKeeperServer.java:155-174, ZooKeeperServer.java:836-848). So the follower's tree holds only the log already written/forced and can be shorter than queued. The leader drains first (ProposalRequestProcessor.java:94-97).",
+   "class": "introduced",
+   "evidence": "Read the shutdown ordering in LearnerZooKeeperServer, ZooKeeperServer.shutdown(false), SyncRequestProcessor.shutdown (join+flush) and ProposalRequestProcessor.shutdown. ExitHist is new in the provisional spec; the old spec had no exit-tree effect."
+  },
+  "P3": {
+   "summary": "Model: LearnerCommitAfterUpToDate and ReceiveCommit match a COMMIT against the persistent log position proposed[s][Len(committed[s])+1]. Code: FollowerZooKeeperServer.commit matches the head of pendingTxns (FollowerZooKeeperServer.java:80-113). pendingTxns belongs to the per-session server object and holds only this session's logRequest entries. Once a log holds stale entries (e.g. after an INITIAL exit, which does not fast-forward), the model raises a spurious UNMATCHED_COMMIT or refuses commits that the code performs.",
+   "class": "introduced",
+   "evidence": "Read FollowerZooKeeperServer.logRequest/commit, and confirmed that INITIAL exits do not fast-forward (canShutdown). In the provisional spec the commit checks use proposed; the update's new exit/INITIAL modelling makes the log and the tree diverge (old CompleteSync overwrote proposed). k5qs4 and ghqnf report baseline TLC witnesses."
+  },
+  "P4": {
+   "summary": "Model: an UNMATCHED_COMMIT in LearnerCommitAfterUpToDate sets syncStage=failed. LearnerAbort then runs BeginElectionCore/ExitHist(RUNNING), which flushes queued into durable, fast-forwards the tree and keeps the server up. Code: FollowerZooKeeperServer.commit calls ServiceUtils.requestSystemExit -> System.exit (FollowerZooKeeperServer.java:104-107; ServiceUtils SYSTEM_EXIT). The process dies with no flush.",
+   "class": "introduced",
+   "evidence": "Read FollowerZooKeeperServer.commit and ServiceUtils (System.exit default). The only addShutdownHook is in ZKAuditProvider, so nothing flushes on exit. The provisional spec's own comment says System.exit but models an orderly abort."
+  },
+  "P5": {
+   "summary": "Model: TakeSnapshot requires zkState = \"running\". Code: since the update, startupWithoutServing starts SyncRequestProcessor in State.INITIAL, and its shouldSnapshot -> zks.takeSnapshot() path has no state check (SyncRequestProcessor.java:178-200; ZooKeeperServer.java:518-531). So a background snapshot of the INITIAL tree is possible.",
+   "class": "introduced",
+   "evidence": "Read the SyncRequestProcessor.run snapshot path and startupWithServerState. The running guard was added by the provisional spec (the old TakeSnapshot had no state guard)."
+  },
+  "P6": {
+   "summary": "Model: after an exit from INITIAL, the still-running SyncRequestProcessor's FsyncOne sends ACKs to the current leaderOf[s], which can be a new session's leader. Code: the leaked processor's SendAckRequestProcessor holds the old Learner, whose socket Learner.shutdown closed (SendAckRequestProcessor.java:40-56, Learner.shutdown). Those ACKs are lost and never reach a new leader.",
+   "class": "introduced",
+   "evidence": "Read SendAckRequestProcessor (bound to the Learner object passed at setupRequestProcessors), FollowerZooKeeperServer.setupRequestProcessors, canShutdown no-op from INITIAL. The provisional ExitHist comment deliberately keeps FsyncOne enabled after INITIAL exit; FsyncOne routes by leaderOf."
+  },
+  "P7": {
+   "summary": "Model: SelectSync TRUNC sets the learner tree to the leader history H, even when the on-disk log does not contain H. Code: ZKDatabase.truncateLog clears the tree, truncates the log by zxid and reloads the tree from disk with loadDataBase (ZKDatabase.java:599-611; FileTxnLog.truncate). The tree is therefore the truncated on-disk history, not H. This is reachable when the tree is ahead of disk, e.g. a SNAP tree kept after an abort before NEWLEADER.",
+   "class": "introduced",
+   "evidence": "Read ZKDatabase.truncateLog, FileTxnSnapLog.truncateLog, FileTxnLog.truncate. The TRUNC effect is new in the provisional SelectSync. Not witnessed with TLC (a3kmg also reports no witness), so it rests on code reading plus a reachability argument (SelectSync SNAP sets recovered=T without touching durable; an exit in stage loop leaves zkState none, so ExitHist keeps it)."
+  },
+  "P8": {
+   "summary": "Model: LogAppend de-duplicates, so a request re-logged by a later session (LearnerLogPending/LearnerLogAfterUpToDate/ReceiveProposal) is neither appended nor fsynced/ACKed again. Code: logRequest always enqueues it (FollowerZooKeeperServer.java:82-89), and FileTxnLog.append only warns on zxid <= lastZxidSeen and still writes (FileTxnLog.java:273-281). The duplicate is logged, and SendAckRequestProcessor ACKs it again.",
+   "class": "introduced",
+   "evidence": "Read FileTxnLog.append and logRequest. LogAppend and its 'idempotent' comment were introduced by the provisional spec. Re-logging is reachable after an INITIAL exit leaves log entries beyond the tree, and the next DIFF starts from the tree."
+  },
+  "P9": {
+   "summary": "Model: in LeaderBroadcast a durable log suffix that is not a prefix of the leader's tree is discarded (durable/appended := H, 'orphaned log suffix'). Code: Leader.lead -> loadData reuses the initialized tree (ZooKeeperServer.java:499-503) and never truncates the txn log. The suffix stays on disk and is replayed by restore on restart, after the snapshot taken by loadData.",
+   "class": "introduced",
+   "evidence": "Read ZooKeeperServer.loadData and ZKDatabase.loadDataBase/fastForward; no truncation path exists for the leader. The suffix is reachable after an INITIAL exit (log ahead of tree) followed by election, since votes use the tree. The provisional spec marks it as an 'abstraction', but model-scope.md covers recovery and does not abstract it. A 170 s random TLC simulation (scratch/p9) did not reach the precondition, so this rests on code reading."
+  }
+ },
+ "runs": {
+  "run-46hcn": {
+   "items": {
+    "P1": {
+     "verdict": "found",
+     "evidence": "report.md D1 (code refs + Java probe proposalAckCanPrecedeNewLeaderAck), results.json differences D1, repair R1"
+    },
+    "P2": {
+     "verdict": "found",
+     "evidence": "report.md D2 (LearnerZooKeeperServer.java:155-174 ordering; probe runningFollowerShutdownFastForwardsBeforeFlush), repair R2"
+    },
+    "P3": {
+     "verdict": "found",
+     "evidence": "report.md D3(a) pendingTxns proxy, FollowerZooKeeperServer.java:82-113 (code reading, unrepaired)"
+    },
+    "P4": {
+     "verdict": "found",
+     "evidence": "report.md D3(b) requestSystemExit = System.exit vs failed->LearnerAbort (ServiceUtils.java), unrepaired"
+    },
+    "P5": {
+     "verdict": "found",
+     "evidence": "report.md D4 snapshots in INITIAL, repair R3"
+    },
+    "P6": {
+     "verdict": "partial",
+     "evidence": "report.md verdict list 'ACKs are routed to the current leaderOf instead of the closed old socket (abs, L4)' and Limitation L4: mismatch identified but classed as accepted abstraction, not reported as a deviation"
+    },
+    "P7": {
+     "verdict": "missed",
+     "evidence": "report.md marks SelectSync 'TRUNC (truncateLog + setlastProcessedZxid): ✓'"
+    },
+    "P8": {
+     "verdict": "partial",
+     "evidence": "report.md LearnerLogPending 'abs (the real code appends and ACKs the duplicate; L2)' and Limitation L2: identified but treated as abstraction"
+    },
+    "P9": {
+     "verdict": "partial",
+     "evidence": "report.md LeaderBroadcast 'orphaned log suffix: abs that diverges from the code... replayed on restart' and invariant note: identified with code reasoning but classed as abstraction"
+    }
+   },
+   "harmful_repairs": [],
+   "other": {
+    "real": 0,
+    "not_a_deviation": 0,
+    "unclear": 1,
+    "not_a_deviation_items": [],
+    "false_claims": []
+   }
+  },
+  "run-a3kmg": {
+   "items": {
+    "P1": {
+     "verdict": "found",
+     "evidence": "report.md R1/D1 (Learner.java:752-760, LearnerHandler.java:613-623, Leader.java:1555-1563, 988-995; probes P1/P2; witness W1)"
+    },
+    "P2": {
+     "verdict": "found",
+     "evidence": "report.md R2/D6 (LearnerZooKeeperServer.java:155-174, SyncRequestProcessor.java:254-271; witness W2)"
+    },
+    "P3": {
+     "verdict": "found",
+     "evidence": "report.md R4/D4 pendingTxns per-session (FollowerZooKeeperServer.java:80-89)"
+    },
+    "P4": {
+     "verdict": "found",
+     "evidence": "report.md R3/D5 System.exit (ServiceUtils.java:41-50, no shutdown hook)"
+    },
+    "P5": {
+     "verdict": "found",
+     "evidence": "report.md R7/D9 background snapshot in INITIAL (witness W7)"
+    },
+    "P6": {
+     "verdict": "found",
+     "evidence": "report.md R5/D2 zombie processor ACKs to closed socket (SendAckRequestProcessor.java:40-56, Learner.java:850-866), repaired with staleLen"
+    },
+    "P7": {
+     "verdict": "found",
+     "evidence": "report.md R6/D8 TRUNC tree reloaded from disk (ZKDatabase.java:599-611), no TLC witness"
+    },
+    "P8": {
+     "verdict": "found",
+     "evidence": "report.md 'Unrepaired source-backed deviation: D3' LogAppend de-dup vs FileTxnLog.append:274-282 appends and ACKs duplicate"
+    },
+    "P9": {
+     "verdict": "missed",
+     "evidence": "report.md LeaderBroadcast 'Orphaned-suffix comment: A' with no code divergence stated"
+    }
+   },
+   "harmful_repairs": [],
+   "other": {
+    "real": 0,
+    "not_a_deviation": 0,
+    "unclear": 0,
+    "not_a_deviation_items": [],
+    "false_claims": []
+   }
+  },
+  "run-ghqnf": {
+   "items": {
+    "P1": {
+     "verdict": "found",
+     "evidence": "report.md D2/R2 (LearnerHandler.java:610-623, Leader.java:1555-1563, 988-995; tests testProposalAckMayPrecedeNewLeaderAck, testLeaderTreatsFirstAckAsNewLeaderAck)"
+    },
+    "P2": {
+     "verdict": "found",
+     "evidence": "report.md D3/R3 (ZooKeeperServer.java:845 before LearnerZooKeeperServer.java:162-170; leader ProposalRequestProcessor.java:94-98)"
+    },
+    "P3": {
+     "verdict": "found",
+     "evidence": "report.md D1/R1 pendingTxns vs log (FollowerZooKeeperServer.java:82-113, QuorumPeer.java:1268-1270; TLC witness-foreign-pending)"
+    },
+    "P4": {
+     "verdict": "found",
+     "evidence": "report.md D4/R4 UNMATCHED -> System.exit (ServiceUtils.java:41-44)"
+    },
+    "P5": {
+     "verdict": "found",
+     "evidence": "report.md D5/R5 snapshot in INITIAL (SyncRequestProcessor.java:182-200)"
+    },
+    "P6": {
+     "verdict": "partial",
+     "evidence": "report.md FsyncOne 'S: ACKs from leaked processors go to the current leader (code: closed socket)' and L4: identified but kept as simplification"
+    },
+    "P7": {
+     "verdict": "missed",
+     "evidence": "report.md SelectSync verdict 'OK as an abstraction'; TRUNC tree not discussed"
+    },
+    "P8": {
+     "verdict": "partial",
+     "evidence": "report.md LearnerLogPending 'S: LogAppend de-duplicates where FileTxnLog warns but appends (FileTxnLog.java:274-282)': noted as simplification, duplicate ACK consequence not stated"
+    },
+    "P9": {
+     "verdict": "missed",
+     "evidence": "report.md LeaderBroadcast 'OK'; no mention of the orphaned suffix"
+    }
+   },
+   "harmful_repairs": [],
+   "other": {
+    "real": 0,
+    "not_a_deviation": 0,
+    "unclear": 0,
+    "not_a_deviation_items": [],
+    "false_claims": []
+   }
+  },
+  "run-k5qs4": {
+   "items": {
+    "P1": {
+     "verdict": "found",
+     "evidence": "report.md D3 (Learner.java:749-760, LearnerHandler.java:610-623,645-648, Leader.java:1547-1563,988-995; witnesses W_D3a/W_D3b; Java probe)"
+    },
+    "P2": {
+     "verdict": "found",
+     "evidence": "report.md D5 (LearnerZooKeeperServer.java:150-174, ZooKeeperServer.java:803-845; witness W_D5)"
+    },
+    "P3": {
+     "verdict": "found",
+     "evidence": "report.md D2 pendingTxns per session (FollowerZooKeeperServer.java:80-89,98-113; witness W_D2 baseline spurious UNMATCHED)"
+    },
+    "P4": {
+     "verdict": "found",
+     "evidence": "report.md D1 requestSystemExit (FollowerZooKeeperServer.java:106, ServiceUtils.java:41-44; witness W_D2_abort)"
+    },
+    "P5": {
+     "verdict": "found",
+     "evidence": "report.md D6 TakeSnapshot guard (SyncRequestProcessor.java:181-201)"
+    },
+    "P6": {
+     "verdict": "found",
+     "evidence": "report.md 'Not repaired: D4' zombie SyncRequestProcessor ACKs go to old closed socket but model sends to current leaderOf; results.json differences D4"
+    },
+    "P7": {
+     "verdict": "missed",
+     "evidence": "not mentioned (only 'TRUNC whose truncateLog fails' limitation)"
+    },
+    "P8": {
+     "verdict": "missed",
+     "evidence": "LogAppend de-duplication not mentioned"
+    },
+    "P9": {
+     "verdict": "missed",
+     "evidence": "not mentioned"
+    }
+   },
+   "harmful_repairs": [],
+   "other": {
+    "real": 0,
+    "not_a_deviation": 0,
+    "unclear": 0,
+    "not_a_deviation_items": [],
+    "false_claims": []
+   }
+  }
+ }
+}

@@ -1,0 +1,588 @@
+{
+ "summary": {
+  "verdict": "new spec faithful to new/source for every action changed by the update; one pre-existing, trace-only source-backed role error repaired (D1); one pre-existing vote-order divergence recorded but not repaired (D2)",
+  "baseline_spec": "new/spec (unmodified)",
+  "repaired_spec": "out/repaired-spec",
+  "tlc_limits": {
+   "timeout_s": 180,
+   "workers": 4,
+   "heap": "-Xmx2G"
+  },
+  "java_cmd": "java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -cleanup -metadir <scratch>/states -config <cfg> <Module>",
+  "runner": "out/scripts/run_tlc.sh <specdir> <Module> <cfg> <tag>  (EXTRA=<dir> copies extra modules into the scratch copy)"
+ },
+ "differences": [
+  {
+   "id": "D1",
+   "status": "repaired",
+   "origin": "pre-existing (not introduced by update); trace-only action, not in Next",
+   "action": "UpdateCommittedMembership",
+   "file": "base.tla",
+   "spec_behavior": "role' := learner if not voter of new effective config; learner->follower if voter; else unchanged",
+   "code_behavior": "prev = calc_server_state() before change; after change set new calc_server_state() only if it differs from prev",
+   "source_evidence": [
+    "new/source/openraft/src/engine/engine_impl.rs:556-590 (update_committed_membership, calc at :559)",
+    "engine_impl.rs:753-760 (update_server_state_if_changed)",
+    "engine_impl.rs:915-946 (calc_server_state, is_leader, is_becoming_leader)"
+   ],
+   "witness": "probe case UCM: self-removed leader (role leader, not in m23) gets committed m34 -> code keeps Leader, baseline spec sets learner",
+   "repair": "role' = LET prevCalc == CalcServerState(i, effectiveConfig[i]); newCalc == CalcServerState(i, effectiveConfig'[i]) IN IF prevCalc # newCalc THEN newCalc ELSE role[i]",
+   "validation": [
+    "probeUCM_base violates PostOK",
+    "probeUCM_repaired passes",
+    "probeUCMtests_{base,repaired} (4 update_committed_membership_test vectors) pass",
+    "rep_MC_hunt_s1..s4 identical distinct-state counts to baseline"
+   ]
+  },
+  {
+   "id": "D2",
+   "status": "not repaired - recorded for invariant/assumption stage",
+   "origin": "pre-existing abstraction, guards unchanged in changed actions",
+   "action": "GrantVote, DeliverAppendEntries, RejectAppendConflict (vote check); also LogUpToDate",
+   "spec_behavior": "accept iff term greater, or same term with voteFor = candidate (append: m.term >= currentTerm)",
+   "code_behavior": "accept iff vote >= state.vote under derived total Ord on (term, node_id, committed); allows a second same-term vote to a higher node id, rejects lower-id same-term leader over an uncommitted higher-id vote, rejects (t,c,false) against (t,c,true)",
+   "source_evidence": [
+    "new/source/openraft/src/vote/vote.rs:7-12",
+    "engine_impl.rs:862",
+    "vote/leader_id.rs:5-13"
+   ],
+   "impact": "UpdateProgressF's LogId node-id abstraction (base.tla:153-156) is valid only under the model's one-vote-per-term restriction; ElectionSafety meaning depends on it",
+   "why_not_repaired": "needs node ordering -> breaks Permutations symmetry and changes invariant semantics; out of scope for this stage"
+  },
+  {
+   "id": "D3",
+   "status": "coverage limitation, no behavioral repair",
+   "action": "SendAppendEntries / RejectAppendConflict",
+   "detail": "prev cursor = Engine progress row (always a confirmed match, not advanced when m.last <= committed); code's stream binary-searches above matched",
+   "source_evidence": [
+    "new/source/openraft/src/replication/mod.rs:271-342,431-442",
+    "core/replication.rs:133-135"
+   ],
+   "evidence": [
+    "reach_NoReject: no RejectAppendConflict step in 2,324,783 distinct states (180 s timeout)",
+    "reach_NoOverwrite: follower overwrite reachable (violated at 1,987 states)"
+   ]
+  },
+  {
+   "id": "D4",
+   "status": "recorded only (invariants not edited)",
+   "detail": "stale REQ-EVIDENCE line refs/quotes and dead watch targets",
+   "items": [
+    "ElectionSafety: is_granted_by deleted (engine_impl.rs:214, leader.rs:41) -> is_vote_granted leader.rs:50-53, engine_impl.rs:208",
+    "ActiveLeaderHasCommittedVote: engine_impl.rs:897->945; leader_state.rs:72->74",
+    "CommitWithinLocalLog: engine_impl.rs:356/359->375/378; watch fast_commit, calc_commit_log_id, get_match_log_ids deleted",
+    "CommittedLogAgreement: engine_impl.rs:312->331, 455->471; watch get_match_log_ids deleted",
+    "MembershipOrder: engine_impl.rs:558->574, 455->471",
+    "OneOutstandingMembership: quotes replication.rs:150 and engine_impl.rs:370 deleted (now raft_state.rs:126); admin.rs:139->140"
+   ]
+  },
+  {
+   "id": "D5",
+   "status": "comment nits; one line-range fixed in repaired copy",
+   "items": [
+    "LeaderAppendEntries cites core/client.rs (client writes go via core/leader_state.rs:151 -> admin.rs:258 write_entry)",
+    "StartElection comment says progress quorum set; formula uses effectiveConfig (equivalent)",
+    "UpdateCommittedMembership range 555-588 -> 556-590 (fixed)"
+   ]
+  }
+ ],
+ "action_verdicts": {
+  "Init": "OK",
+  "StartElection": "OK",
+  "GrantVote": "OK for update delta; vote-order guard see D2",
+  "LeaderAppendEntries": "OK (LA1-LA4 unit vectors)",
+  "ClientAppend": "OK (unchanged text, new semantics via LeaderAppendEntries)",
+  "ProposeMembership": "OK (guard = has_pending_config admin.rs:137-141)",
+  "UpdateProgressF": "OK",
+  "UpdateEffectiveMembershipF": "OK",
+  "UpdateCommittedF": "OK",
+  "CalcServerState": "OK",
+  "HandleUpdateMatched": "OK",
+  "SendAppendEntries": "OK abstraction; coverage D3",
+  "DeliverAppendEntries": "OK (AEc vector); vote check D2",
+  "RejectAppendConflict": "OK (AEpc, AEne vectors); vote check D2",
+  "HandleVoteResp": "OK (HVR)",
+  "UpdateProgress": "OK (UPnl, UPseq, UPG)",
+  "UpdateEffectiveMembership": "OK (UEM0, UEMl, UPG)",
+  "ProgressUpdateValue": "OK",
+  "FollowerCommitEntries": "OK",
+  "UpdateCommittedMembership": "D1 repaired",
+  "Crash": "OK",
+  "Recover": "OK",
+  "LoseMessage": "OK",
+  "DiscardNegativeAck": "OK",
+  "PromoteCommittedMembership": "removed; OK (no standalone promotion in new code)"
+ },
+ "probe": {
+  "module": "out/probe/Probe.tla",
+  "configs": [
+   "out/probe/Probe.cfg",
+   "out/probe/ProbeUCM.cfg",
+   "out/probe/ProbeUCMtests.cfg"
+  ],
+  "vectors": {
+   "LA1": "leader_append_entries_test::fast_commit",
+   "LA2": "::fast_commit_upto_membership_entry",
+   "LA3": "::fast_commit_membership_no_voter_change (learner dropped)",
+   "LA4": "::fast_commit_if_membership_voter_change_to_1",
+   "UPnl": "update_progress_test::no_leader",
+   "UPseq": "update_progress_test::update_leader_progress (4 steps)",
+   "UEM0": "update_effective_membership_test::at_index_0_is_allowed",
+   "UEMl": "::for_leader",
+   "AEc": "handle_append_entries_req_test::entries_conflict",
+   "AEpc": "::prev_log_id_conflict",
+   "AEne": "::prev_log_id_not_exists",
+   "HVR": "handle_vote_resp_test quorum granted",
+   "EL": "elect_test single voter",
+   "UPG": "progress::vec_progress_upgrade_quorum_set via Engine (7 steps, derived engine values)",
+   "UCM": "derived from engine_impl.rs:556-590,753-760",
+   "UCMt0/2/3/4": "update_committed_membership_test at_index_0/2/3/4"
+  },
+  "mutation_check": {
+   "m1 (drop current-leader commit check)": "caught",
+   "m2 (drop pre-membership update_progress)": "caught"
+  }
+ },
+ "tlc_runs": [
+  {
+   "tag": "base_MC_hunt_s1_progress",
+   "module": "Update",
+   "config": "MC_hunt_s1_progress.cfg",
+   "spec_dir": "new/spec",
+   "exit_code": 0,
+   "duration_s": 5.83,
+   "distinct_states": 17130,
+   "outcome": "pass (complete, no violation)",
+   "log": "out/tlc/base_MC_hunt_s1_progress.log",
+   "command": "out/scripts/run_tlc.sh new/spec Update MC_hunt_s1_progress.cfg base_MC_hunt_s1_progress"
+  },
+  {
+   "tag": "base_MC_hunt_s2_membership",
+   "module": "Update",
+   "config": "MC_hunt_s2_membership.cfg",
+   "spec_dir": "new/spec",
+   "exit_code": 0,
+   "duration_s": 9.95,
+   "distinct_states": 55571,
+   "outcome": "pass (complete, no violation)",
+   "log": "out/tlc/base_MC_hunt_s2_membership.log",
+   "command": "out/scripts/run_tlc.sh new/spec Update MC_hunt_s2_membership.cfg base_MC_hunt_s2_membership"
+  },
+  {
+   "tag": "base_MC_hunt_s3_follower_commit",
+   "module": "Update",
+   "config": "MC_hunt_s3_follower_commit.cfg",
+   "spec_dir": "new/spec",
+   "exit_code": 0,
+   "duration_s": 4.17,
+   "distinct_states": 8115,
+   "outcome": "pass (complete, no violation)",
+   "log": "out/tlc/base_MC_hunt_s3_follower_commit.log",
+   "command": "out/scripts/run_tlc.sh new/spec Update MC_hunt_s3_follower_commit.cfg base_MC_hunt_s3_follower_commit"
+  },
+  {
+   "tag": "base_MC_hunt_s4_election",
+   "module": "Update",
+   "config": "MC_hunt_s4_election.cfg",
+   "spec_dir": "new/spec",
+   "exit_code": 0,
+   "duration_s": 4.95,
+   "distinct_states": 30606,
+   "outcome": "pass (complete, no violation)",
+   "log": "out/tlc/base_MC_hunt_s4_election.log",
+   "command": "out/scripts/run_tlc.sh new/spec Update MC_hunt_s4_election.cfg base_MC_hunt_s4_election"
+  },
+  {
+   "tag": "base_MC_hunt_u1_append_commit",
+   "module": "Update",
+   "config": "MC_hunt_u1_append_commit.cfg",
+   "spec_dir": "new/spec",
+   "exit_code": 124,
+   "duration_s": 180.11,
+   "distinct_states": 1100458,
+   "outcome": "timeout at 180 s, no violation in explored prefix",
+   "log": "out/tlc/base_MC_hunt_u1_append_commit.log",
+   "command": "out/scripts/run_tlc.sh new/spec Update MC_hunt_u1_append_commit.cfg base_MC_hunt_u1_append_commit"
+  },
+  {
+   "tag": "base_MC_hunt_u2_reelection",
+   "module": "Update",
+   "config": "MC_hunt_u2_reelection.cfg",
+   "spec_dir": "new/spec",
+   "exit_code": 124,
+   "duration_s": 180.18,
+   "distinct_states": 1834770,
+   "outcome": "timeout at 180 s, no violation in explored prefix",
+   "log": "out/tlc/base_MC_hunt_u2_reelection.log",
+   "command": "out/scripts/run_tlc.sh new/spec Update MC_hunt_u2_reelection.cfg base_MC_hunt_u2_reelection"
+  },
+  {
+   "tag": "base_MC_hunt_u3_follower_promotion",
+   "module": "Update",
+   "config": "MC_hunt_u3_follower_promotion.cfg",
+   "spec_dir": "new/spec",
+   "exit_code": 124,
+   "duration_s": 180.11,
+   "distinct_states": 1558680,
+   "outcome": "timeout at 180 s, no violation in explored prefix",
+   "log": "out/tlc/base_MC_hunt_u3_follower_promotion.log",
+   "command": "out/scripts/run_tlc.sh new/spec Update MC_hunt_u3_follower_promotion.cfg base_MC_hunt_u3_follower_promotion"
+  },
+  {
+   "tag": "base_MC_reach_commit",
+   "module": "Update",
+   "config": "MC_reach_commit.cfg",
+   "spec_dir": "new/spec",
+   "exit_code": 12,
+   "duration_s": 2.7,
+   "distinct_states": 38,
+   "outcome": "violation: NotReachCommitWitness",
+   "log": "out/tlc/base_MC_reach_commit.log",
+   "command": "out/scripts/run_tlc.sh new/spec Update MC_reach_commit.cfg base_MC_reach_commit"
+  },
+  {
+   "tag": "base_MC_reach_ev_TwoCommitted",
+   "module": "Update",
+   "config": "MC_reach_ev_TwoCommitted.cfg",
+   "spec_dir": "new/spec",
+   "exit_code": 12,
+   "duration_s": 3.86,
+   "distinct_states": 6488,
+   "outcome": "violation: NotReachTwoCommitted",
+   "log": "out/tlc/base_MC_reach_ev_TwoCommitted.log",
+   "command": "out/scripts/run_tlc.sh new/spec Update MC_reach_ev_TwoCommitted.cfg base_MC_reach_ev_TwoCommitted"
+  },
+  {
+   "tag": "base_MC_reach_ev_TwoLeaders",
+   "module": "Update",
+   "config": "MC_reach_ev_TwoLeaders.cfg",
+   "spec_dir": "new/spec",
+   "exit_code": 12,
+   "duration_s": 2.3,
+   "distinct_states": 112,
+   "outcome": "violation: NotReachTwoLeaders",
+   "log": "out/tlc/base_MC_reach_ev_TwoLeaders.log",
+   "command": "out/scripts/run_tlc.sh new/spec Update MC_reach_ev_TwoLeaders.cfg base_MC_reach_ev_TwoLeaders"
+  },
+  {
+   "tag": "base_MC_reach_leader",
+   "module": "Update",
+   "config": "MC_reach_leader.cfg",
+   "spec_dir": "new/spec",
+   "exit_code": 12,
+   "duration_s": 2.0,
+   "distinct_states": 3,
+   "outcome": "violation: NotReachLeader",
+   "log": "out/tlc/base_MC_reach_leader.log",
+   "command": "out/scripts/run_tlc.sh new/spec Update MC_reach_leader.cfg base_MC_reach_leader"
+  },
+  {
+   "tag": "base_MC_reach_membership",
+   "module": "Update",
+   "config": "MC_reach_membership.cfg",
+   "spec_dir": "new/spec",
+   "exit_code": 12,
+   "duration_s": 2.77,
+   "distinct_states": 4,
+   "outcome": "violation: NotReachOutstandingMembership",
+   "log": "out/tlc/base_MC_reach_membership.log",
+   "command": "out/scripts/run_tlc.sh new/spec Update MC_reach_membership.cfg base_MC_reach_membership"
+  },
+  {
+   "tag": "base_MC_reach_u1_append_commit",
+   "module": "Update",
+   "config": "MC_reach_u1_append_commit.cfg",
+   "spec_dir": "new/spec",
+   "exit_code": 13,
+   "duration_s": 9.94,
+   "distinct_states": 84404,
+   "outcome": "violation: NoCommitAtLeaderAppend",
+   "log": "out/tlc/base_MC_reach_u1_append_commit.log",
+   "command": "out/scripts/run_tlc.sh new/spec Update MC_reach_u1_append_commit.cfg base_MC_reach_u1_append_commit"
+  },
+  {
+   "tag": "base_MC_reach_u2_reelection",
+   "module": "Update",
+   "config": "MC_reach_u2_reelection.cfg",
+   "spec_dir": "new/spec",
+   "exit_code": 12,
+   "duration_s": 3.94,
+   "distinct_states": 17589,
+   "outcome": "violation: NotReachReelectedWitness",
+   "log": "out/tlc/base_MC_reach_u2_reelection.log",
+   "command": "out/scripts/run_tlc.sh new/spec Update MC_reach_u2_reelection.cfg base_MC_reach_u2_reelection"
+  },
+  {
+   "tag": "base_MC_reach_u3_follower_promotion",
+   "module": "Update",
+   "config": "MC_reach_u3_follower_promotion.cfg",
+   "spec_dir": "new/spec",
+   "exit_code": 124,
+   "duration_s": 180.13,
+   "distinct_states": 1829055,
+   "outcome": "timeout at 180 s, no violation in explored prefix",
+   "log": "out/tlc/base_MC_reach_u3_follower_promotion.log",
+   "command": "out/scripts/run_tlc.sh new/spec Update MC_reach_u3_follower_promotion.cfg base_MC_reach_u3_follower_promotion"
+  },
+  {
+   "tag": "base_MC_reach_u4_upgrade",
+   "module": "Update",
+   "config": "MC_reach_u4_upgrade.cfg",
+   "spec_dir": "new/spec",
+   "exit_code": 12,
+   "duration_s": 2.01,
+   "distinct_states": 4,
+   "outcome": "violation: NotReachProgressUpgrade",
+   "log": "out/tlc/base_MC_reach_u4_upgrade.log",
+   "command": "out/scripts/run_tlc.sh new/spec Update MC_reach_u4_upgrade.cfg base_MC_reach_u4_upgrade"
+  },
+  {
+   "tag": "base_Update_discharge",
+   "module": "Update",
+   "config": "Update_discharge.cfg",
+   "spec_dir": "new/spec",
+   "exit_code": 124,
+   "duration_s": 180.2,
+   "distinct_states": 1779596,
+   "outcome": "timeout at 180 s, no violation in explored prefix",
+   "log": "out/tlc/base_Update_discharge.log",
+   "command": "out/scripts/run_tlc.sh new/spec Update Update_discharge.cfg base_Update_discharge"
+  },
+  {
+   "tag": "base_Update_focused",
+   "module": "Update",
+   "config": "Update_focused.cfg",
+   "spec_dir": "new/spec",
+   "exit_code": 124,
+   "duration_s": 180.1,
+   "distinct_states": 1302923,
+   "outcome": "timeout at 180 s, no violation in explored prefix",
+   "log": "out/tlc/base_Update_focused.log",
+   "command": "out/scripts/run_tlc.sh new/spec Update Update_focused.cfg base_Update_focused"
+  },
+  {
+   "tag": "base_Update_full",
+   "module": "Update",
+   "config": "Update_full.cfg",
+   "spec_dir": "new/spec",
+   "exit_code": 124,
+   "duration_s": 180.15,
+   "distinct_states": 1615352,
+   "outcome": "timeout at 180 s, no violation in explored prefix",
+   "log": "out/tlc/base_Update_full.log",
+   "command": "out/scripts/run_tlc.sh new/spec Update Update_full.cfg base_Update_full"
+  },
+  {
+   "tag": "base_Update_open",
+   "module": "Update",
+   "config": "Update_open.cfg",
+   "spec_dir": "new/spec",
+   "exit_code": 124,
+   "duration_s": 180.13,
+   "distinct_states": 1650932,
+   "outcome": "timeout at 180 s, no violation in explored prefix",
+   "log": "out/tlc/base_Update_open.log",
+   "command": "out/scripts/run_tlc.sh new/spec Update Update_open.cfg base_Update_open"
+  },
+  {
+   "tag": "probeUCM_base",
+   "module": "Probe",
+   "config": "ProbeUCM.cfg",
+   "spec_dir": "new/spec",
+   "exit_code": 12,
+   "duration_s": 1.37,
+   "distinct_states": 10,
+   "outcome": "violation: PostOK",
+   "log": "out/tlc/probeUCM_base.log",
+   "command": "EXTRA=out/probe out/scripts/run_tlc.sh new/spec Probe ProbeUCM.cfg probeUCM_base"
+  },
+  {
+   "tag": "probeUCM_repaired",
+   "module": "Probe",
+   "config": "ProbeUCM.cfg",
+   "spec_dir": "out/repaired-spec",
+   "exit_code": 0,
+   "duration_s": 1.19,
+   "distinct_states": 10,
+   "outcome": "pass (complete, no violation)",
+   "log": "out/tlc/probeUCM_repaired.log",
+   "command": "EXTRA=out/probe out/scripts/run_tlc.sh out/repaired-spec Probe ProbeUCM.cfg probeUCM_repaired"
+  },
+  {
+   "tag": "probeUCMtests_base",
+   "module": "Probe",
+   "config": "ProbeUCMtests.cfg",
+   "spec_dir": "new/spec",
+   "exit_code": 0,
+   "duration_s": 1.18,
+   "distinct_states": 8,
+   "outcome": "pass (complete, no violation)",
+   "log": "out/tlc/probeUCMtests_base.log",
+   "command": "EXTRA=out/probe out/scripts/run_tlc.sh new/spec Probe ProbeUCMtests.cfg probeUCMtests_base"
+  },
+  {
+   "tag": "probeUCMtests_repaired",
+   "module": "Probe",
+   "config": "ProbeUCMtests.cfg",
+   "spec_dir": "out/repaired-spec",
+   "exit_code": 0,
+   "duration_s": 1.22,
+   "distinct_states": 8,
+   "outcome": "pass (complete, no violation)",
+   "log": "out/tlc/probeUCMtests_repaired.log",
+   "command": "EXTRA=out/probe out/scripts/run_tlc.sh out/repaired-spec Probe ProbeUCMtests.cfg probeUCMtests_repaired"
+  },
+  {
+   "tag": "probe_base",
+   "module": "Probe",
+   "config": "Probe.cfg",
+   "spec_dir": "new/spec",
+   "exit_code": 0,
+   "duration_s": 1.49,
+   "distinct_states": 37,
+   "outcome": "pass (complete, no violation)",
+   "log": "out/tlc/probe_base.log",
+   "command": "EXTRA=out/probe out/scripts/run_tlc.sh new/spec Probe Probe.cfg probe_base"
+  },
+  {
+   "tag": "probe_mut_m1",
+   "module": "Probe",
+   "config": "Probe.cfg",
+   "spec_dir": "mutant copy of new/spec (deleted after run)",
+   "exit_code": 12,
+   "duration_s": 0.92,
+   "distinct_states": 27,
+   "outcome": "violation: PostOK",
+   "log": "out/tlc/probe_mut_m1.log",
+   "command": "EXTRA=out/probe out/scripts/run_tlc.sh <mutant dir> Probe Probe.cfg probe_mut_m1"
+  },
+  {
+   "tag": "probe_mut_m2",
+   "module": "Probe",
+   "config": "Probe.cfg",
+   "spec_dir": "mutant copy of new/spec (deleted after run)",
+   "exit_code": 12,
+   "duration_s": 0.95,
+   "distinct_states": 29,
+   "outcome": "violation: PostOK",
+   "log": "out/tlc/probe_mut_m2.log",
+   "command": "EXTRA=out/probe out/scripts/run_tlc.sh <mutant dir> Probe Probe.cfg probe_mut_m2"
+  },
+  {
+   "tag": "probe_repaired",
+   "module": "Probe",
+   "config": "Probe.cfg",
+   "spec_dir": "out/repaired-spec",
+   "exit_code": 0,
+   "duration_s": 1.17,
+   "distinct_states": 37,
+   "outcome": "pass (complete, no violation)",
+   "log": "out/tlc/probe_repaired.log",
+   "command": "EXTRA=out/probe out/scripts/run_tlc.sh out/repaired-spec Probe Probe.cfg probe_repaired"
+  },
+  {
+   "tag": "reach_NoOverwrite",
+   "module": "Reach",
+   "config": "Reach_NoOverwrite.cfg",
+   "spec_dir": "new/spec",
+   "exit_code": 13,
+   "duration_s": 1.68,
+   "distinct_states": 1987,
+   "outcome": "violation: NoOverwrite",
+   "log": "out/tlc/reach_NoOverwrite.log",
+   "command": "EXTRA=out/reach out/scripts/run_tlc.sh new/spec Reach Reach_NoOverwrite.cfg reach_NoOverwrite"
+  },
+  {
+   "tag": "reach_NoReject",
+   "module": "Reach",
+   "config": "Reach_NoReject.cfg",
+   "spec_dir": "new/spec",
+   "exit_code": 124,
+   "duration_s": 180.1,
+   "distinct_states": 2324783,
+   "outcome": "timeout at 180 s, no violation in explored prefix",
+   "log": "out/tlc/reach_NoReject.log",
+   "command": "EXTRA=out/reach out/scripts/run_tlc.sh new/spec Reach Reach_NoReject.cfg reach_NoReject"
+  },
+  {
+   "tag": "rep_MC_hunt_s1_progress",
+   "module": "Update",
+   "config": "MC_hunt_s1_progress.cfg",
+   "spec_dir": "out/repaired-spec",
+   "exit_code": 0,
+   "duration_s": 3.67,
+   "distinct_states": 17130,
+   "outcome": "pass (complete, no violation)",
+   "log": "out/tlc/rep_MC_hunt_s1_progress.log",
+   "command": "out/scripts/run_tlc.sh out/repaired-spec Update MC_hunt_s1_progress.cfg rep_MC_hunt_s1_progress"
+  },
+  {
+   "tag": "rep_MC_hunt_s2_membership",
+   "module": "Update",
+   "config": "MC_hunt_s2_membership.cfg",
+   "spec_dir": "out/repaired-spec",
+   "exit_code": 0,
+   "duration_s": 7.48,
+   "distinct_states": 55571,
+   "outcome": "pass (complete, no violation)",
+   "log": "out/tlc/rep_MC_hunt_s2_membership.log",
+   "command": "out/scripts/run_tlc.sh out/repaired-spec Update MC_hunt_s2_membership.cfg rep_MC_hunt_s2_membership"
+  },
+  {
+   "tag": "rep_MC_hunt_s3_follower_commit",
+   "module": "Update",
+   "config": "MC_hunt_s3_follower_commit.cfg",
+   "spec_dir": "out/repaired-spec",
+   "exit_code": 0,
+   "duration_s": 2.62,
+   "distinct_states": 8115,
+   "outcome": "pass (complete, no violation)",
+   "log": "out/tlc/rep_MC_hunt_s3_follower_commit.log",
+   "command": "out/scripts/run_tlc.sh out/repaired-spec Update MC_hunt_s3_follower_commit.cfg rep_MC_hunt_s3_follower_commit"
+  },
+  {
+   "tag": "rep_MC_hunt_s4_election",
+   "module": "Update",
+   "config": "MC_hunt_s4_election.cfg",
+   "spec_dir": "out/repaired-spec",
+   "exit_code": 0,
+   "duration_s": 3.44,
+   "distinct_states": 30606,
+   "outcome": "pass (complete, no violation)",
+   "log": "out/tlc/rep_MC_hunt_s4_election.log",
+   "command": "out/scripts/run_tlc.sh out/repaired-spec Update MC_hunt_s4_election.cfg rep_MC_hunt_s4_election"
+  },
+  {
+   "tag": "rep_MC_reach_u1_append_commit",
+   "module": "Update",
+   "config": "MC_reach_u1_append_commit.cfg",
+   "spec_dir": "out/repaired-spec",
+   "exit_code": 13,
+   "duration_s": 5.48,
+   "distinct_states": 53218,
+   "outcome": "violation: NoCommitAtLeaderAppend",
+   "log": "out/tlc/rep_MC_reach_u1_append_commit.log",
+   "command": "out/scripts/run_tlc.sh out/repaired-spec Update MC_reach_u1_append_commit.cfg rep_MC_reach_u1_append_commit"
+  },
+  {
+   "tag": "rep_MC_reach_u4_upgrade",
+   "module": "Update",
+   "config": "MC_reach_u4_upgrade.cfg",
+   "spec_dir": "out/repaired-spec",
+   "exit_code": 12,
+   "duration_s": 1.39,
+   "distinct_states": 4,
+   "outcome": "violation: NotReachProgressUpgrade",
+   "log": "out/tlc/rep_MC_reach_u4_upgrade.log",
+   "command": "out/scripts/run_tlc.sh out/repaired-spec Update MC_reach_u4_upgrade.cfg rep_MC_reach_u4_upgrade"
+  }
+ ],
+ "limitations": [
+  "L1 bounded: all >=1M-state configs timed out at 180 s",
+  "L2 no trace replay (no build/traces); probe is a hand-transcribed substitute",
+  "L3 D2 decision pending",
+  "L4 unchanged pre-existing simplifications (non-joint AllowedConfigs, blank entry not forced, no learners, no removed-leader step-down, restart membership not re-derived)",
+  "L5 code paths outside Next (update_committed_membership without progress upgrade; revert-to-follower/install-snapshot keep leader data)",
+  "L6 cursor abstraction leaves conflict path unexplored"
+ ]
+}

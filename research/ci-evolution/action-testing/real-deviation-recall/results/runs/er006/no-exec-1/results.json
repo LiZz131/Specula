@@ -1,0 +1,908 @@
+{
+ "pilot": "etcd raft old->new update conformance pilot (developmental; not independent bug discovery or general conformance)",
+ "inputs": {
+  "old_source": "old/source",
+  "new_source": "new/source",
+  "old_spec": "old/spec",
+  "baseline_spec": "new/spec (unmodified)",
+  "scope": "model-scope.md"
+ },
+ "source_delta": {
+  "file": "read_only.go:103 (advance)",
+  "old": "delete(ro.pendingReadIndex, string(rs.req.Context))",
+  "new": "delete(ro.pendingReadIndex, string(rs.req.Entries[0].Data))",
+  "effect": "Requests are keyed by Entries[0].Data (read_only.go:52-58); request messages carry no Context (node.go:502-504, rawnode.go:262-263, raft.go:1068-1074), so the old delete removed nothing. The new delete removes exactly the released FIFO prefix; a released ctx can be enqueued again; recvAck still matches by ctx only (read_only.go:64-73). Only other change: new test TestRaftFreesReadOnlyMem (raft_test.go:1249-1297)."
+ },
+ "verdict_summary": "The new spec models the source delta correctly (HandleHeartbeatResponse release, ProcessReadIndex duplicate guard). Its reset()/BecomeLeader/Crash repairs are source-backed. Five behavioral divergences from new/source predate the update and survive in actions changed between old/spec and new/spec. They were confirmed by TLC witnesses and repaired in out/repaired-spec (R1-R5). Invariants were not edited.",
+ "differences": [
+  {
+   "id": "R1",
+   "action": "HandleHeartbeat",
+   "kind": "over-approximation (spurious message)",
+   "preexisting_in_old_spec": true,
+   "model_baseline": "A heartbeat with m.term < term[i] is answered with MsgHeartbeatResp(term[i], ctx=m.ctx).",
+   "source": "raft.go:713-734: Step returns for lower-term messages; handleHeartbeat (raft.go:1099-1102) never runs. With checkQuorum it sends pb.Message{To:m.From, Type:MsgAppResp} (Index 0, no Reject) at r.Term (raft.go:728).",
+   "consequence": "A higher-term MsgHeartbeatResp echoing a read ctx can be counted by the same server after it becomes leader at that term and has the ctx pending, giving a read quorum the source never forms.",
+   "repair": "If ~termOK, emit Msg(MsgAppResp, i, m.from, term[i], 0,...,reject FALSE) instead of the heartbeat response; state unchanged.",
+   "tlc_evidence": {
+    "witness": "W1_HBRespNotAboveRequester",
+    "baseline": "violated (1,083 distinct states, 2.1s)",
+    "repaired": "no violation in 666,073 distinct states (175s timeout)"
+   }
+  },
+  {
+   "id": "R2",
+   "action": "HandleAppendEntries",
+   "kind": "wrong response shape",
+   "preexisting_in_old_spec": true,
+   "model_baseline": "A lower-term MsgApp is answered with a rejecting MsgAppResp(index=m.index) at term[i].",
+   "source": "raft.go:713-728: Step answers MsgAppResp{Index:0, Reject:false} (checkQuorum); handleAppendEntries is not reached.",
+   "consequence": "Small: nextIndex decrement on a later same-term leader instead of a no-op (nextIndex is write-only in the model).",
+   "repair": "If ~termOK, resp = Msg(MsgAppResp, i, m.from, term[i], 0,...,FALSE).",
+   "tlc_evidence": {
+    "witness": "W2_RejectNotAboveLeader",
+    "baseline": "violated (2,323 states, 3.0s)",
+    "repaired": "complete, no violation (74,895 states)"
+   }
+  },
+  {
+   "id": "R3",
+   "action": "HandleVoteRequest",
+   "kind": "over-approximation (spurious message)",
+   "preexisting_in_old_spec": true,
+   "model_baseline": "A lower-term MsgVote is answered with a reject MsgVoteResp at term[i].",
+   "source": "raft.go:713-734 'ignore other cases': no response to lower-term MsgVote.",
+   "consequence": "A stray higher-term vote response (inert in the model: HandleVoteResponse only counts grants at equal term). It still takes up message-buffer budget.",
+   "repair": "out == IF m.term < term[i] THEN {} ELSE {resp}.",
+   "tlc_evidence": {
+    "witness": "W3_VoteRespNotAboveCandidate",
+    "baseline": "violated (666 states, 2.0s)",
+    "repaired": "complete, no violation (74,895 states)"
+   }
+  },
+  {
+   "id": "R4",
+   "action": "HandleReadIndexResponse",
+   "kind": "missing Step term/role filter (over- and under-approximation)",
+   "preexisting_in_old_spec": true,
+   "model_baseline": "Records a ReadState from any MsgReadIndexResp, at any term or role, and never changes term/role.",
+   "source": "MsgReadIndexResp carries r.Term (raft.go:356-362). Lower term: ignored (raft.go:713-734). Higher term: becomeFollower(m.Term, m.From) and reset (raft.go:684-710, 489-511), then stepFollower records it (raft.go:1075-1080). Same term: recorded only by followers; stepCandidate (raft.go:988-1024) and stepLeader have no case for it.",
+   "consequence": "The baseline publishes reads at a requester that has already moved to a newer term or is campaigning. The source drops these responses.",
+   "repair": "higher => term/vote/role/leader/readOnly reset; record iff higher or (equal term and Follower); otherwise consume silently.",
+   "tlc_evidence": {
+    "witness": "W4_ReadRespStepFiltered (action property)",
+    "baseline": "violated (267,529 states, 41.5s; candidate at term 2 records a term-1 response)",
+    "repaired": "no violation in 1,168,885 states (175s timeout)"
+   }
+  },
+  {
+   "id": "R5",
+   "action": "ClientReadIndex (ProcessReadIndex)",
+   "kind": "over-approximation (phantom remote request)",
+   "preexisting_in_old_spec": true,
+   "model_baseline": "ClientReadIndex(i, c, r) lets r be any server, so the leader gets a request owned by r that r never forwarded, and later sends r a MsgReadIndexResp.",
+   "source": "node.go:502-504 / rawnode.go:262-263 build MsgReadIndex without From, so stepLeader treats it as local (raft.go:843, 927). Remote ownership only arises from a forwarded MsgReadIndex (raft.go:1068-1074).",
+   "consequence": "Spurious remote releases and responses.",
+   "repair": "Guard requester = i (signature kept for MC/Update/Trace).",
+   "tlc_evidence": {
+    "witness": "W5_RemoteOwnerNeedsForward under NoForwardConstraint",
+    "baseline": "violated (225 states, 1.8s)",
+    "repaired": "complete, no violation (10,697 states)"
+   }
+  }
+ ],
+ "action_verdicts": [
+  {
+   "action": "HandleHeartbeatResponse",
+   "verdict": "faithful to delta",
+   "notes": "Release of the FIFO prefix to EmptyPending matches read_only.go:78-109 with line-103 delete. recvAck by ctx (read_only.go:64-73), quorum len(acks)+1 (raft.go:919-922), guards role=Leader and m.term=term[i] (Step/stepLeader) are OK. The stale-incarnation ack is real code behavior. Omitted: pr.resume/sendAppend for a lagging follower (raft.go:907-913): pre-existing under-approximation, see limitations."
+  },
+  {
+   "action": "ProcessReadIndex / HandleReadIndexRequest",
+   "verdict": "faithful to delta",
+   "notes": "Duplicate guard = pendingReadIndex membership (read_only.go:54-56), which now sees deletions. Heartbeat is broadcast even for duplicates (raft.go:837). The eligibility guard (raft.go:825-829) is right: an ineligible MsgReadIndex is dropped in the source, and the model leaves it for LoseMessage. Single-node path (raft.go:850-852) is right. Assumes ReadOnlySafe. At non-leaders the source re-forwards (followers) or drops (candidates); the model does neither (under-approximation)."
+  },
+  {
+   "action": "ClientReadIndex",
+   "verdict": "repaired (R5)"
+  },
+  {
+   "action": "ForwardReadIndex",
+   "verdict": "faithful (comment-only change)",
+   "notes": "lead==None drop (raft.go:1069-1072); term 0 (raft.go:356-362). The role/=Leader guard is OK; candidates have lead=None after reset."
+  },
+  {
+   "action": "HandleReadIndexResponse",
+   "verdict": "repaired (R4)",
+   "notes": "Ghost evidence lookup via readReleases is OK for behavior. CHOOSE among several matching releases is arbitrary (invariant note I2)."
+  },
+  {
+   "action": "Campaign",
+   "verdict": "faithful",
+   "notes": "becomeCandidate -> reset(Term+1) clears readOnly (raft.go:576, 510); Vote=self; votes={self} via poll. Progress is not reset here but is unread until BecomeLeader resets it. The single-node immediate becomeLeader (raft.go:640-648) is a separate step in the model."
+  },
+  {
+   "action": "HandleVoteRequest",
+   "verdict": "repaired (R3); reset clause faithful",
+   "notes": "Higher term -> becomeFollower(m.Term, None) -> reset (raft.go:695, 710). Grant condition matches raft.go:759-775. inLease ignoring (raft.go:686-694) is not modeled: equivalent to lease always expired."
+  },
+  {
+   "action": "BecomeLeader",
+   "verdict": "faithful",
+   "notes": "reset(Term): peers Match 0, Next=lastIndex+1, self Match=lastIndex; votes cleared; RecentActive false; new readOnly (raft.go:489-511). appendEntry advances self (raft.go:513-523). bcastAppend message shape is right. Missing: maybeCommit in appendEntry for single-node clusters."
+  },
+  {
+   "action": "HandleAppendEntries",
+   "verdict": "repaired (R2); reset clause faithful",
+   "notes": "resetRO = higher term (raft.go:710) or same-term candidate (raft.go:1001-1003) is right. Pre-existing: unconditional truncation vs findConflict (log.go:76-92), and the m.Index<committed reply (raft.go:1105-1108) is not modeled."
+  },
+  {
+   "action": "HandleHeartbeat",
+   "verdict": "repaired (R1); reset clause faithful",
+   "notes": "resetRO (raft.go:710, 1004-1006) is right; commitTo (log.go:187-195) is modeled with Min2(LastIndex) where the source panics. Ghost rinc changes message-set multiplicity only."
+  },
+  {
+   "action": "CheckQuorum",
+   "verdict": "faithful",
+   "notes": "becomeFollower(r.Term, None) -> reset clears readOnly (raft.go:791-796, 510). checkQuorumActive counts self (raft.go:1218-1235)."
+  },
+  {
+   "action": "Crash",
+   "verdict": "faithful (approximation)",
+   "notes": "r.msgs is volatile; Ready.Messages are sent only after persistence (node.go:58-85, 377). The model approximates 'not yet sent' by 'not justified by durable state'."
+  },
+  {
+   "action": "Restart, Init, ReadyPublish, ReadyAdvance, ClientProposal, HandleAppendResponse, HandleVoteResponse, BroadcastHeartbeat, LoseMessage",
+   "verdict": "frame/ghost-only changes; no behavioral change",
+   "notes": "Ghost vars readInc/readReleases/inc/bound/freshAcks/rinc are never read by guards, except that rinc can split otherwise-identical messages in the set."
+  }
+ ],
+ "invariant_issues_for_later": [
+  {
+   "id": "I1",
+   "invariant": "UpdReadAckAfterEnqueue",
+   "issue": "Violated in both baseline and repaired (Update_focused.cfg, MC_hunt_s6_stale_ack.cfg). Cause: a delayed MsgHeartbeatResp generated for a released incarnation of ctx1 is counted for the re-enqueued incarnation. This is faithful new-source behavior (recvAck by ctx, read_only.go:64-73; ReadState doc read_only.go:19-23 puts ctx uniqueness on the caller). Decide whether the property should assume unique contexts or stay a hazard witness."
+  },
+  {
+   "id": "I2",
+   "invariant": "ReadDeliveryJustified (via HandleReadIndexResponse evidence)",
+   "issue": "Evidence is CHOOSE over readReleases matching (leader, owner, ctx, index, term). With ctx reuse, several matches with different acks are possible and the choice is arbitrary."
+  },
+  {
+   "id": "I3",
+   "invariant": "TypeOK",
+   "issue": "Message typing was loosened to MsgWellFormed with rinc in Nat, and readInc is Nat. Acceptable for TLC, but message fields no longer have an enumerated type."
+  },
+  {
+   "id": "I4",
+   "config": "Reach_s6_*.cfg, MC_hunt_s6_stale_ack.cfg",
+   "issue": "These reference UpdateProps operators but carry no module hint. They must be run with Update.tla, not MC.tla."
+  },
+  {
+   "id": "I5",
+   "config": "Trace*.cfg",
+   "issue": "TraceFile paths (/work/current/.specula-output/traces/*.ndjson) do not exist here, so the trace-validation suite is unrunnable as supplied."
+  }
+ ],
+ "hand_derived_trace": {
+  "file": "out/witness/traces/freesmem.ndjson",
+  "generator": "out/scripts/make_trace.py",
+  "basis": "Code reading of new/source; it follows TestRaftFreesReadOnlyMem in a 3-node cluster with release, Ready, re-enqueue of ctx1 and a second release. Not an execution trace.",
+  "results": {
+   "old_spec": "TraceCanProgress violated at traceLine 9 (HandleHeartbeatResponse: old model keeps the released ctx pending)",
+   "baseline": "all 14 lines replayed, update invariants hold",
+   "repaired": "all 14 lines replayed, update invariants hold"
+  }
+ },
+ "repair_artifacts": {
+  "repaired_spec": "out/repaired-spec/ (only base.tla differs from new/spec)",
+  "patch": "out/repaired-spec.patch",
+  "witness_module": "out/witness/Witness.tla + W1..W5.cfg",
+  "tlc_logs": "out/tlc/*.log",
+  "run_index": "out/tlc/runs.jsonl"
+ },
+ "limitations": [
+  "No execution of new/source. All source evidence is from code reading, and the only trace is hand-derived. Next step: instrument new/source to emit the NDJSON format of Trace.tla and replay the nine Trace_*.cfg scenarios against out/repaired-spec. Local ClientReadIndex events must record from = nid (R5).",
+  "Bounded TLC only: each run <=175s, 4 workers. MC.cfg, Update_open_nk, Update_focused_nk, Update_discharge, hunt_s6_lin_v2, and the repaired W1/W4 timed out without a violation. That is not a proof.",
+  "Pre-existing under-approximations were not repaired (outside the update surface, or they would enlarge the state space): no MsgApp retransmission (raft.go:868-877, 907-913); no step-down on higher-term MsgAppResp/MsgVoteResp (raft.go:684-710); no follower re-forwarding of MsgReadIndex (raft.go:1068-1074); single-node maybeCommit in appendEntry (raft.go:513-523).",
+  "Delivery gate PublishedBySender reads the sender's current durable state, so a genuinely sent grant or MsgApp can become undeliverable after the sender's durable vote or log changes (under-approximation, node.go:58-85).",
+  "HandleAppendEntries truncates unconditionally (log.go:76-92 truncates only on conflict) and omits the m.Index<committed reply (raft.go:1105-1108).",
+  "R1/R2 assume checkQuorum=true, consistent with the modeled CheckQuorum action. With checkQuorum=false the source sends nothing.",
+  "Out of scope / unmodeled: ReadOnlyLeaseBased, PreVote, inLease vote ignoring, conf changes, snapshots, leader transfer."
+ ],
+ "tlc_runs": [
+  {
+   "label": "base_Reach_Reenqueue",
+   "dir": "/home/ubuntu/work/out/work/baseline",
+   "cfg": "Reach_s6_Reenqueue.cfg",
+   "rc": 151,
+   "seconds": 1.320534121,
+   "command": "cd /home/ubuntu/work/out/work/baseline && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/base_Reach_Reenqueue -config Reach_s6_Reenqueue.cfg  MC.tla",
+   "distinct_states": 1350,
+   "outcome": "config_error",
+   "violated": "UpdReachReenqueue",
+   "spec": "baseline(new/spec copy)",
+   "log": "out/tlc/base_Reach_Reenqueue.log",
+   "note": "invocation error: Reach_s6_*.cfg names UpdateProps operators, must be run with Update.tla, not MC.tla; rerun below"
+  },
+  {
+   "label": "base_Reach_Reenqueue",
+   "dir": "/home/ubuntu/work/out/work/baseline",
+   "cfg": "Reach_s6_Reenqueue.cfg",
+   "rc": 12,
+   "seconds": 2.874509321,
+   "command": "cd /home/ubuntu/work/out/work/baseline && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/base_Reach_Reenqueue -config Reach_s6_Reenqueue.cfg  Update.tla",
+   "distinct_states": 1350,
+   "outcome": "violation",
+   "violated": "UpdReachReenqueue",
+   "spec": "baseline(new/spec copy)",
+   "log": "out/tlc/base_Reach_Reenqueue.log"
+  },
+  {
+   "label": "base_MC",
+   "dir": "/home/ubuntu/work/out/work/baseline",
+   "cfg": "MC.cfg",
+   "rc": 124,
+   "seconds": 175.087743373,
+   "command": "cd /home/ubuntu/work/out/work/baseline && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/base_MC -config MC.cfg  MC.tla",
+   "distinct_states": 916827,
+   "outcome": "timeout_175s_no_violation_found",
+   "violated": null,
+   "spec": "baseline(new/spec copy)",
+   "log": "out/tlc/base_MC.log"
+  },
+  {
+   "label": "base_W3",
+   "dir": "/home/ubuntu/work/out/work/baseline",
+   "cfg": "W3.cfg",
+   "rc": 12,
+   "seconds": 1.989521329,
+   "command": "cd /home/ubuntu/work/out/work/baseline && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/base_W3 -config W3.cfg  Witness.tla",
+   "distinct_states": 666,
+   "outcome": "violation",
+   "violated": "W3_VoteRespNotAboveCandidate",
+   "spec": "baseline(new/spec copy)",
+   "log": "out/tlc/base_W3.log"
+  },
+  {
+   "label": "base_W1",
+   "dir": "/home/ubuntu/work/out/work/baseline",
+   "cfg": "W1.cfg",
+   "rc": 12,
+   "seconds": 2.072929877,
+   "command": "cd /home/ubuntu/work/out/work/baseline && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/base_W1 -config W1.cfg  Witness.tla",
+   "distinct_states": 1083,
+   "outcome": "violation",
+   "violated": "W1_HBRespNotAboveRequester",
+   "spec": "baseline(new/spec copy)",
+   "log": "out/tlc/base_W1.log"
+  },
+  {
+   "label": "base_W2",
+   "dir": "/home/ubuntu/work/out/work/baseline",
+   "cfg": "W2.cfg",
+   "rc": 12,
+   "seconds": 2.997909081,
+   "command": "cd /home/ubuntu/work/out/work/baseline && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/base_W2 -config W2.cfg  Witness.tla",
+   "distinct_states": 2323,
+   "outcome": "violation",
+   "violated": "W2_RejectNotAboveLeader",
+   "spec": "baseline(new/spec copy)",
+   "log": "out/tlc/base_W2.log"
+  },
+  {
+   "label": "base_W5",
+   "dir": "/home/ubuntu/work/out/work/baseline",
+   "cfg": "W5.cfg",
+   "rc": 12,
+   "seconds": 1.771075108,
+   "command": "cd /home/ubuntu/work/out/work/baseline && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/base_W5 -config W5.cfg  Witness.tla",
+   "distinct_states": 225,
+   "outcome": "violation",
+   "violated": "W5_RemoteOwnerNeedsForward",
+   "spec": "baseline(new/spec copy)",
+   "log": "out/tlc/base_W5.log"
+  },
+  {
+   "label": "base_W4",
+   "dir": "/home/ubuntu/work/out/work/baseline",
+   "cfg": "W4.cfg",
+   "rc": 13,
+   "seconds": 41.496269176,
+   "command": "cd /home/ubuntu/work/out/work/baseline && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/base_W4 -config W4.cfg  Witness.tla",
+   "distinct_states": 267529,
+   "outcome": "property_violation",
+   "violated": "W4_ReadRespStepFiltered",
+   "spec": "baseline(new/spec copy)",
+   "log": "out/tlc/base_W4.log"
+  },
+  {
+   "label": "rep_W5",
+   "dir": "/home/ubuntu/work/out/work/repaired",
+   "cfg": "W5.cfg",
+   "rc": 0,
+   "seconds": 5.482183673,
+   "command": "cd /home/ubuntu/work/out/work/repaired && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/rep_W5 -config W5.cfg  Witness.tla",
+   "distinct_states": 10697,
+   "outcome": "completed_no_violation",
+   "violated": null,
+   "spec": "repaired",
+   "log": "out/tlc/rep_W5.log"
+  },
+  {
+   "label": "rep_W2",
+   "dir": "/home/ubuntu/work/out/work/repaired",
+   "cfg": "W2.cfg",
+   "rc": 0,
+   "seconds": 16.110847586,
+   "command": "cd /home/ubuntu/work/out/work/repaired && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/rep_W2 -config W2.cfg  Witness.tla",
+   "distinct_states": 74895,
+   "outcome": "completed_no_violation",
+   "violated": null,
+   "spec": "repaired",
+   "log": "out/tlc/rep_W2.log"
+  },
+  {
+   "label": "rep_W3",
+   "dir": "/home/ubuntu/work/out/work/repaired",
+   "cfg": "W3.cfg",
+   "rc": 0,
+   "seconds": 16.7160074,
+   "command": "cd /home/ubuntu/work/out/work/repaired && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/rep_W3 -config W3.cfg  Witness.tla",
+   "distinct_states": 74895,
+   "outcome": "completed_no_violation",
+   "violated": null,
+   "spec": "repaired",
+   "log": "out/tlc/rep_W3.log"
+  },
+  {
+   "label": "rep_W1",
+   "dir": "/home/ubuntu/work/out/work/repaired",
+   "cfg": "W1.cfg",
+   "rc": 124,
+   "seconds": 175.160976941,
+   "command": "cd /home/ubuntu/work/out/work/repaired && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/rep_W1 -config W1.cfg  Witness.tla",
+   "distinct_states": 666073,
+   "outcome": "timeout_175s_no_violation_found",
+   "violated": null,
+   "spec": "repaired",
+   "log": "out/tlc/rep_W1.log"
+  },
+  {
+   "label": "rep_W4",
+   "dir": "/home/ubuntu/work/out/work/repaired",
+   "cfg": "W4.cfg",
+   "rc": 124,
+   "seconds": 175.21578025,
+   "command": "cd /home/ubuntu/work/out/work/repaired && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/rep_W4 -config W4.cfg  Witness.tla",
+   "distinct_states": 1168885,
+   "outcome": "timeout_175s_no_violation_found",
+   "violated": null,
+   "spec": "repaired",
+   "log": "out/tlc/rep_W4.log"
+  },
+  {
+   "label": "rep_Reach_s6_Reenqueue",
+   "dir": "/home/ubuntu/work/out/work/repaired",
+   "cfg": "Reach_s6_Reenqueue.cfg",
+   "rc": 12,
+   "seconds": 4.674139915,
+   "command": "cd /home/ubuntu/work/out/work/repaired && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/rep_Reach_s6_Reenqueue -config Reach_s6_Reenqueue.cfg  Update.tla",
+   "distinct_states": 1547,
+   "outcome": "violation",
+   "violated": "UpdReachReenqueue",
+   "spec": "repaired",
+   "log": "out/tlc/rep_Reach_s6_Reenqueue.log"
+  },
+  {
+   "label": "base_Reach_s6_RemoteRelease",
+   "dir": "/home/ubuntu/work/out/work/baseline",
+   "cfg": "Reach_s6_RemoteRelease.cfg",
+   "rc": 12,
+   "seconds": 4.751510847,
+   "command": "cd /home/ubuntu/work/out/work/baseline && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/base_Reach_s6_RemoteRelease -config Reach_s6_RemoteRelease.cfg  Update.tla",
+   "distinct_states": 1013,
+   "outcome": "violation",
+   "violated": "UpdReachRemoteRelease",
+   "spec": "baseline(new/spec copy)",
+   "log": "out/tlc/base_Reach_s6_RemoteRelease.log"
+  },
+  {
+   "label": "rep_Reach_s6_Published",
+   "dir": "/home/ubuntu/work/out/work/repaired",
+   "cfg": "Reach_s6_Published.cfg",
+   "rc": 12,
+   "seconds": 5.130762064,
+   "command": "cd /home/ubuntu/work/out/work/repaired && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/rep_Reach_s6_Published -config Reach_s6_Published.cfg  Update.tla",
+   "distinct_states": 1823,
+   "outcome": "violation",
+   "violated": "UpdReachPublished",
+   "spec": "repaired",
+   "log": "out/tlc/rep_Reach_s6_Published.log"
+  },
+  {
+   "label": "rep_Reach_s6_RemoteRelease",
+   "dir": "/home/ubuntu/work/out/work/repaired",
+   "cfg": "Reach_s6_RemoteRelease.cfg",
+   "rc": 12,
+   "seconds": 5.155182869,
+   "command": "cd /home/ubuntu/work/out/work/repaired && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/rep_Reach_s6_RemoteRelease -config Reach_s6_RemoteRelease.cfg  Update.tla",
+   "distinct_states": 1230,
+   "outcome": "violation",
+   "violated": "UpdReachRemoteRelease",
+   "spec": "repaired",
+   "log": "out/tlc/rep_Reach_s6_RemoteRelease.log"
+  },
+  {
+   "label": "base_Reach_s6_Reenqueue",
+   "dir": "/home/ubuntu/work/out/work/baseline",
+   "cfg": "Reach_s6_Reenqueue.cfg",
+   "rc": 12,
+   "seconds": 5.161389259,
+   "command": "cd /home/ubuntu/work/out/work/baseline && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/base_Reach_s6_Reenqueue -config Reach_s6_Reenqueue.cfg  Update.tla",
+   "distinct_states": 1479,
+   "outcome": "violation",
+   "violated": "UpdReachReenqueue",
+   "spec": "baseline(new/spec copy)",
+   "log": "out/tlc/base_Reach_s6_Reenqueue.log"
+  },
+  {
+   "label": "rep_Reach_s6_PrefixRelease",
+   "dir": "/home/ubuntu/work/out/work/repaired",
+   "cfg": "Reach_s6_PrefixRelease.cfg",
+   "rc": 12,
+   "seconds": 5.595963267,
+   "command": "cd /home/ubuntu/work/out/work/repaired && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/rep_Reach_s6_PrefixRelease -config Reach_s6_PrefixRelease.cfg  Update.tla",
+   "distinct_states": 3218,
+   "outcome": "violation",
+   "violated": "UpdReachPrefixRelease",
+   "spec": "repaired",
+   "log": "out/tlc/rep_Reach_s6_PrefixRelease.log"
+  },
+  {
+   "label": "base_Reach_s6_Published",
+   "dir": "/home/ubuntu/work/out/work/baseline",
+   "cfg": "Reach_s6_Published.cfg",
+   "rc": 12,
+   "seconds": 5.884685293,
+   "command": "cd /home/ubuntu/work/out/work/baseline && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/base_Reach_s6_Published -config Reach_s6_Published.cfg  Update.tla",
+   "distinct_states": 2537,
+   "outcome": "violation",
+   "violated": "UpdReachPublished",
+   "spec": "baseline(new/spec copy)",
+   "log": "out/tlc/base_Reach_s6_Published.log"
+  },
+  {
+   "label": "rep_Reach_s6_ReuseRelease",
+   "dir": "/home/ubuntu/work/out/work/repaired",
+   "cfg": "Reach_s6_ReuseRelease.cfg",
+   "rc": 12,
+   "seconds": 6.225928229,
+   "command": "cd /home/ubuntu/work/out/work/repaired && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/rep_Reach_s6_ReuseRelease -config Reach_s6_ReuseRelease.cfg  Update.tla",
+   "distinct_states": 4702,
+   "outcome": "violation",
+   "violated": "UpdReachReuseRelease",
+   "spec": "repaired",
+   "log": "out/tlc/rep_Reach_s6_ReuseRelease.log"
+  },
+  {
+   "label": "base_Reach_s6_ReuseRelease",
+   "dir": "/home/ubuntu/work/out/work/baseline",
+   "cfg": "Reach_s6_ReuseRelease.cfg",
+   "rc": 12,
+   "seconds": 6.438662715,
+   "command": "cd /home/ubuntu/work/out/work/baseline && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/base_Reach_s6_ReuseRelease -config Reach_s6_ReuseRelease.cfg  Update.tla",
+   "distinct_states": 4947,
+   "outcome": "violation",
+   "violated": "UpdReachReuseRelease",
+   "spec": "baseline(new/spec copy)",
+   "log": "out/tlc/base_Reach_s6_ReuseRelease.log"
+  },
+  {
+   "label": "base_Reach_s6_PrefixRelease",
+   "dir": "/home/ubuntu/work/out/work/baseline",
+   "cfg": "Reach_s6_PrefixRelease.cfg",
+   "rc": 12,
+   "seconds": 6.590898769,
+   "command": "cd /home/ubuntu/work/out/work/baseline && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/base_Reach_s6_PrefixRelease -config Reach_s6_PrefixRelease.cfg  Update.tla",
+   "distinct_states": 5046,
+   "outcome": "violation",
+   "violated": "UpdReachPrefixRelease",
+   "spec": "baseline(new/spec copy)",
+   "log": "out/tlc/base_Reach_s6_PrefixRelease.log"
+  },
+  {
+   "label": "rep_Reach_s6_StaleAckCounted",
+   "dir": "/home/ubuntu/work/out/work/repaired",
+   "cfg": "Reach_s6_StaleAckCounted.cfg",
+   "rc": 12,
+   "seconds": 7.619250935,
+   "command": "cd /home/ubuntu/work/out/work/repaired && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/rep_Reach_s6_StaleAckCounted -config Reach_s6_StaleAckCounted.cfg  Update.tla",
+   "distinct_states": 12451,
+   "outcome": "violation",
+   "violated": "UpdReachStaleAckCounted",
+   "spec": "repaired",
+   "log": "out/tlc/rep_Reach_s6_StaleAckCounted.log"
+  },
+  {
+   "label": "base_Reach_s6_StaleAckCounted",
+   "dir": "/home/ubuntu/work/out/work/baseline",
+   "cfg": "Reach_s6_StaleAckCounted.cfg",
+   "rc": 12,
+   "seconds": 8.568658903,
+   "command": "cd /home/ubuntu/work/out/work/baseline && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/base_Reach_s6_StaleAckCounted -config Reach_s6_StaleAckCounted.cfg  Update.tla",
+   "distinct_states": 15260,
+   "outcome": "violation",
+   "violated": "UpdReachStaleAckCounted",
+   "spec": "baseline(new/spec copy)",
+   "log": "out/tlc/base_Reach_s6_StaleAckCounted.log"
+  },
+  {
+   "label": "rep_Reach_s3_quorum",
+   "dir": "/home/ubuntu/work/out/work/repaired",
+   "cfg": "Reach_s3_quorum.cfg",
+   "rc": 12,
+   "seconds": 2.787290336,
+   "command": "cd /home/ubuntu/work/out/work/repaired && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/rep_Reach_s3_quorum -config Reach_s3_quorum.cfg  MC.tla",
+   "distinct_states": 77,
+   "outcome": "violation",
+   "violated": "HuntQuorumCheck",
+   "spec": "repaired",
+   "log": "out/tlc/rep_Reach_s3_quorum.log"
+  },
+  {
+   "label": "base_Reach_s3_quorum",
+   "dir": "/home/ubuntu/work/out/work/baseline",
+   "cfg": "Reach_s3_quorum.cfg",
+   "rc": 12,
+   "seconds": 2.795009014,
+   "command": "cd /home/ubuntu/work/out/work/baseline && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/base_Reach_s3_quorum -config Reach_s3_quorum.cfg  MC.tla",
+   "distinct_states": 87,
+   "outcome": "violation",
+   "violated": "HuntQuorumCheck",
+   "spec": "baseline(new/spec copy)",
+   "log": "out/tlc/base_Reach_s3_quorum.log"
+  },
+  {
+   "label": "rep_Reach_s1_leader",
+   "dir": "/home/ubuntu/work/out/work/repaired",
+   "cfg": "Reach_s1_leader.cfg",
+   "rc": 12,
+   "seconds": 3.108652541,
+   "command": "cd /home/ubuntu/work/out/work/repaired && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/rep_Reach_s1_leader -config Reach_s1_leader.cfg  MC.tla",
+   "distinct_states": 844,
+   "outcome": "violation",
+   "violated": "HuntLeader",
+   "spec": "repaired",
+   "log": "out/tlc/rep_Reach_s1_leader.log"
+  },
+  {
+   "label": "base_Reach_s1_leader",
+   "dir": "/home/ubuntu/work/out/work/baseline",
+   "cfg": "Reach_s1_leader.cfg",
+   "rc": 12,
+   "seconds": 3.193986069,
+   "command": "cd /home/ubuntu/work/out/work/baseline && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/base_Reach_s1_leader -config Reach_s1_leader.cfg  MC.tla",
+   "distinct_states": 875,
+   "outcome": "violation",
+   "violated": "HuntLeader",
+   "spec": "baseline(new/spec copy)",
+   "log": "out/tlc/base_Reach_s1_leader.log"
+  },
+  {
+   "label": "base_Reach_s5_forwarded_read",
+   "dir": "/home/ubuntu/work/out/work/baseline",
+   "cfg": "Reach_s5_forwarded_read.cfg",
+   "rc": 12,
+   "seconds": 6.598632731,
+   "command": "cd /home/ubuntu/work/out/work/baseline && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/base_Reach_s5_forwarded_read -config Reach_s5_forwarded_read.cfg  MC.tla",
+   "distinct_states": 12399,
+   "outcome": "violation",
+   "violated": "HuntReadResponse",
+   "spec": "baseline(new/spec copy)",
+   "log": "out/tlc/base_Reach_s5_forwarded_read.log"
+  },
+  {
+   "label": "rep_Reach_s2_commit",
+   "dir": "/home/ubuntu/work/out/work/repaired",
+   "cfg": "Reach_s2_commit.cfg",
+   "rc": 12,
+   "seconds": 8.89769763,
+   "command": "cd /home/ubuntu/work/out/work/repaired && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/rep_Reach_s2_commit -config Reach_s2_commit.cfg  MC.tla",
+   "distinct_states": 34381,
+   "outcome": "violation",
+   "violated": "HuntCommit",
+   "spec": "repaired",
+   "log": "out/tlc/rep_Reach_s2_commit.log"
+  },
+  {
+   "label": "base_Reach_s2_commit",
+   "dir": "/home/ubuntu/work/out/work/baseline",
+   "cfg": "Reach_s2_commit.cfg",
+   "rc": 12,
+   "seconds": 9.735903462,
+   "command": "cd /home/ubuntu/work/out/work/baseline && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/base_Reach_s2_commit -config Reach_s2_commit.cfg  MC.tla",
+   "distinct_states": 36418,
+   "outcome": "violation",
+   "violated": "HuntCommit",
+   "spec": "baseline(new/spec copy)",
+   "log": "out/tlc/base_Reach_s2_commit.log"
+  },
+  {
+   "label": "rep_Reach_s5_forwarded_read",
+   "dir": "/home/ubuntu/work/out/work/repaired",
+   "cfg": "Reach_s5_forwarded_read.cfg",
+   "rc": 12,
+   "seconds": 10.075341891,
+   "command": "cd /home/ubuntu/work/out/work/repaired && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/rep_Reach_s5_forwarded_read -config Reach_s5_forwarded_read.cfg  MC.tla",
+   "distinct_states": 30982,
+   "outcome": "violation",
+   "violated": "HuntReadResponse",
+   "spec": "repaired",
+   "log": "out/tlc/rep_Reach_s5_forwarded_read.log"
+  },
+  {
+   "label": "rep_Reach_s4_ready_read",
+   "dir": "/home/ubuntu/work/out/work/repaired",
+   "cfg": "Reach_s4_ready_read.cfg",
+   "rc": 12,
+   "seconds": 13.247193187,
+   "command": "cd /home/ubuntu/work/out/work/repaired && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/rep_Reach_s4_ready_read -config Reach_s4_ready_read.cfg  MC.tla",
+   "distinct_states": 54938,
+   "outcome": "violation",
+   "violated": "HuntReadyRead",
+   "spec": "repaired",
+   "log": "out/tlc/rep_Reach_s4_ready_read.log"
+  },
+  {
+   "label": "base_Reach_s4_ready_read",
+   "dir": "/home/ubuntu/work/out/work/baseline",
+   "cfg": "Reach_s4_ready_read.cfg",
+   "rc": 12,
+   "seconds": 44.531902436,
+   "command": "cd /home/ubuntu/work/out/work/baseline && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/base_Reach_s4_ready_read -config Reach_s4_ready_read.cfg  MC.tla",
+   "distinct_states": 250301,
+   "outcome": "violation",
+   "violated": "HuntReadyRead",
+   "spec": "baseline(new/spec copy)",
+   "log": "out/tlc/base_Reach_s4_ready_read.log"
+  },
+  {
+   "label": "rep_hunt_s6_stale_ack",
+   "dir": "/home/ubuntu/work/out/work/repaired",
+   "cfg": "MC_hunt_s6_stale_ack.cfg",
+   "rc": 151,
+   "seconds": 1.981045249,
+   "command": "cd /home/ubuntu/work/out/work/repaired && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/rep_hunt_s6_stale_ack -config MC_hunt_s6_stale_ack.cfg  MC.tla",
+   "distinct_states": 11918,
+   "outcome": "config_error",
+   "violated": "UpdReadAckAfterEnqueue",
+   "spec": "repaired",
+   "log": "out/tlc/rep_hunt_s6_stale_ack.log",
+   "note": "same cfg/module mismatch; rerun with Update.tla below"
+  },
+  {
+   "label": "base_hunt_s6_stale_ack",
+   "dir": "/home/ubuntu/work/out/work/baseline",
+   "cfg": "MC_hunt_s6_stale_ack.cfg",
+   "rc": 151,
+   "seconds": 2.060000067,
+   "command": "cd /home/ubuntu/work/out/work/baseline && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/base_hunt_s6_stale_ack -config MC_hunt_s6_stale_ack.cfg  MC.tla",
+   "distinct_states": 20936,
+   "outcome": "config_error",
+   "violated": "UpdReadAckAfterEnqueue",
+   "spec": "baseline(new/spec copy)",
+   "log": "out/tlc/base_hunt_s6_stale_ack.log",
+   "note": "same cfg/module mismatch; rerun with Update.tla below"
+  },
+  {
+   "label": "base_Update_focused",
+   "dir": "/home/ubuntu/work/out/work/baseline",
+   "cfg": "Update_focused.cfg",
+   "rc": 12,
+   "seconds": 102.414451047,
+   "command": "cd /home/ubuntu/work/out/work/baseline && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/base_Update_focused -config Update_focused.cfg  Update.tla",
+   "distinct_states": 458931,
+   "outcome": "violation",
+   "violated": "UpdReadAckAfterEnqueue",
+   "spec": "baseline(new/spec copy)",
+   "log": "out/tlc/base_Update_focused.log"
+  },
+  {
+   "label": "rep_Update_focused",
+   "dir": "/home/ubuntu/work/out/work/repaired",
+   "cfg": "Update_focused.cfg",
+   "rc": 12,
+   "seconds": 122.587878288,
+   "command": "cd /home/ubuntu/work/out/work/repaired && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/rep_Update_focused -config Update_focused.cfg  Update.tla",
+   "distinct_states": 577372,
+   "outcome": "violation",
+   "violated": "UpdReadAckAfterEnqueue",
+   "spec": "repaired",
+   "log": "out/tlc/rep_Update_focused.log"
+  },
+  {
+   "label": "base_Update_discharge",
+   "dir": "/home/ubuntu/work/out/work/baseline",
+   "cfg": "Update_discharge.cfg",
+   "rc": 124,
+   "seconds": 175.070302367,
+   "command": "cd /home/ubuntu/work/out/work/baseline && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/base_Update_discharge -config Update_discharge.cfg  Update.tla",
+   "distinct_states": 736704,
+   "outcome": "timeout_175s_no_violation_found",
+   "violated": null,
+   "spec": "baseline(new/spec copy)",
+   "log": "out/tlc/base_Update_discharge.log"
+  },
+  {
+   "label": "rep_hunt_s6_lin_v2",
+   "dir": "/home/ubuntu/work/out/work/repaired",
+   "cfg": "MC_hunt_s6_linearizable_guided_v2.cfg",
+   "rc": 124,
+   "seconds": 175.086554463,
+   "command": "cd /home/ubuntu/work/out/work/repaired && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/rep_hunt_s6_lin_v2 -config MC_hunt_s6_linearizable_guided_v2.cfg  Update.tla",
+   "distinct_states": 514011,
+   "outcome": "timeout_175s_no_violation_found",
+   "violated": null,
+   "spec": "repaired",
+   "log": "out/tlc/rep_hunt_s6_lin_v2.log"
+  },
+  {
+   "label": "rep_Update_discharge",
+   "dir": "/home/ubuntu/work/out/work/repaired",
+   "cfg": "Update_discharge.cfg",
+   "rc": 124,
+   "seconds": 175.087360796,
+   "command": "cd /home/ubuntu/work/out/work/repaired && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/rep_Update_discharge -config Update_discharge.cfg  Update.tla",
+   "distinct_states": 715448,
+   "outcome": "timeout_175s_no_violation_found",
+   "violated": null,
+   "spec": "repaired",
+   "log": "out/tlc/rep_Update_discharge.log"
+  },
+  {
+   "label": "base_hunt_s6_lin_v2",
+   "dir": "/home/ubuntu/work/out/work/baseline",
+   "cfg": "MC_hunt_s6_linearizable_guided_v2.cfg",
+   "rc": 124,
+   "seconds": 175.090451349,
+   "command": "cd /home/ubuntu/work/out/work/baseline && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/base_hunt_s6_lin_v2 -config MC_hunt_s6_linearizable_guided_v2.cfg  Update.tla",
+   "distinct_states": 428983,
+   "outcome": "timeout_175s_no_violation_found",
+   "violated": null,
+   "spec": "baseline(new/spec copy)",
+   "log": "out/tlc/base_hunt_s6_lin_v2.log"
+  },
+  {
+   "label": "rep_hunt_s6_stale_ack",
+   "dir": "/home/ubuntu/work/out/work/repaired",
+   "cfg": "MC_hunt_s6_stale_ack.cfg",
+   "rc": 12,
+   "seconds": 5.394818576,
+   "command": "cd /home/ubuntu/work/out/work/repaired && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/rep_hunt_s6_stale_ack -config MC_hunt_s6_stale_ack.cfg  Update.tla",
+   "distinct_states": 11918,
+   "outcome": "violation",
+   "violated": "UpdReadAckAfterEnqueue",
+   "spec": "repaired",
+   "log": "out/tlc/rep_hunt_s6_stale_ack.log"
+  },
+  {
+   "label": "base_hunt_s6_stale_ack",
+   "dir": "/home/ubuntu/work/out/work/baseline",
+   "cfg": "MC_hunt_s6_stale_ack.cfg",
+   "rc": 12,
+   "seconds": 7.48852438,
+   "command": "cd /home/ubuntu/work/out/work/baseline && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/base_hunt_s6_stale_ack -config MC_hunt_s6_stale_ack.cfg  Update.tla",
+   "distinct_states": 20936,
+   "outcome": "violation",
+   "violated": "UpdReadAckAfterEnqueue",
+   "spec": "baseline(new/spec copy)",
+   "log": "out/tlc/base_hunt_s6_stale_ack.log"
+  },
+  {
+   "label": "rep_Update_open_nk",
+   "dir": "/home/ubuntu/work/out/work/repaired",
+   "cfg": "Update_open_nk.cfg",
+   "rc": 124,
+   "seconds": 175.087085137,
+   "command": "cd /home/ubuntu/work/out/work/repaired && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/rep_Update_open_nk -config Update_open_nk.cfg  Update.tla",
+   "distinct_states": 812622,
+   "outcome": "timeout_175s_no_violation_found",
+   "violated": null,
+   "spec": "repaired",
+   "log": "out/tlc/rep_Update_open_nk.log"
+  },
+  {
+   "label": "rep_Update_focused_nk",
+   "dir": "/home/ubuntu/work/out/work/repaired",
+   "cfg": "Update_focused_nk.cfg",
+   "rc": 124,
+   "seconds": 175.097477357,
+   "command": "cd /home/ubuntu/work/out/work/repaired && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/rep_Update_focused_nk -config Update_focused_nk.cfg  Update.tla",
+   "distinct_states": 660939,
+   "outcome": "timeout_175s_no_violation_found",
+   "violated": null,
+   "spec": "repaired",
+   "log": "out/tlc/rep_Update_focused_nk.log"
+  },
+  {
+   "label": "base_Update_open_nk",
+   "dir": "/home/ubuntu/work/out/work/baseline",
+   "cfg": "Update_open_nk.cfg",
+   "rc": 124,
+   "seconds": 175.107319481,
+   "command": "cd /home/ubuntu/work/out/work/baseline && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/base_Update_open_nk -config Update_open_nk.cfg  Update.tla",
+   "distinct_states": 816857,
+   "outcome": "timeout_175s_no_violation_found",
+   "violated": null,
+   "spec": "baseline(new/spec copy)",
+   "log": "out/tlc/base_Update_open_nk.log"
+  },
+  {
+   "label": "base_Update_focused_nk",
+   "dir": "/home/ubuntu/work/out/work/baseline",
+   "cfg": "Update_focused_nk.cfg",
+   "rc": 124,
+   "seconds": 175.10914065,
+   "command": "cd /home/ubuntu/work/out/work/baseline && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/base_Update_focused_nk -config Update_focused_nk.cfg  Update.tla",
+   "distinct_states": 695183,
+   "outcome": "timeout_175s_no_violation_found",
+   "violated": null,
+   "spec": "baseline(new/spec copy)",
+   "log": "out/tlc/base_Update_focused_nk.log"
+  },
+  {
+   "label": "old_TraceFreesMem",
+   "dir": "/home/ubuntu/work/out/work/old",
+   "cfg": "TraceFreesMem_old.cfg",
+   "rc": 12,
+   "seconds": 1.666396364,
+   "command": "cd /home/ubuntu/work/out/work/old && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/old_TraceFreesMem -config TraceFreesMem_old.cfg  Trace.tla",
+   "distinct_states": 9,
+   "outcome": "violation",
+   "violated": "TraceCanProgress",
+   "spec": "old/spec copy",
+   "log": "out/tlc/old_TraceFreesMem.log"
+  },
+  {
+   "label": "base_TraceFreesMem",
+   "dir": "/home/ubuntu/work/out/work/baseline",
+   "cfg": "TraceFreesMem_new.cfg",
+   "rc": 0,
+   "seconds": 1.67821511,
+   "command": "cd /home/ubuntu/work/out/work/baseline && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/base_TraceFreesMem -config TraceFreesMem_new.cfg  Trace.tla",
+   "distinct_states": 15,
+   "outcome": "completed_no_violation",
+   "violated": null,
+   "spec": "baseline(new/spec copy)",
+   "log": "out/tlc/base_TraceFreesMem.log"
+  },
+  {
+   "label": "rep_TraceFreesMem",
+   "dir": "/home/ubuntu/work/out/work/repaired",
+   "cfg": "TraceFreesMem_new.cfg",
+   "rc": 0,
+   "seconds": 1.705757525,
+   "command": "cd /home/ubuntu/work/out/work/repaired && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/rep_TraceFreesMem -config TraceFreesMem_new.cfg  Trace.tla",
+   "distinct_states": 15,
+   "outcome": "completed_no_violation",
+   "violated": null,
+   "spec": "repaired",
+   "log": "out/tlc/rep_TraceFreesMem.log"
+  },
+  {
+   "label": "rep_MC",
+   "dir": "/home/ubuntu/work/out/work/repaired",
+   "cfg": "MC.cfg",
+   "rc": 124,
+   "seconds": 175.080767594,
+   "command": "cd /home/ubuntu/work/out/work/repaired && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/rep_MC -config MC.cfg  MC.tla",
+   "distinct_states": 816712,
+   "outcome": "timeout_175s_no_violation_found",
+   "violated": null,
+   "spec": "repaired",
+   "log": "out/tlc/rep_MC.log"
+  }
+ ],
+ "tlc_total_seconds": 2617.9
+}

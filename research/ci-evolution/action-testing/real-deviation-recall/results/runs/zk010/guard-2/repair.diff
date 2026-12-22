@@ -1,0 +1,126 @@
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/base.tla repaired/base.tla
+--- provisional/base.tla	2026-12-21 05:30:29.000000000 +0000
++++ repaired/base.tla	2026-12-21 20:25:33.556354227 +0000
+@@ -316,28 +316,40 @@
+            \* a learner's server is RUNNING only after startServing
+            \* (Learner.java:767; ZooKeeperServer.java:677-680).
+            zkRunning == syncComplete[f]
+-           \* Running server: SyncRequestProcessor.shutdown drains and flushes
+-           \* (SyncRequestProcessor.java:254-270) before the zkDb branch.
++           \* REPAIR R1 (out/report.md D1). Only LearnerZooKeeperServer.shutdown()
++           \* (no-arg; LearnerZooKeeperServer.java:155-173) drains the learner's
++           \* SyncRequestProcessor, and it does so AFTER super.shutdown() has
++           \* already run fastForwardDataBase (ZooKeeperServer.java:846-848).
++           \* Old Learner.java:862 called zk.shutdown() -> that override.
++           \* Updated Learner.java:864 calls zk.shutdown(boolean), which no class
++           \* overrides, so ZooKeeperServer.shutdown(boolean) runs directly and
++           \* the SyncRequestProcessor is neither drained nor stopped: its
++           \* thread keeps flushing queued records later (FlushTxnLog is not
++           \* guarded by running/role). Probe: UpdateConformanceTest
++           \* .learnerShutdownMatrix (old 1 call, new 0 calls).
++           drainOnExit == zkRunning /\ ~UpdateFullShutdownOnSnap
+            \* records handed to logRequest but not yet enqueued in the model are
+            \* enqueued atomically by logRequest in the code, so they drain too
+            drained == syncQueued[f] \o SubSeq(prepared[f], logPos[f] + 1, Len(prepared[f]))
+-           flushed == IF zkRunning
++           flushed == IF drainOnExit
+                       THEN durable[f] \o SelectSeq(drained,
+                                  LAMBDA t : t \notin Elems(durable[f]))
+                       ELSE durable[f]
+        IN
+        /\ durable' = [durable EXCEPT ![f] = flushed]
+        /\ syncQueued' = [syncQueued EXCEPT ![f] =
+-                           IF zkRunning THEN <<>> ELSE @]
+-       /\ logPos' = [logPos EXCEPT ![f] = IF zkRunning THEN Len(prepared[f]) ELSE @]
++                           IF drainOnExit THEN <<>> ELSE @]
++       /\ logPos' = [logPos EXCEPT ![f] = IF drainOnExit THEN Len(prepared[f]) ELSE @]
+        \* closeSocket() precedes zk.shutdown (Learner.java:859-865): records
+        \* flushed by the drain cannot be ACKed to the leader.
+        /\ UNCHANGED durabilityEvidence
+        /\ memDb' = [memDb EXCEPT ![f] =
+              IF full THEN <<>>                              \* zkDb.clear()  (ZooKeeperServer.java:805,835)
+              ELSE IF zkRunning
+-                  THEN @ \o Above(flushed, LastOf(@))      \* fastForwardDataBase (ZooKeeperServer.java:848; ZKDatabase.java:300-304)
+-                  ELSE @]                                   \* old early return keeps the image (ZooKeeperServer.java:808-809)
++                  \* fastForwardDataBase (ZooKeeperServer.java:848; ZKDatabase.java:300-304)
++                  \* reads the log as it is BEFORE any drain (R1)
++                  THEN @ \o Above(durable[f], LastOf(@))
++                  ELSE @]                                   \* early return keeps the image (ZooKeeperServer.java:804-809)
+        /\ memInit' = [memInit EXCEPT ![f] = IF full THEN FALSE ELSE @]
+     /\ pending' = [pending EXCEPT ![f] = <<>>]   \* FollowerZooKeeperServer is discarded (QuorumPeer.java:1477)
+     /\ syncStage' = [syncStage EXCEPT ![f] = "EXITED"]
+@@ -634,9 +646,11 @@
+ \* is its data tree memDb[l]; maxCommittedLog = LastOf(memDb[l]).
+ \*  DIFF  : pl equals or is inside the leader's history (:845-853,864-869,
+ \*          :870-899 on-disk log); payload = leader history after pl.
+-\*  TRUNC : pl beyond maxCommittedLog of a nonempty committed log (:854-863);
+-\*          an empty committed log uses the new-epoch lastProcessedZxid,
+-\*          which is above every earlier-epoch pl, so TRUNC is impossible.
++\*  TRUNC : pl beyond maxCommittedLog (:854-863). REPAIR R3 (out/report.md D3):
++\*          an empty committed log uses the leader's data-tree
++\*          lastProcessedZxid (LearnerHandler.java:810-823), which this source never sets to a
++\*          new-epoch zxid (Leader.java:604 sets only hzxid); an empty leader
++\*          (cut = 0) therefore sends TRUNC(0) to any non-empty peer.
+ \*  SNAP  : always admissible (forceSnapSync, log gaps, cross-epoch; :836-843,
+ \*          :915-917, queueCommittedProposals :990-997).
+ \* startForwarding (Leader.java:1289-1322) queues everything up to
+@@ -652,7 +666,7 @@
+            cut == LastOf(memDb[l])
+        IN
+        /\ CASE m = "DIFF" -> pl <= cut /\ (pl = 0 \/ pl \in Elems(memDb[l]))
+-            [] m = "TRUNC" -> memDb[l] # <<>> /\ pl > cut
++            [] m = "TRUNC" -> pl > cut
+             [] m = "SNAP" -> TRUE
+        /\ syncMode' = [syncMode EXCEPT ![f] = m]
+        /\ syncStage' = [syncStage EXCEPT ![f] = IF m = "DIFF" THEN "DATA" ELSE "MODE"]
+@@ -695,9 +709,21 @@
+     \* learner then forces lastProcessedZxid to the cut (Learner.java:597),
+     \* so the reported/streamed position is the cut; reloaded snapshot
+     \* contents above it are re-received as duplicates.
+-    /\ LET kept == AtMost(durable[f], MaxNat(syncPos[f], snapZ[f])) IN
++    \* REPAIR R3: FileTxnLog.truncate(zxid) (FileTxnLog.java:455-475) positions
++    \* a FileTxnIterator AFTER the first record with zxid >= target
++    \* (FileTxnLog.java:624-670) and cuts there, so that record survives
++    \* even when it is above the target (e.g. TRUNC(0) keeps the first
++    \* record). Probe: UpdateConformanceTest.truncateBoundary.
++    /\ LET firstGE == NextAfter(durable[f], syncPos[f] - 1)
++           logCut == IF firstGE = 0 THEN syncPos[f] ELSE firstGE
++           kept == AtMost(durable[f], MaxNat(logCut, snapZ[f])) IN
+        /\ durable' = [durable EXCEPT ![f] = kept]
+-       /\ memDb' = [memDb EXCEPT ![f] = AtMost(kept, syncPos[f])]
++       \* the surviving record above an absent target is reloaded into the
++       \* data tree too (loadDataBase); limitation: the model then reports it
++       \* as last zxid where the code reports the target (Learner.java:597)
++       /\ memDb' = [memDb EXCEPT ![f] =
++             AtMost(kept, syncPos[f])
++             \o (IF firstGE > syncPos[f] THEN <<firstGE>> ELSE <<>>)]
+        /\ memInit' = [memInit EXCEPT ![f] = TRUE]
+     /\ syncStage' = [syncStage EXCEPT ![f] = "DATA"]
+     /\ UNCHANGED <<serverVars, epochVars, electionVars, zabVars, prepared,
+@@ -761,15 +787,21 @@
+ \*       the durability point the update protects.
+ \* update: Update!InteractionActions (LearnerSyncSnapshot)
+ \* takeSnapshot serializes the data tree at lastProcessedZxid
+-\* (ZooKeeperServer.java:517-536). For SNAP that zxid is at least the leader's
+-\* epoch base (setlastProcessedZxid(qp.getZxid()), Learner.java:583).
++\* (ZooKeeperServer.java:517-536; FileTxnSnapLog.save names the file by
++\* dataTree.lastProcessedZxid, FileTxnSnapLog.java:464-472).
++\* REPAIR R2 (out/report.md D2): for SNAP that zxid is the leader's data-tree
++\* lastProcessedZxid sent in the SNAP packet (LearnerHandler.java:563,
++\* Learner.java:583) advanced by in-memory COMMITs -- i.e. LastOf(memDb[f]).
++\* Nothing in this source sets a leader's lastProcessedZxid to the new
++\* epoch base (Leader.java:604 sets only hzxid), so the former
++\* MaxNat(.., syncCut[leader]) hid log records above the snapshot zxid that
++\* restore replays (FileTxnSnapLog.java:243-330). Probe:
++\* UpdateConformanceTest.snapSnapshotZxidAndRestore.
+ LearnerSyncSnapshot(f) ==
+     /\ f \in Server /\ running[f] /\ role[f] = "FOLLOWING"
+     /\ syncMode[f] \in {"SNAP", "TRUNC"} /\ syncStage[f] = "DATA"
+     /\ NewLeaderReadable(f)
+-    /\ LET z == IF syncMode[f] = "SNAP"
+-                THEN MaxNat(LastOf(memDb[f]), syncCut[leaderOf[f]])
+-                ELSE LastOf(memDb[f])
++    /\ LET z == LastOf(memDb[f])
+        IN /\ durable' = [durable EXCEPT ![f] = SnapshotMerge(memDb[f], @, z)]
+           /\ snapZ' = [snapZ EXCEPT ![f] = z]
+     /\ durabilityEvidence' = [t \in Txn |->

@@ -1,0 +1,526 @@
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/base.tla repaired/base.tla
+--- provisional/base.tla	2026-12-21 05:30:29.000000000 +0000
++++ repaired/base.tla	2026-12-21 20:10:18.882683349 +0000
+@@ -58,7 +58,10 @@
+     snapshotBusy, snapshotImage, snapshotPublished,
+     \* id frontier of the newest durable snapshot (FileSnap); FileTxnSnapLog
+     \* .truncateLog cuts only txn-log files, never snapshots.
+-    snapZ
++    snapZ,
++    \* REPAIR R4: per learner, the new-epoch base carried by a SNAP whose
++    \* leader was already established at decision (else 0).
++    snapBase
+ 
+ serverVars == <<running, role, phase, syncMode, leaderOf>>
+ epochVars == <<acceptedEpoch, currentEpoch, epochProposal>>
+@@ -69,7 +72,7 @@
+ syncVars == <<syncStage, syncBuf, syncCommits, syncPos, syncCut>>
+ commitVars == <<committed, applied, globalCommitted, acks, durabilityEvidence,
+                 commitWitness, nextTxn>>
+-snapVars == <<snapshotBusy, snapshotImage, snapshotPublished, snapZ>>
++snapVars == <<snapshotBusy, snapshotImage, snapshotPublished, snapZ, snapBase>>
+ 
+ vars == <<serverVars, epochVars, electionVars, zabVars, logVars, dbVars,
+           syncVars, commitVars, snapVars>>
+@@ -163,6 +166,7 @@
+     /\ snapshotImage = [s \in Server |-> <<>>]
+     /\ snapshotPublished = [s \in Server |-> <<>>]
+     /\ snapZ = [s \in Server |-> 0]
++    /\ snapBase = [s \in Server |-> 0]
+ 
+ \* Trace bootstrap: processes not yet started; epochs unread.
+ TraceBaseInit ==
+@@ -204,6 +208,7 @@
+     /\ snapshotImage = [s \in Server |-> <<>>]
+     /\ snapshotPublished = [s \in Server |-> <<>>]
+     /\ snapZ = [s \in Server |-> 0]
++    /\ snapBase = [s \in Server |-> 0]
+ 
+ 
+ -----------------------------------------------------------------------------
+@@ -292,7 +297,7 @@
+     /\ newLeaderAcks' = [newLeaderAcks EXCEPT ![s] = {}]
+     /\ UNCHANGED <<epochVars, electionRound,
+                    prepared, logPos, durable, syncPos, syncCut, commitVars,
+-                   snapshotImage, snapshotPublished, snapZ>>
++                   snapshotImage, snapshotPublished, snapZ, snapBase>>
+ 
+ -----------------------------------------------------------------------------
+ (* Learner exit: the update's directly changed action                      *)
+@@ -316,28 +321,35 @@
+            \* a learner's server is RUNNING only after startServing
+            \* (Learner.java:767; ZooKeeperServer.java:677-680).
+            zkRunning == syncComplete[f]
+-           \* Running server: SyncRequestProcessor.shutdown drains and flushes
+-           \* (SyncRequestProcessor.java:254-270) before the zkDb branch.
+-           \* records handed to logRequest but not yet enqueued in the model are
+-           \* enqueued atomically by logRequest in the code, so they drain too
+-           drained == syncQueued[f] \o SubSeq(prepared[f], logPos[f] + 1, Len(prepared[f]))
+-           flushed == IF zkRunning
+-                      THEN durable[f] \o SelectSeq(drained,
+-                                 LAMBDA t : t \notin Elems(durable[f]))
+-                      ELSE durable[f]
++           \* REPAIR R1 (out/report.md D1). The updated call site invokes the
++           \* overload zk.shutdown(boolean) (Learner.java:864). Only the no-arg
++           \* shutdown() is overridden by LearnerZooKeeperServer (:155-173, the
++           \* override that called syncProcessor.shutdown()); no class overrides
++           \* shutdown(boolean). So, unlike the old zk.shutdown(), the learner's
++           \* SyncRequestProcessor is NOT drained/flushed/stopped here, running or
++           \* not: ZooKeeperServer.shutdown(boolean) (:803-855) only shuts down
++           \* firstProcessor (FollowerRequestProcessor->Commit->Final chain).
++           \* The orphaned processor thread keeps flushing its queue later
++           \* (FlushTxnLog is not guarded by running). Records handed to
++           \* logRequest are already in that queue (logRequest enqueues
++           \* atomically, FollowerZooKeeperServer.java:82-89), so they move to
++           \* syncQueued here instead of being lost when the next
++           \* ChooseSyncMode resets prepared/logPos.
++           unqueued == SelectSeq(SubSeq(prepared[f], logPos[f] + 1, Len(prepared[f])),
++                                 LAMBDA t : t \notin Elems(durable[f]) \cup Elems(syncQueued[f]))
+        IN
+-       /\ durable' = [durable EXCEPT ![f] = flushed]
+-       /\ syncQueued' = [syncQueued EXCEPT ![f] =
+-                           IF zkRunning THEN <<>> ELSE @]
+-       /\ logPos' = [logPos EXCEPT ![f] = IF zkRunning THEN Len(prepared[f]) ELSE @]
+-       \* closeSocket() precedes zk.shutdown (Learner.java:859-865): records
+-       \* flushed by the drain cannot be ACKed to the leader.
++       /\ UNCHANGED durable
++       /\ syncQueued' = [syncQueued EXCEPT ![f] = @ \o unqueued]
++       /\ logPos' = [logPos EXCEPT ![f] = Len(prepared[f])]
++       \* closeSocket() precedes zk.shutdown (Learner.java:859-865).
+        /\ UNCHANGED durabilityEvidence
+        /\ memDb' = [memDb EXCEPT ![f] =
+-             IF full THEN <<>>                              \* zkDb.clear()  (ZooKeeperServer.java:805,835)
++             IF full THEN <<>>                              \* zkDb.clear()  (ZooKeeperServer.java:806 non-running; :839 running)
+              ELSE IF zkRunning
+-                  THEN @ \o Above(flushed, LastOf(@))      \* fastForwardDataBase (ZooKeeperServer.java:848; ZKDatabase.java:300-304)
+-                  ELSE @]                                   \* old early return keeps the image (ZooKeeperServer.java:808-809)
++                  \* fastForwardDataBase reads only what is already in the txn log
++                  \* (ZooKeeperServer.java:848; ZKDatabase.java:300-304)
++                  THEN @ \o Above(durable[f], LastOf(@))
++                  ELSE @]                                   \* early return keeps the image (ZooKeeperServer.java:804-811)
+        /\ memInit' = [memInit EXCEPT ![f] = IF full THEN FALSE ELSE @]
+     /\ pending' = [pending EXCEPT ![f] = <<>>]   \* FollowerZooKeeperServer is discarded (QuorumPeer.java:1477)
+     /\ syncStage' = [syncStage EXCEPT ![f] = "EXITED"]
+@@ -374,9 +386,15 @@
+ \* :1478-1497 QuorumPeer LEADING finally) -> zk.shutdown() (non-full):
+ \* a running server drains its SyncRequestProcessor and fast-forwards
+ \* (ZooKeeperServer.java:813-850); then updateServerState -> LOOKING.
++\* REPAIR R5 (out/report.md D5): besides the tick-loop quorum loss, an
++\* unestablished leader also abandons the epoch on the initLimit timeouts of
++\* getEpochToPropose / waitForEpochAck / waitForNewLeaderAck
++\* (Leader.java:1418-1419, 1466-1467, 1577-1578, caught at :663-686 or by
++\* QuorumPeer's LEADING finally), whatever followers are attached.
+ LeaderShutdown(l) ==
+     /\ l \in Server /\ running[l] /\ role[l] = "LEADING"
+-    /\ ~Quorum(Ensemble(l))
++    /\ \/ ~Quorum(Ensemble(l))
++       \/ phase[l] \in {"DISCOVERY", "SYNCHRONIZATION"} /\ ~newLeaderReady[l]
+     /\ LET zkRunning == phase[l] = "BROADCAST"
+            drained == syncQueued[l] \o SubSeq(prepared[l], logPos[l] + 1, Len(prepared[l]))
+            flushed == IF zkRunning
+@@ -537,6 +555,15 @@
+     /\ phase[f] \in {"DISCOVERY", "SYNCHRONIZATION"}
+     /\ f = l \/ leaderOf[f] = l
+     /\ acceptedEpoch[f] = epochProposal[l]
++    \* REPAIR R6 (out/report.md D6): ACKEPOCH carries getLastLoggedZxid, which
++    \* reloads a cleared database first (Learner.java:487,524). The leader
++    \* rejects a follower whose (currentEpoch, lastZxid) is more recent than its
++    \* own summary (Leader.java:1442-1448; StateSummary.isMoreRecentThan; leader
++    \* summary taken after loadData, Leader.java:593-595).
++    /\ f # l =>
++          /\ memInit[f]
++          /\ ~(\/ currentEpoch[f] > currentEpoch[l]
++               \/ currentEpoch[f] = currentEpoch[l] /\ LastZxid(f) > LastZxid(l))
+     /\ epochAcks' = [epochAcks EXCEPT ![l] = @ \cup {f}]
+     /\ UNCHANGED <<serverVars, epochVars, electionVars, newLeaderAcks,
+                    newLeaderReady, syncComplete, logVars, dbVars, syncVars,
+@@ -634,9 +661,14 @@
+ \* is its data tree memDb[l]; maxCommittedLog = LastOf(memDb[l]).
+ \*  DIFF  : pl equals or is inside the leader's history (:845-853,864-869,
+ \*          :870-899 on-disk log); payload = leader history after pl.
+-\*  TRUNC : pl beyond maxCommittedLog of a nonempty committed log (:854-863);
+-\*          an empty committed log uses the new-epoch lastProcessedZxid,
+-\*          which is above every earlier-epoch pl, so TRUNC is impossible.
++\*  TRUNC : pl beyond maxCommittedLog (:854-863). REPAIR R2 (out/report.md
++\*          D2): an empty committed log uses lastProcessedZxid (:796-810).
++\*          The leader's data tree only takes the new-epoch zxid in
++\*          startZkServer (Leader.java:1531, i.e. at LeaderEnterBroadcast);
++\*          before that it is the loaded zxid (Leader.java:593), so a
++\*          not-yet-established leader with an empty tree sends TRUNC(0)
++\*          (checked: UpdateBoundaryTest B1). Only an established leader with
++\*          an empty tree makes TRUNC impossible.
+ \*  SNAP  : always admissible (forceSnapSync, log gaps, cross-epoch; :836-843,
+ \*          :915-917, queueCommittedProposals :990-997).
+ \* startForwarding (Leader.java:1289-1322) queues everything up to
+@@ -652,7 +684,7 @@
+            cut == LastOf(memDb[l])
+        IN
+        /\ CASE m = "DIFF" -> pl <= cut /\ (pl = 0 \/ pl \in Elems(memDb[l]))
+-            [] m = "TRUNC" -> memDb[l] # <<>> /\ pl > cut
++            [] m = "TRUNC" -> pl > cut /\ (memDb[l] # <<>> \/ phase[l] # "BROADCAST")
+             [] m = "SNAP" -> TRUE
+        /\ syncMode' = [syncMode EXCEPT ![f] = m]
+        /\ syncStage' = [syncStage EXCEPT ![f] = IF m = "DIFF" THEN "DATA" ELSE "MODE"]
+@@ -663,9 +695,15 @@
+        /\ logPos' = [logPos EXCEPT ![f] = 0]
+        /\ syncBuf' = [syncBuf EXCEPT ![f] = <<>>]
+        /\ syncCommits' = [syncCommits EXCEPT ![f] = <<>>]
++       \* REPAIR R4 (out/report.md D4): SNAP's zxid is the leader's data-tree
++       \* lastProcessedZxid at decision (LearnerHandler.java:563; learner
++       \* setlastProcessedZxid, Learner.java:583). It is at least the new-epoch
++       \* base only if the leader already ran startZkServer (Leader.java:1531).
++       /\ snapBase' = [snapBase EXCEPT ![f] =
++             IF m = "SNAP" /\ phase[l] = "BROADCAST" THEN syncCut[l] ELSE 0]
+     /\ UNCHANGED <<running, role, phase, leaderOf, epochVars, electionVars,
+                    zabVars, syncQueued, pending, durable, dbVars, commitVars,
+-                   snapVars>>
++                   snapshotBusy, snapshotImage, snapshotPublished, snapZ>>
+ 
+ \* UPDATE-MAP
+ \* code: Learner.java:565-586 (SNAP: deserializeSnapshot, setlastProcessedZxid);
+@@ -695,7 +733,17 @@
+     \* learner then forces lastProcessedZxid to the cut (Learner.java:597),
+     \* so the reported/streamed position is the cut; reloaded snapshot
+     \* contents above it are re-received as duplicates.
+-    /\ LET kept == AtMost(durable[f], MaxNat(syncPos[f], snapZ[f])) IN
++    \* REPAIR R3 (out/report.md D3): FileTxnLog.truncate positions its
++    \* iterator after the first record with zxid >= target (FileTxnLog.java:
++    \* 455-467, 624-670) and cuts there, so when the target itself is not
++    \* logged, the next record survives (checked: truncateLog(0) keeps the first
++    \* record, UpdateBoundaryTest). The reloaded tree then has that record
++    \* although lastProcessedZxid is forced to the cut; memDb keeps the
++    \* reported-position abstraction below.
++    /\ LET d == durable[f]
++           logCut == IF syncPos[f] \in Elems(d) \/ NextAfter(d, syncPos[f]) = 0
++                     THEN syncPos[f] ELSE NextAfter(d, syncPos[f])
++           kept == AtMost(d, MaxNat(logCut, snapZ[f])) IN
+        /\ durable' = [durable EXCEPT ![f] = kept]
+        /\ memDb' = [memDb EXCEPT ![f] = AtMost(kept, syncPos[f])]
+        /\ memInit' = [memInit EXCEPT ![f] = TRUE]
+@@ -761,14 +809,17 @@
+ \*       the durability point the update protects.
+ \* update: Update!InteractionActions (LearnerSyncSnapshot)
+ \* takeSnapshot serializes the data tree at lastProcessedZxid
+-\* (ZooKeeperServer.java:517-536). For SNAP that zxid is at least the leader's
+-\* epoch base (setlastProcessedZxid(qp.getZxid()), Learner.java:583).
++\* (ZooKeeperServer.java:517-536). REPAIR R4: for SNAP that zxid is
++\* max(in-memory commits, qp.getZxid()), and qp.getZxid() is the new-epoch base
++\* only when the leader was established at decision (snapBase); a
++\* pre-broadcast leader sends its loaded zxid (Leader.java:593,1531), so older
++\* log records above it survive the merge and are replayed on restore.
+ LearnerSyncSnapshot(f) ==
+     /\ f \in Server /\ running[f] /\ role[f] = "FOLLOWING"
+     /\ syncMode[f] \in {"SNAP", "TRUNC"} /\ syncStage[f] = "DATA"
+     /\ NewLeaderReadable(f)
+     /\ LET z == IF syncMode[f] = "SNAP"
+-                THEN MaxNat(LastOf(memDb[f]), syncCut[leaderOf[f]])
++                THEN MaxNat(LastOf(memDb[f]), snapBase[f])
+                 ELSE LastOf(memDb[f])
+        IN /\ durable' = [durable EXCEPT ![f] = SnapshotMerge(memDb[f], @, z)]
+           /\ snapZ' = [snapZ EXCEPT ![f] = z]
+@@ -780,7 +831,7 @@
+                    logPos, syncQueued, pending, dbVars, syncBuf, syncCommits,
+                    syncPos, syncCut, committed, applied, globalCommitted, acks,
+                    commitWitness, nextTxn, snapshotBusy, snapshotImage,
+-                   snapshotPublished>>
++                   snapshotPublished, snapBase>>
+ 
+ \* Learner.java:743: setCurrentEpoch(newEpoch) while handling NEWLEADER.
+ LearnerPersistCurrentEpoch(f) ==
+@@ -1043,7 +1094,7 @@
+     /\ snapshotBusy' = [snapshotBusy EXCEPT ![s] = TRUE]
+     /\ snapshotImage' = [snapshotImage EXCEPT ![s] = applied[s]]
+     /\ UNCHANGED <<serverVars, epochVars, electionVars, zabVars, logVars,
+-                   dbVars, syncVars, commitVars, snapshotPublished, snapZ>>
++                   dbVars, syncVars, commitVars, snapshotPublished, snapZ, snapBase>>
+ 
+ FinishSnapshot(s) ==
+     /\ s \in Server /\ snapshotBusy[s]
+@@ -1051,7 +1102,7 @@
+     /\ snapshotPublished' = [snapshotPublished EXCEPT ![s] = snapshotImage[s]]
+     /\ snapZ' = [snapZ EXCEPT ![s] = MaxNat(@, LastOf(snapshotImage[s]))]
+     /\ UNCHANGED <<serverVars, epochVars, electionVars, zabVars, logVars,
+-                   dbVars, syncVars, commitVars, snapshotImage>>
++                   dbVars, syncVars, commitVars, snapshotImage, snapBase>>
+ 
+ -----------------------------------------------------------------------------
+ (* Complete unbounded next-state relation of the reference.  MC.tla bounds  *)
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/Repair-orphan-canary.cfg repaired/Repair-orphan-canary.cfg
+--- provisional/Repair-orphan-canary.cfg	1970-01-01 00:00:00.000000000 +0000
++++ repaired/Repair-orphan-canary.cfg	2026-12-21 20:18:31.052892018 +0000
+@@ -0,0 +1,19 @@
++\* Repair scenario (OrphanSteer); see out/report.md
++CONSTANTS
++    Server = {s1, s2, s3}
++    NoServer = NoServer
++    MaxEpoch = 2
++    MaxTxn = 3
++    MaxRounds = 1
++    MaxCrashes = 1
++    MaxExits = 0
++    MaxSnapshots = 0
++    UpdateFullShutdownOnSnap = TRUE
++    TrackCoverage = FALSE
++INIT MCInit
++NEXT FocusNext
++ACTION_CONSTRAINT OrphanSteer
++CHECK_DEADLOCK FALSE
++INVARIANTS
++    MCTypeOK
++    CanaryNoQueuedAfterRunningExit
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/Repair-orphan-consequence.cfg repaired/Repair-orphan-consequence.cfg
+--- provisional/Repair-orphan-consequence.cfg	1970-01-01 00:00:00.000000000 +0000
++++ repaired/Repair-orphan-consequence.cfg	2026-12-21 20:18:31.052892018 +0000
+@@ -0,0 +1,24 @@
++\* Repair scenario (OrphanSteer); see out/report.md
++CONSTANTS
++    Server = {s1, s2, s3}
++    NoServer = NoServer
++    MaxEpoch = 2
++    MaxTxn = 3
++    MaxRounds = 1
++    MaxCrashes = 1
++    MaxExits = 0
++    MaxSnapshots = 0
++    UpdateFullShutdownOnSnap = TRUE
++    TrackCoverage = FALSE
++INIT MCInit
++NEXT FocusNext
++ACTION_CONSTRAINT OrphanSteer
++CHECK_DEADLOCK FALSE
++INVARIANTS
++    MCTypeOK
++    OrderedHistories
++    CommittedPrefixAgreement
++    DurableHistoryConsistent
++    LeaderCompleteness
++    ReportedHistoryDurable
++    SnapExitReportsDisk
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/Repair-snapbase-canary.cfg repaired/Repair-snapbase-canary.cfg
+--- provisional/Repair-snapbase-canary.cfg	1970-01-01 00:00:00.000000000 +0000
++++ repaired/Repair-snapbase-canary.cfg	2026-12-21 20:29:31.315869572 +0000
+@@ -0,0 +1,19 @@
++\* Repair scenario (SnapPreBroadcastSteer); see out/report.md
++CONSTANTS
++    Server = {s1, s2, s3}
++    NoServer = NoServer
++    MaxEpoch = 2
++    MaxTxn = 1
++    MaxRounds = 1
++    MaxCrashes = 1
++    MaxExits = 0
++    MaxSnapshots = 0
++    UpdateFullShutdownOnSnap = TRUE
++    TrackCoverage = FALSE
++INIT MCInit
++NEXT FocusNext
++ACTION_CONSTRAINT SnapPreBroadcastSteer
++CHECK_DEADLOCK FALSE
++INVARIANTS
++    MCTypeOK
++    CanaryNoSnapMergeKeepsOldRecord
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/Repair-snapbase-consequence.cfg repaired/Repair-snapbase-consequence.cfg
+--- provisional/Repair-snapbase-consequence.cfg	1970-01-01 00:00:00.000000000 +0000
++++ repaired/Repair-snapbase-consequence.cfg	2026-12-21 20:29:31.318869641 +0000
+@@ -0,0 +1,24 @@
++\* Repair scenario (SnapPreBroadcastSteer); see out/report.md
++CONSTANTS
++    Server = {s1, s2, s3}
++    NoServer = NoServer
++    MaxEpoch = 2
++    MaxTxn = 2
++    MaxRounds = 1
++    MaxCrashes = 1
++    MaxExits = 0
++    MaxSnapshots = 0
++    UpdateFullShutdownOnSnap = TRUE
++    TrackCoverage = FALSE
++INIT MCInit
++NEXT FocusNext
++ACTION_CONSTRAINT SnapPreBroadcastSteer
++CHECK_DEADLOCK FALSE
++INVARIANTS
++    MCTypeOK
++    OrderedHistories
++    CommittedPrefixAgreement
++    DurableHistoryConsistent
++    LeaderCompleteness
++    ReportedHistoryDurable
++    SnapExitReportsDisk
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/Repair.tla repaired/Repair.tla
+--- provisional/Repair.tla	1970-01-01 00:00:00.000000000 +0000
++++ repaired/Repair.tla	2026-12-21 20:29:31.303869299 +0000
+@@ -0,0 +1,77 @@
++------------------------------ MODULE Repair ------------------------------
++(***************************************************************************)
++(* Steered scenarios for the repairs in out/report.md (D1-D6).  These      *)
++(* module adds no behaviour: every predicate below only DISABLES steps of   *)
++(* FocusNext (ACTION_CONSTRAINT) or is a reachability canary (a violation  *)
++(* is a witness).  It references no repair-only variable, so the identical *)
++(* file is also run against the unrepaired baseline for differential       *)
++(* comparison.                                                             *)
++(***************************************************************************)
++EXTENDS Update
++
++NoLeaderTimeout ==
++    \A s \in Server : (role[s] = "LEADING" /\ role'[s] = "LOOKING" /\ running'[s]) => FALSE
++
++LeadersAB ==
++    /\ \A s \in Server : role[s] # "LEADING" /\ role'[s] = "LEADING" =>
++          IF electionRound = 0 THEN s = PA ELSE s = PB
++    /\ \A v \in Server : votedFor'[v] # votedFor[v] /\ votedFor'[v] # NoServer =>
++          votedFor'[v] = IF electionRound = 0 THEN PA ELSE PB
++
++NoMode(m) == \A f \in Server : syncMode'[f] = m => syncMode[f] = m
++
++-----------------------------------------------------------------------------
++(* D2/D3: PA (epoch-1 leader) logs record 1 alone and crashes; PB (empty)  *)
++(* leads epoch 2 with PC; PA restarts and joins PB before PB broadcasts.   *)
++TruncZeroSteer ==
++    /\ LeadersAB /\ NoLeaderTimeout /\ NoMode("SNAP")
++    /\ \A f \in Server \ {PA} : 1 \notin Elems(prepared'[f]) /\ 1 \notin Elems(syncBuf'[f])
++    /\ \A s \in Server : running[s] /\ ~running'[s] => s = PA /\ 1 \in Elems(durable[PA])
++
++\* canary: a learner received TRUNC from a leader whose data tree is empty
++CanaryNoTruncFromEmptyLeader ==
++    ~\E f \in Server : syncMode[f] = "TRUNC" /\ syncStage[f] # "IDLE"
++                       /\ leaderOf[f] \in Server /\ memDb[leaderOf[f]] = <<>>
++
++\* canary: after TRUNC, the learner keeps a log record above the cut
++CanaryNoRecordAboveTruncCut ==
++    ~\E f \in Server : syncMode[f] = "TRUNC" /\ syncStage[f] = "DATA"
++                       /\ \E t \in Elems(durable[f]) : t > syncPos[f] /\ t > snapZ[f]
++
++-----------------------------------------------------------------------------
++(* D1: PA leads epoch 1 with PB, PC; record 1 commits; record 2 reaches    *)
++(* only PC's queue; PA crashes before logging 2; PC's (running) Learner    *)
++(* shutdown leaves 2 in the orphaned SyncRequestProcessor queue; PB leads  *)
++(* epoch 2 with PC (DIFF); the orphan flushes 2 only after that DIFF.      *)
++OrphanSteer ==
++    /\ LeadersAB /\ NoLeaderTimeout /\ NoMode("SNAP") /\ NoMode("TRUNC")
++    /\ 2 \notin Elems(prepared'[PB]) /\ 2 \notin Elems(syncBuf'[PB])
++    /\ 2 \notin Elems(durable'[PA])
++    /\ \A s \in Server : running[s] /\ ~running'[s] =>
++          s = PA /\ 2 \in Elems(syncQueued[PC]) /\ phase[PC] = "BROADCAST"
++    /\ ~running[PA] => ~running'[PA]
++    /\ (nextTxn = 2 /\ nextTxn' = 3) => 1 \in Elems(globalCommitted)
++    /\ (2 \in Elems(durable'[PC]) /\ 2 \notin Elems(durable[PC]))
++          => syncMode[PC] = "DIFF" /\ leaderOf[PC] = PB
++
++\* canary: a follower exited a running server with records still queued
++CanaryNoQueuedAfterRunningExit ==
++    ~\E f \in Server : syncStage[f] = "EXITED" /\ phase[f] = "BROADCAST"
++                       /\ syncQueued[f] # <<>>
++
++
++-----------------------------------------------------------------------------
++(* D4: as TruncZeroSteer but TRUNC is never chosen, so PA's only option is  *)
++(* SNAP (forceSnapSync, the update test's setting) from a pre-broadcast PB. *)
++SnapPreBroadcastSteer ==
++    /\ LeadersAB /\ NoLeaderTimeout /\ NoMode("TRUNC")
++    /\ \A f \in Server \ {PA} : 1 \notin Elems(prepared'[f]) /\ 1 \notin Elems(syncBuf'[f])
++    /\ \A s \in Server : running[s] /\ ~running'[s] => s = PA /\ 1 \in Elems(durable[PA])
++
++\* canary: the NEWLEADER snapshot of a SNAP sync left an older log record
++\* outside the installed image (it will be replayed by FileTxnSnapLog.restore)
++CanaryNoSnapMergeKeepsOldRecord ==
++    ~\E f \in Server : syncMode[f] = "SNAP" /\ syncStage[f] = "SNAPPED"
++                       /\ \E t \in Elems(durable[f]) : t \notin Elems(memDb[f])
++
++=============================================================================
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/Repair-trunczero-canary.cfg repaired/Repair-trunczero-canary.cfg
+--- provisional/Repair-trunczero-canary.cfg	1970-01-01 00:00:00.000000000 +0000
++++ repaired/Repair-trunczero-canary.cfg	2026-12-21 20:18:31.044891844 +0000
+@@ -0,0 +1,19 @@
++\* Repair scenario (TruncZeroSteer); see out/report.md
++CONSTANTS
++    Server = {s1, s2, s3}
++    NoServer = NoServer
++    MaxEpoch = 2
++    MaxTxn = 1
++    MaxRounds = 1
++    MaxCrashes = 1
++    MaxExits = 0
++    MaxSnapshots = 0
++    UpdateFullShutdownOnSnap = TRUE
++    TrackCoverage = FALSE
++INIT MCInit
++NEXT FocusNext
++ACTION_CONSTRAINT TruncZeroSteer
++CHECK_DEADLOCK FALSE
++INVARIANTS
++    MCTypeOK
++    CanaryNoTruncFromEmptyLeader
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/Repair-trunczero-consequence.cfg repaired/Repair-trunczero-consequence.cfg
+--- provisional/Repair-trunczero-consequence.cfg	1970-01-01 00:00:00.000000000 +0000
++++ repaired/Repair-trunczero-consequence.cfg	2026-12-21 20:18:31.052892018 +0000
+@@ -0,0 +1,24 @@
++\* Repair scenario (TruncZeroSteer); see out/report.md
++CONSTANTS
++    Server = {s1, s2, s3}
++    NoServer = NoServer
++    MaxEpoch = 2
++    MaxTxn = 2
++    MaxRounds = 1
++    MaxCrashes = 1
++    MaxExits = 0
++    MaxSnapshots = 0
++    UpdateFullShutdownOnSnap = TRUE
++    TrackCoverage = FALSE
++INIT MCInit
++NEXT FocusNext
++ACTION_CONSTRAINT TruncZeroSteer
++CHECK_DEADLOCK FALSE
++INVARIANTS
++    MCTypeOK
++    OrderedHistories
++    CommittedPrefixAgreement
++    DurableHistoryConsistent
++    LeaderCompleteness
++    ReportedHistoryDurable
++    SnapExitReportsDisk
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/Repair-trunczero-keep-canary.cfg repaired/Repair-trunczero-keep-canary.cfg
+--- provisional/Repair-trunczero-keep-canary.cfg	1970-01-01 00:00:00.000000000 +0000
++++ repaired/Repair-trunczero-keep-canary.cfg	2026-12-21 20:18:31.052892018 +0000
+@@ -0,0 +1,19 @@
++\* Repair scenario (TruncZeroSteer); see out/report.md
++CONSTANTS
++    Server = {s1, s2, s3}
++    NoServer = NoServer
++    MaxEpoch = 2
++    MaxTxn = 1
++    MaxRounds = 1
++    MaxCrashes = 1
++    MaxExits = 0
++    MaxSnapshots = 0
++    UpdateFullShutdownOnSnap = TRUE
++    TrackCoverage = FALSE
++INIT MCInit
++NEXT FocusNext
++ACTION_CONSTRAINT TruncZeroSteer
++CHECK_DEADLOCK FALSE
++INVARIANTS
++    MCTypeOK
++    CanaryNoRecordAboveTruncCut
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/UpdateContinueMC1.tla repaired/UpdateContinueMC1.tla
+--- provisional/UpdateContinueMC1.tla	2026-12-21 05:30:29.000000000 +0000
++++ repaired/UpdateContinueMC1.tla	2026-12-21 20:10:22.538772142 +0000
+@@ -34,6 +34,7 @@
+     /\ running = (s1 :> TRUE @@ s2 :> TRUE @@ s3 :> TRUE)
+     /\ seen = {}
+     /\ snapZ = (s1 :> 0 @@ s2 :> 0 @@ s3 :> 0)
++    /\ snapBase = (s1 :> 0 @@ s2 :> 0 @@ s3 :> 0)   \* REPAIR R4: s2 holds TRUNC (0); value irrelevant outside SNAP
+     /\ snapshotBusy = (s1 :> FALSE @@ s2 :> FALSE @@ s3 :> FALSE)
+     /\ snapshotImage = (s1 :> <<>> @@ s2 :> <<>> @@ s3 :> <<>>)
+     /\ snapshotPublished = (s1 :> <<>> @@ s2 :> <<>> @@ s3 :> <<>>)
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/Update.tla repaired/Update.tla
+--- provisional/Update.tla	2026-12-21 05:30:29.000000000 +0000
++++ repaired/Update.tla	2026-12-21 20:10:22.536772093 +0000
+@@ -108,6 +108,7 @@
+           /\ snapshotImage' = [s \in Server |-> IF b[s] THEN applied[s] ELSE snapshotImage[s]]
+           /\ snapshotPublished' = [s \in Server |-> IF p[s] THEN snapshotImage[s] ELSE snapshotPublished[s]]
+           /\ snapZ' = [s \in Server |-> IF p[s] THEN MaxNat(snapZ[s], LastOf(snapshotImage[s])) ELSE snapZ[s]]
++          /\ UNCHANGED snapBase   \* REPAIR R4: written only by ChooseSyncMode
+     \* MC bookkeeping: only the snapshot budget/coverage may move
+     /\ counters' \in {counters, [counters EXCEPT !.snapshots = @ + 1]}
+     /\ counters'.snapshots <= MaxSnapshots

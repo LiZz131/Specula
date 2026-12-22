@@ -1,0 +1,694 @@
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/base.tla repaired/base.tla
+--- provisional/base.tla	2026-12-21 05:30:29.000000000 +0000
++++ repaired/base.tla	2026-12-21 19:40:28.913546836 +0000
+@@ -97,7 +97,14 @@
+     \* of node i's log entry k (NoCfg for other entries). Needed for
+     \* follower_update_membership (engine_impl.rs:671-746) and truncate_logs
+     \* (engine_impl.rs:428-485), which derive membership from log entries.
+-    logConfig
++    logConfig,
++    \* REPAIR R1 (V1 behavioural error): VecProgress internal state that decides
++    \* its `committed` output (openraft/src/progress/mod.rs:43-63, 163-205).
++    \* progOrder[i]     = order of VecProgress.vector (ids of the quorum set);
++    \* progCommitted[i] = VecProgress.committed as a LogId <<term, index>>.
++    \* Meaningful only while leaderState[i]; reset with the leader data.
++    progOrder,
++    progCommitted
+ 
+ vars == <<
+     currentTerm, voteFor, voteCommitted, role, voteGranted,
+@@ -107,7 +114,7 @@
+     effectiveMembershipIndex, effectiveMembershipTerm,
+     messages, crashed,
+     witnessIndex, witnessNodes, witnessConfig, witnessTerm,
+-    leaderState, progressConfig, logConfig
++    leaderState, progressConfig, logConfig, progOrder, progCommitted
+ >>
+ 
+ InitialConfig == {Server}
+@@ -148,6 +155,8 @@
+     /\ leaderState = [i \in Server |-> FALSE]
+     /\ progressConfig = [i \in Server |-> InitialConfig]
+     /\ logConfig = [i \in Server |-> NoCfgLog]
++    /\ progOrder = [i \in Server |-> <<>>]
++    /\ progCommitted = [i \in Server |-> <<0, Nil>>]
+ 
+ ----------------------------------------------------------------------------
+ \* LogId order abstraction. A LogId is represented as <<term, index>> and
+@@ -163,9 +172,14 @@
+ \* UPDATE-MAP
+ \* code: openraft/src/progress/mod.rs:163-205 (VecProgress::update committed recalculation)
+ \* update: Update!AffectedActions (UpdateProgress via HandleUpdateMatched / LeaderAppendEntries)
+-\* VecProgress keeps `committed` equal to the greatest stored value v such that
+-\* the ids whose value is >= v form a quorum of its quorum set (values only
+-\* grow, quorum sets are monotone). Only ids of the quorum set are tracked.
++\* REPAIR R1: the provisional V1 comment claimed "VecProgress keeps `committed`
++\* equal to the greatest stored value v such that the ids whose value is >= v
++\* form a quorum". That is false for new/source: VecProgress::update re-sorts
++\* (move_up) and recalculates only when the previous value was <= committed,
++\* so a value already above committed that grows leaves `vector` unsorted and
++\* the prefix scan can return a value without quorum support (see
++\* out/report.md, D1). GreatestQuorumValue below is retained only as the exact
++\* reference value; the Engine actions use VPUpdate/VPUpgrade.
+ QuorumValues(cfg, rowI, rowT) ==
+     {v \in {RowLid(rowI, rowT, j) : j \in Voters(cfg)} :
+         Quorum(cfg, {j \in Voters(cfg) : LidGeq(RowLid(rowI, rowT, j), v)})}
+@@ -186,6 +200,64 @@
+                       THEN row[j] ELSE default]
+ 
+ ----------------------------------------------------------------------------
++\* REPAIR R1: faithful VecProgress (openraft/src/progress/mod.rs, new/source).
++\* Node ids are ordered by one fixed global order IdSeq (BTreeSet order of
++\* QuorumSet::ids(), effective_membership.rs:149-159, quorum_set_impl.rs).
++\* A fixed order is not permutation-symmetric: repaired cfgs drop SYMMETRY.
++RECURSIVE SetToSeqR(_)
++SetToSeqR(S) == IF S = {} THEN <<>>
++                ELSE LET x == CHOOSE x \in S : TRUE IN <<x>> \o SetToSeqR(S \ {x})
++IdSeq == SetToSeqR(Server)
++SortedIds(S) == SelectSeq(IdSeq, LAMBDA x: x \in S)
++LidGt(a, b) == ~LidGeq(b, a)
++
++\* p = [cfg, ord, pc, mi, mt]: quorum set, vector order, committed, values.
++\* VecProgress::new (progress/mod.rs:79-89): ids in order, all values None.
++VPNew(cfg) == [cfg |-> cfg, ord |-> SortedIds(Voters(cfg)), pc |-> NoLid,
++               mi |-> NilRow, mt |-> ZeroRow]
++
++\* VecProgress::update (progress/mod.rs:163-205):
++\* - unknown id: return committed (166-171);
++\* - equal value: return committed (176-178);
++\* - store value; only if prev <= committed < value: move_up (adjacent swaps
++\*   while the left neighbour is strictly smaller, 106-118), then scan from the
++\*   new position: stop at the first value <= committed, otherwise commit the
++\*   first vector[k] whose prefix vector[0..=k] is a quorum (186-201).
++VPUpdate(p, node, lid) ==
++    LET present == \E k \in DOMAIN p.ord : p.ord[k] = node
++        pos == IF present THEN CHOOSE k \in DOMAIN p.ord : p.ord[k] = node ELSE 0
++        prev == RowLid(p.mi, p.mt, node)
++    IN IF ~present \/ prev = lid
++       THEN p
++       ELSE LET mi2 == [p.mi EXCEPT ![node] = lid[2]]
++                mt2 == [p.mt EXCEPT ![node] = lid[1]]
++            IN IF LidGeq(p.pc, prev) /\ LidGt(lid, p.pc)
++               THEN LET blockers == {k \in 1..(pos - 1) :
++                                        LidGeq(RowLid(mi2, mt2, p.ord[k]), lid)}
++                        np == IF blockers = {} THEN 1 ELSE SetMax(blockers) + 1
++                        ord2 == [k \in DOMAIN p.ord |->
++                                   IF k < np \/ k > pos THEN p.ord[k]
++                                   ELSE IF k = np THEN node ELSE p.ord[k - 1]]
++                        stops == {k \in np..Len(ord2) :
++                                     LidGeq(p.pc, RowLid(mi2, mt2, ord2[k]))}
++                        stopAt == IF stops = {} THEN Len(ord2) + 1 ELSE SetMin(stops)
++                        hits == {k \in np..(stopAt - 1) :
++                                    Quorum(p.cfg, {ord2[x] : x \in 1..k})}
++                        pc2 == IF hits = {} THEN p.pc
++                               ELSE RowLid(mi2, mt2, ord2[SetMin(hits)])
++                    IN [p EXCEPT !.ord = ord2, !.pc = pc2, !.mi = mi2, !.mt = mt2]
++               ELSE [p EXCEPT !.mi = mi2, !.mt = mt2]
++
++\* VecProgress::upgrade_quorum_set (progress/mod.rs:222-232): new progress over
++\* the new quorum set, then update(id, old.get(id)) for every old id in
++\* QuorumSet::ids() order.
++RECURSIVE VPFeed(_, _, _)
++VPFeed(q, ids, old) ==
++    IF ids = <<>> THEN q
++    ELSE VPFeed(VPUpdate(q, Head(ids), RowLid(old.mi, old.mt, Head(ids))), Tail(ids), old)
++VPUpgrade(p, newCfg) == VPFeed(VPNew(newCfg), SortedIds(Voters(p.cfg)), p)
++
++----------------------------------------------------------------------------
+ \* Node-local Engine state used to compose the synchronous Engine helpers that
+ \* leader_append_entries calls in sequence (engine_impl.rs:236-292). The record
+ \* is only a functional view of the reference variables.
+@@ -197,7 +269,7 @@
+      eterm |-> effectiveMembershipTerm[i],
+      pcfg |-> progressConfig[i], role |-> role[i],
+      wi |-> witnessIndex[i], wn |-> witnessNodes[i], wc |-> witnessConfig[i],
+-     wt |-> witnessTerm[i]]
++     wt |-> witnessTerm[i], ord |-> progOrder[i], pc |-> progCommitted[i]]
+ 
+ AssignLocal(i, st) ==
+     /\ matchedIndex' = [matchedIndex EXCEPT ![i] = st.mi]
+@@ -215,6 +287,8 @@
+     /\ witnessNodes' = [witnessNodes EXCEPT ![i] = st.wn]
+     /\ witnessConfig' = [witnessConfig EXCEPT ![i] = st.wc]
+     /\ witnessTerm' = [witnessTerm EXCEPT ![i] = st.wt]
++    /\ progOrder' = [progOrder EXCEPT ![i] = st.ord]
++    /\ progCommitted' = [progCommitted EXCEPT ![i] = st.pc]
+ 
+ \* UPDATE-MAP
+ \* code: openraft/src/raft_state.rs:122-136 (RaftState::update_committed)
+@@ -242,13 +316,15 @@
+ UpdateProgressF(i, st, node, idx, term) ==
+     IF ~leaderState[i]
+     THEN st
+-    ELSE LET tracked == node \in Voters(st.pcfg)
+-             mi2 == IF tracked THEN [st.mi EXCEPT ![node] = idx] ELSE st.mi
+-             mt2 == IF tracked THEN [st.mt EXCEPT ![node] = term] ELSE st.mt
+-             v == GreatestQuorumValue(st.pcfg, mi2, mt2)
++    ELSE LET \* REPAIR R1: VecProgress::update's own committed output.
++             p1 == VPUpdate([cfg |-> st.pcfg, ord |-> st.ord, pc |-> st.pc,
++                             mi |-> st.mi, mt |-> st.mt], node, <<term, idx>>)
++             mi2 == p1.mi
++             mt2 == p1.mt
++             v == p1.pc
+              byCurrentLeader == v[1] = currentTerm[i]
+              advanced == byCurrentLeader /\ v[2] > st.c
+-             st1 == [st EXCEPT !.mi = mi2, !.mt = mt2]
++             st1 == [st EXCEPT !.mi = mi2, !.mt = mt2, !.ord = p1.ord, !.pc = p1.pc]
+              st2 == IF byCurrentLeader THEN UpdateCommittedF(st1, v[2]) ELSE st1
+          IN IF advanced
+             THEN [st2 EXCEPT !.wi = v[2],
+@@ -276,10 +352,15 @@
+     LET prevCalc == CalcServerState(i, st.ecfg)
+         newCalc == CalcServerState(i, cfg)
+         upgrade == leaderState[i]
++        \* REPAIR R1: upgrade_quorum_set rebuilds order and committed by re-feeding.
++        up == VPUpgrade([cfg |-> st.pcfg, ord |-> st.ord, pc |-> st.pc,
++                         mi |-> st.mi, mt |-> st.mt], cfg)
+     IN [st EXCEPT !.ecfg = cfg, !.eidx = idx, !.eterm = term,
+                   !.pcfg = IF upgrade THEN cfg ELSE @,
+-                  !.mi = IF upgrade THEN UpgradeRow(st.mi, st.pcfg, cfg, Nil) ELSE @,
+-                  !.mt = IF upgrade THEN UpgradeRow(st.mt, st.pcfg, cfg, 0) ELSE @,
++                  !.mi = IF upgrade THEN up.mi ELSE @,
++                  !.mt = IF upgrade THEN up.mt ELSE @,
++                  !.ord = IF upgrade THEN up.ord ELSE @,
++                  !.pc = IF upgrade THEN up.pc ELSE @,
+                   !.role = IF prevCalc # "leader" /\ prevCalc # newCalc
+                            THEN newCalc ELSE @]
+ 
+@@ -315,6 +396,9 @@
+           /\ progressConfig' = [progressConfig EXCEPT ![i] = effectiveConfig[i]]
+           /\ matchedIndex' = [matchedIndex EXCEPT ![i] = NilRow]
+           /\ matchedTerm' = [matchedTerm EXCEPT ![i] = ZeroRow]
++          \* REPAIR R1: Leader::new -> VecProgress::new(effective) (leader.rs:38-43)
++          /\ progOrder' = [progOrder EXCEPT ![i] = SortedIds(Voters(effectiveConfig[i]))]
++          /\ progCommitted' = [progCommitted EXCEPT ![i] = NoLid]
+     /\ UNCHANGED <<lastLog, logTerm, committed,
+                    committedConfig, effectiveConfig,
+                    committedMembershipIndex, committedMembershipTerm,
+@@ -354,6 +438,8 @@
+           /\ leaderState' = [leaderState EXCEPT ![voter] = FALSE]
+           /\ matchedIndex' = [matchedIndex EXCEPT ![voter] = NilRow]
+           /\ matchedTerm' = [matchedTerm EXCEPT ![voter] = ZeroRow]
++          /\ progOrder' = [progOrder EXCEPT ![voter] = <<>>]
++          /\ progCommitted' = [progCommitted EXCEPT ![voter] = NoLid]
+     /\ UNCHANGED <<lastLog, logTerm, committed,
+                    committedConfig, effectiveConfig,
+                    committedMembershipIndex, committedMembershipTerm,
+@@ -451,7 +537,7 @@
+                    committedMembershipIndex, committedMembershipTerm,
+                    effectiveMembershipIndex, effectiveMembershipTerm,
+                    crashed, witnessIndex, witnessNodes, witnessConfig, witnessTerm,
+-                   leaderState, progressConfig, logConfig>>
++                   leaderState, progressConfig, logConfig, progOrder, progCommitted>>
+ 
+ AckMsg(from, to, term, prev, last, lastTerm, lc, ok) ==
+     [type |-> "ack", from |-> from, to |-> to, term |-> term, prev |-> prev,
+@@ -547,6 +633,8 @@
+           /\ leaderState' = [leaderState EXCEPT ![f] = FALSE]
+           /\ matchedIndex' = [matchedIndex EXCEPT ![f] = NilRow]
+           /\ matchedTerm' = [matchedTerm EXCEPT ![f] = ZeroRow]
++          /\ progOrder' = [progOrder EXCEPT ![f] = <<>>]
++          /\ progCommitted' = [progCommitted EXCEPT ![f] = NoLid]
+     /\ UNCHANGED <<voteGranted, crashed,
+                    witnessIndex, witnessNodes, witnessConfig, witnessTerm,
+                    progressConfig>>
+@@ -595,6 +683,8 @@
+           /\ leaderState' = [leaderState EXCEPT ![f] = FALSE]
+           /\ matchedIndex' = [matchedIndex EXCEPT ![f] = NilRow]
+           /\ matchedTerm' = [matchedTerm EXCEPT ![f] = ZeroRow]
++          /\ progOrder' = [progOrder EXCEPT ![f] = <<>>]
++          /\ progCommitted' = [progCommitted EXCEPT ![f] = NoLid]
+     /\ UNCHANGED <<voteGranted, committed,
+                    committedConfig, committedMembershipIndex, committedMembershipTerm,
+                    crashed, witnessIndex, witnessNodes, witnessConfig, witnessTerm,
+@@ -634,15 +724,16 @@
+     /\ target \in Server
+     /\ newValue \in Index
+     /\ LET tracked == target \in Voters(progressConfig[i])
+-           nextMatched == IF tracked THEN [matchedIndex[i] EXCEPT ![target] = newValue]
+-                          ELSE matchedIndex[i]
+-           nextMatchedTerm == IF tracked THEN [matchedTerm[i] EXCEPT ![target] = currentTerm[i]]
+-                              ELSE matchedTerm[i]
+-           v == GreatestQuorumValue(progressConfig[i], nextMatched, nextMatchedTerm)
++           \* REPAIR R1: VecProgress::update itself, not the exact quorum value.
++           p1 == VPUpdate([cfg |-> progressConfig[i], ord |-> progOrder[i],
++                           pc |-> progCommitted[i], mi |-> matchedIndex[i],
++                           mt |-> matchedTerm[i]], target, <<currentTerm[i], newValue>>)
+        IN /\ tracked => newValue >= matchedIndex[i][target]
+-          /\ matchedIndex' = [matchedIndex EXCEPT ![i] = nextMatched]
+-          /\ matchedTerm' = [matchedTerm EXCEPT ![i] = nextMatchedTerm]
+-          /\ committed' = [committed EXCEPT ![i] = IMax(@, v[2])]
++          /\ matchedIndex' = [matchedIndex EXCEPT ![i] = p1.mi]
++          /\ matchedTerm' = [matchedTerm EXCEPT ![i] = p1.mt]
++          /\ progOrder' = [progOrder EXCEPT ![i] = p1.ord]
++          /\ progCommitted' = [progCommitted EXCEPT ![i] = p1.pc]
++          /\ committed' = [committed EXCEPT ![i] = p1.pc[2]]
+     /\ UNCHANGED <<currentTerm, voteFor, voteCommitted, role, voteGranted,
+                    lastLog, logTerm, committedConfig, effectiveConfig,
+                    committedMembershipIndex, committedMembershipTerm,
+@@ -697,6 +788,8 @@
+             /\ leaderState' = [leaderState EXCEPT ![i] = FALSE]
+             /\ matchedIndex' = [matchedIndex EXCEPT ![i] = NilRow]
+             /\ matchedTerm' = [matchedTerm EXCEPT ![i] = ZeroRow]
++            /\ progOrder' = [progOrder EXCEPT ![i] = <<>>]
++            /\ progCommitted' = [progCommitted EXCEPT ![i] = NoLid]
+             /\ UNCHANGED <<voteGranted, lastLog, logTerm, committed,
+                            committedConfig, effectiveConfig,
+                            committedMembershipIndex, committedMembershipTerm,
+@@ -716,7 +809,7 @@
+                               committedMembershipIndex, committedMembershipTerm,
+                               effectiveMembershipIndex, effectiveMembershipTerm,
+                               messages, crashed, witnessIndex, witnessNodes,
+-                              witnessConfig, witnessTerm, leaderState, progressConfig, logConfig>>
++                              witnessConfig, witnessTerm, leaderState, progressConfig, logConfig, progOrder, progCommitted>>
+ 
+ DiscardNegativeAck(m) ==
+     /\ m \in messages
+@@ -729,7 +822,7 @@
+                    committedMembershipIndex, committedMembershipTerm,
+                    effectiveMembershipIndex, effectiveMembershipTerm,
+                    crashed, witnessIndex, witnessNodes, witnessConfig, witnessTerm,
+-                   leaderState, progressConfig, logConfig>>
++                   leaderState, progressConfig, logConfig, progOrder, progCommitted>>
+ 
+ \* UPDATE-MAP
+ \* code: openraft/src/engine/engine_impl.rs:364-389 (follower_commit_entries -> RaftState::update_committed)
+@@ -789,7 +882,7 @@
+     /\ UNCHANGED <<currentTerm, voteFor, voteCommitted, voteGranted,
+                    lastLog, logTerm, committed, matchedIndex, matchedTerm,
+                    messages, crashed, witnessIndex, witnessNodes,
+-                   witnessConfig, witnessTerm, leaderState, progressConfig, logConfig>>
++                   witnessConfig, witnessTerm, leaderState, progressConfig, logConfig, progOrder, progCommitted>>
+ 
+ \* Message loss occurs outside Engine state. It is bounded in MC only.
+ LoseMessage(m) ==
+@@ -801,13 +894,17 @@
+                    committedMembershipIndex, committedMembershipTerm,
+                    effectiveMembershipIndex, effectiveMembershipTerm,
+                    crashed, witnessIndex, witnessNodes, witnessConfig, witnessTerm,
+-                   leaderState, progressConfig, logConfig>>
++                   leaderState, progressConfig, logConfig, progOrder, progCommitted>>
+ 
+ \* UPDATE-MAP
+ \* code: openraft/src/core/raft_core.rs:177-205 (restart rebuilds Engine; RaftState.leader is None)
+ \* update: Update!EnvUpdate (crash/restart summarized in the open focused view)
+ \* Crash/restart preserves vote/log/membership and clears volatile leader data
+ \* and commit; commit is reconstructed later by the leader.
++\* NOTE (report D2, not repaired): restart rebuilds membership_state from the log
++\* and the state machine's last applied membership (storage/helper.rs:103-125),
++\* not from the pre-crash committed record; the model has no last_applied, so the
++\* committed-membership record is kept as an abstraction.
+ Crash(i) ==
+     /\ i \notin crashed
+     /\ crashed' = crashed \union {i}
+@@ -817,6 +914,8 @@
+     /\ voteGranted' = [voteGranted EXCEPT ![i] = {}]
+     /\ matchedIndex' = [matchedIndex EXCEPT ![i] = NilRow]
+     /\ matchedTerm' = [matchedTerm EXCEPT ![i] = ZeroRow]
++    /\ progOrder' = [progOrder EXCEPT ![i] = <<>>]
++    /\ progCommitted' = [progCommitted EXCEPT ![i] = NoLid]
+     /\ witnessIndex' = [witnessIndex EXCEPT ![i] = Nil]
+     /\ witnessNodes' = [witnessNodes EXCEPT ![i] = {}]
+     /\ witnessConfig' = [witnessConfig EXCEPT ![i] = effectiveConfig[i]]
+@@ -839,7 +938,7 @@
+                    committedMembershipIndex, committedMembershipTerm,
+                    effectiveMembershipIndex, effectiveMembershipTerm,
+                    messages, witnessIndex, witnessNodes, witnessConfig, witnessTerm,
+-                   leaderState, progressConfig, logConfig>>
++                   leaderState, progressConfig, logConfig, progOrder, progCommitted>>
+ 
+ Next ==
+     \/ \E i \in Server: StartElection(i)
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/MC.cfg repaired/MC.cfg
+--- provisional/MC.cfg	2026-12-21 05:30:29.000000000 +0000
++++ repaired/MC.cfg	2026-12-21 19:17:15.179694096 +0000
+@@ -16,7 +16,7 @@
+     MaxCrashes = 0
+     MaxLosses = 0
+ 
+-SYMMETRY Symmetry
++\* SYMMETRY Symmetry  (REPAIR R1: dropped; VecProgress order IdSeq is not permutation-symmetric)
+ VIEW MCView
+ CONSTRAINT MessageBufferBound
+ 
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/MC_hunt_r1_vecprogress.cfg repaired/MC_hunt_r1_vecprogress.cfg
+--- provisional/MC_hunt_r1_vecprogress.cfg	1970-01-01 00:00:00.000000000 +0000
++++ repaired/MC_hunt_r1_vecprogress.cfg	2026-12-21 19:17:15.253695662 +0000
+@@ -0,0 +1,34 @@
++\* Module: Update.tla (EXTENDS MC). REPAIR R1 hunt: faithful VecProgress (unsorted
++\* vector after a membership upgrade) under a legal next_safe joint change.
++\* Expected on the repaired spec: CommitWitnessSound_new violated (over-commit,
++\* same shape as out/scratch probe_overcommit_test). No SYMMETRY (order-sensitive).
++INIT MCInit
++NEXT MCNext
++CHECK_DEADLOCK FALSE
++
++CONSTANTS
++    n1 = n1
++    n2 = n2
++    n3 = n3
++    Server <- MCServer
++    AllowedConfigs <- MCAllowedConfigs
++    MaxTerm = 1
++    MaxIndex = 1
++    MaxElectionActions = 1
++    MaxClientAppends = 1
++    MaxMembershipChanges = 1
++    MaxCrashes = 0
++    MaxLosses = 0
++
++VIEW MCView
++CONSTRAINT MessageBufferBound
++INVARIANTS
++    MCTypeOK
++    ElectionSafety
++    CommitWithinLocalLog
++    CommittedLogAgreement
++    MembershipOrder
++    EffectiveIsLastLogMembership
++    OneOutstandingMembership
++    CommitWitnessSound_new
++    LeaderProgressConfigCurrent
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/MC_hunt_s1_progress.cfg repaired/MC_hunt_s1_progress.cfg
+--- provisional/MC_hunt_s1_progress.cfg	2026-12-21 05:30:29.000000000 +0000
++++ repaired/MC_hunt_s1_progress.cfg	2026-12-21 19:17:15.187694265 +0000
+@@ -17,7 +17,7 @@
+     MaxCrashes = 0
+     MaxLosses = 1
+ 
+-SYMMETRY Symmetry
++\* SYMMETRY Symmetry  (REPAIR R1: dropped; VecProgress order IdSeq is not permutation-symmetric)
+ VIEW MCView
+ CONSTRAINT MessageBufferBound
+ INVARIANTS
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/MC_hunt_s2_membership.cfg repaired/MC_hunt_s2_membership.cfg
+--- provisional/MC_hunt_s2_membership.cfg	2026-12-21 05:30:29.000000000 +0000
++++ repaired/MC_hunt_s2_membership.cfg	2026-12-21 19:17:15.189694308 +0000
+@@ -17,7 +17,7 @@
+     MaxCrashes = 0
+     MaxLosses = 0
+ 
+-SYMMETRY Symmetry
++\* SYMMETRY Symmetry  (REPAIR R1: dropped; VecProgress order IdSeq is not permutation-symmetric)
+ VIEW MCView
+ CONSTRAINT MessageBufferBound
+ INVARIANTS
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/MC_hunt_s3_follower_commit.cfg repaired/MC_hunt_s3_follower_commit.cfg
+--- provisional/MC_hunt_s3_follower_commit.cfg	2026-12-21 05:30:29.000000000 +0000
++++ repaired/MC_hunt_s3_follower_commit.cfg	2026-12-21 19:17:15.191694350 +0000
+@@ -16,7 +16,7 @@
+     MaxCrashes = 0
+     MaxLosses = 0
+ 
+-SYMMETRY Symmetry
++\* SYMMETRY Symmetry  (REPAIR R1: dropped; VecProgress order IdSeq is not permutation-symmetric)
+ VIEW MCView
+ CONSTRAINT MessageBufferBound
+ INVARIANTS
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/MC_hunt_s4_election.cfg repaired/MC_hunt_s4_election.cfg
+--- provisional/MC_hunt_s4_election.cfg	2026-12-21 05:30:29.000000000 +0000
++++ repaired/MC_hunt_s4_election.cfg	2026-12-21 19:17:15.193694392 +0000
+@@ -16,7 +16,7 @@
+     MaxCrashes = 1
+     MaxLosses = 0
+ 
+-SYMMETRY Symmetry
++\* SYMMETRY Symmetry  (REPAIR R1: dropped; VecProgress order IdSeq is not permutation-symmetric)
+ VIEW MCView
+ CONSTRAINT MessageBufferBound
+ INVARIANTS
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/MC_hunt_u1_append_commit.cfg repaired/MC_hunt_u1_append_commit.cfg
+--- provisional/MC_hunt_u1_append_commit.cfg	2026-12-21 05:30:29.000000000 +0000
++++ repaired/MC_hunt_u1_append_commit.cfg	2026-12-21 19:17:15.195694434 +0000
+@@ -17,7 +17,7 @@
+     MaxCrashes = 0
+     MaxLosses = 0
+ 
+-SYMMETRY Symmetry
++\* SYMMETRY Symmetry  (REPAIR R1: dropped; VecProgress order IdSeq is not permutation-symmetric)
+ VIEW MCView
+ CONSTRAINT MessageBufferBound
+ INVARIANTS
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/MC_hunt_u2_reelection.cfg repaired/MC_hunt_u2_reelection.cfg
+--- provisional/MC_hunt_u2_reelection.cfg	2026-12-21 05:30:29.000000000 +0000
++++ repaired/MC_hunt_u2_reelection.cfg	2026-12-21 19:17:15.197694477 +0000
+@@ -17,7 +17,7 @@
+     MaxCrashes = 1
+     MaxLosses = 0
+ 
+-SYMMETRY Symmetry
++\* SYMMETRY Symmetry  (REPAIR R1: dropped; VecProgress order IdSeq is not permutation-symmetric)
+ VIEW MCView
+ CONSTRAINT MessageBufferBound
+ INVARIANTS
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/MC_hunt_u3_follower_promotion.cfg repaired/MC_hunt_u3_follower_promotion.cfg
+--- provisional/MC_hunt_u3_follower_promotion.cfg	2026-12-21 05:30:29.000000000 +0000
++++ repaired/MC_hunt_u3_follower_promotion.cfg	2026-12-21 19:17:15.199694519 +0000
+@@ -17,7 +17,7 @@
+     MaxCrashes = 0
+     MaxLosses = 1
+ 
+-SYMMETRY Symmetry
++\* SYMMETRY Symmetry  (REPAIR R1: dropped; VecProgress order IdSeq is not permutation-symmetric)
+ VIEW MCView
+ CONSTRAINT MessageBufferBound
+ INVARIANTS
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/MC_reach_commit.cfg repaired/MC_reach_commit.cfg
+--- provisional/MC_reach_commit.cfg	2026-12-21 05:30:29.000000000 +0000
++++ repaired/MC_reach_commit.cfg	2026-12-21 19:17:15.201694561 +0000
+@@ -16,7 +16,7 @@
+     MaxCrashes = 0
+     MaxLosses = 0
+ 
+-SYMMETRY Symmetry
++\* SYMMETRY Symmetry  (REPAIR R1: dropped; VecProgress order IdSeq is not permutation-symmetric)
+ VIEW MCView
+ CONSTRAINT MessageBufferBound
+ INVARIANT NotReachCommitWitness
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/MC_reach_ev_TwoCommitted.cfg repaired/MC_reach_ev_TwoCommitted.cfg
+--- provisional/MC_reach_ev_TwoCommitted.cfg	2026-12-21 05:30:29.000000000 +0000
++++ repaired/MC_reach_ev_TwoCommitted.cfg	2026-12-21 19:17:15.203694604 +0000
+@@ -17,7 +17,7 @@
+     MaxCrashes = 1
+     MaxLosses = 0
+ 
+-SYMMETRY Symmetry
++\* SYMMETRY Symmetry  (REPAIR R1: dropped; VecProgress order IdSeq is not permutation-symmetric)
+ VIEW MCView
+ CONSTRAINT MessageBufferBound
+ 
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/MC_reach_ev_TwoLeaders.cfg repaired/MC_reach_ev_TwoLeaders.cfg
+--- provisional/MC_reach_ev_TwoLeaders.cfg	2026-12-21 05:30:29.000000000 +0000
++++ repaired/MC_reach_ev_TwoLeaders.cfg	2026-12-21 19:17:15.206694667 +0000
+@@ -17,7 +17,7 @@
+     MaxCrashes = 1
+     MaxLosses = 0
+ 
+-SYMMETRY Symmetry
++\* SYMMETRY Symmetry  (REPAIR R1: dropped; VecProgress order IdSeq is not permutation-symmetric)
+ VIEW MCView
+ CONSTRAINT MessageBufferBound
+ 
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/MC_reach_leader.cfg repaired/MC_reach_leader.cfg
+--- provisional/MC_reach_leader.cfg	2026-12-21 05:30:29.000000000 +0000
++++ repaired/MC_reach_leader.cfg	2026-12-21 19:17:15.209694731 +0000
+@@ -16,7 +16,7 @@
+     MaxCrashes = 0
+     MaxLosses = 0
+ 
+-SYMMETRY Symmetry
++\* SYMMETRY Symmetry  (REPAIR R1: dropped; VecProgress order IdSeq is not permutation-symmetric)
+ VIEW MCView
+ CONSTRAINT MessageBufferBound
+ INVARIANT NotReachLeader
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/MC_reach_membership.cfg repaired/MC_reach_membership.cfg
+--- provisional/MC_reach_membership.cfg	2026-12-21 05:30:29.000000000 +0000
++++ repaired/MC_reach_membership.cfg	2026-12-21 19:17:15.212694794 +0000
+@@ -16,7 +16,7 @@
+     MaxCrashes = 0
+     MaxLosses = 0
+ 
+-SYMMETRY Symmetry
++\* SYMMETRY Symmetry  (REPAIR R1: dropped; VecProgress order IdSeq is not permutation-symmetric)
+ VIEW MCView
+ CONSTRAINT MessageBufferBound
+ INVARIANT NotReachOutstandingMembership
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/MC_reach_u1_append_commit.cfg repaired/MC_reach_u1_append_commit.cfg
+--- provisional/MC_reach_u1_append_commit.cfg	2026-12-21 05:30:29.000000000 +0000
++++ repaired/MC_reach_u1_append_commit.cfg	2026-12-21 19:17:15.216694879 +0000
+@@ -17,7 +17,7 @@
+     MaxCrashes = 0
+     MaxLosses = 0
+ 
+-SYMMETRY Symmetry
++\* SYMMETRY Symmetry  (REPAIR R1: dropped; VecProgress order IdSeq is not permutation-symmetric)
+ VIEW MCView
+ CONSTRAINT MessageBufferBound
+ PROPERTIES
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/MC_reach_u2_reelection.cfg repaired/MC_reach_u2_reelection.cfg
+--- provisional/MC_reach_u2_reelection.cfg	2026-12-21 05:30:29.000000000 +0000
++++ repaired/MC_reach_u2_reelection.cfg	2026-12-21 19:17:15.218694921 +0000
+@@ -17,7 +17,7 @@
+     MaxCrashes = 1
+     MaxLosses = 0
+ 
+-SYMMETRY Symmetry
++\* SYMMETRY Symmetry  (REPAIR R1: dropped; VecProgress order IdSeq is not permutation-symmetric)
+ VIEW MCView
+ CONSTRAINT MessageBufferBound
+ INVARIANT
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/MC_reach_u3_follower_promotion.cfg repaired/MC_reach_u3_follower_promotion.cfg
+--- provisional/MC_reach_u3_follower_promotion.cfg	2026-12-21 05:30:29.000000000 +0000
++++ repaired/MC_reach_u3_follower_promotion.cfg	2026-12-21 19:17:15.220694964 +0000
+@@ -17,7 +17,7 @@
+     MaxCrashes = 0
+     MaxLosses = 1
+ 
+-SYMMETRY Symmetry
++\* SYMMETRY Symmetry  (REPAIR R1: dropped; VecProgress order IdSeq is not permutation-symmetric)
+ VIEW MCView
+ CONSTRAINT MessageBufferBound
+ INVARIANT
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/MC_reach_u4_upgrade.cfg repaired/MC_reach_u4_upgrade.cfg
+--- provisional/MC_reach_u4_upgrade.cfg	2026-12-21 05:30:29.000000000 +0000
++++ repaired/MC_reach_u4_upgrade.cfg	2026-12-21 19:17:15.224695048 +0000
+@@ -17,7 +17,7 @@
+     MaxCrashes = 0
+     MaxLosses = 0
+ 
+-SYMMETRY Symmetry
++\* SYMMETRY Symmetry  (REPAIR R1: dropped; VecProgress order IdSeq is not permutation-symmetric)
+ VIEW MCView
+ CONSTRAINT MessageBufferBound
+ INVARIANT
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/MC_scale.cfg repaired/MC_scale.cfg
+--- provisional/MC_scale.cfg	2026-12-21 05:30:29.000000000 +0000
++++ repaired/MC_scale.cfg	2026-12-21 19:17:15.227695112 +0000
+@@ -16,7 +16,7 @@
+     MaxCrashes = 1
+     MaxLosses = 1
+ 
+-SYMMETRY Symmetry
++\* SYMMETRY Symmetry  (REPAIR R1: dropped; VecProgress order IdSeq is not permutation-symmetric)
+ VIEW MCView
+ CONSTRAINT MessageBufferBound
+ 
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/Trace.tla repaired/Trace.tla
+--- provisional/Trace.tla	2026-12-21 05:30:29.000000000 +0000
++++ repaired/Trace.tla	2026-12-21 19:16:56.670302343 +0000
+@@ -88,6 +88,17 @@
+     /\ witnessConfig = [n \in Server |-> InitialConfig]
+     /\ witnessTerm = [n \in Server |-> 0]
+     /\ leaderState = [n \in Server |-> n = i /\ snap.has_leader]
++    \* REPAIR R1: snapshots do not capture VecProgress.vector order; assume the
++    \* sorted layout (a valid VecProgress state) with its exact committed value.
++    /\ progOrder = [n \in Server |->
++          IF n = i /\ snap.has_leader
++          THEN SortedIds(Voters(JsonConfig(snap.progress_configs))) ELSE <<>>]
++    /\ progCommitted = [n \in Server |->
++          IF n = i /\ snap.has_leader
++          THEN GreatestQuorumValue(JsonConfig(snap.progress_configs),
++                                   [j \in Server |-> ProgIndex(snap, j)],
++                                   [j \in Server |-> ProgTerm(snap, j)])
++          ELSE <<0, Nil>>]
+     /\ progressConfig = [n \in Server |->
+           IF n = i /\ snap.has_leader THEN JsonConfig(snap.progress_configs) ELSE InitialConfig]
+     \* Per-entry membership payloads are not captured; the snapshot's committed and
+@@ -128,6 +139,10 @@
+     /\ witnessConfig = [n \in Server |-> InitialConfig]
+     /\ witnessTerm = [n \in Server |-> 0]
+     /\ leaderState = [n \in Server |-> FALSE]
++    \* REPAIR R1: VecProgress::new over the unit test's quorum set.
++    /\ progOrder = [n \in Server |->
++          IF n = ev.nid THEN SortedIds(Voters(JsonConfig(ev.configs))) ELSE <<>>]
++    /\ progCommitted = [n \in Server |-> <<0, Nil>>]
+     /\ progressConfig = [n \in Server |->
+           IF n = ev.nid THEN JsonConfig(ev.configs) ELSE InitialConfig]
+     /\ logConfig = [n \in Server |-> NoCfgLog]
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/Update_discharge.cfg repaired/Update_discharge.cfg
+--- provisional/Update_discharge.cfg	2026-12-21 05:30:29.000000000 +0000
++++ repaired/Update_discharge.cfg	2026-12-21 19:17:15.231695196 +0000
+@@ -17,7 +17,7 @@
+     MaxCrashes = 1
+     MaxLosses = 1
+ 
+-SYMMETRY Symmetry
++\* SYMMETRY Symmetry  (REPAIR R1: dropped; VecProgress order IdSeq is not permutation-symmetric)
+ VIEW MCView
+ CONSTRAINT MessageBufferBound
+ INVARIANT
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/Update_focused.cfg repaired/Update_focused.cfg
+--- provisional/Update_focused.cfg	2026-12-21 05:30:29.000000000 +0000
++++ repaired/Update_focused.cfg	2026-12-21 19:17:15.233695239 +0000
+@@ -17,7 +17,7 @@
+     MaxCrashes = 0
+     MaxLosses = 0
+ 
+-SYMMETRY Symmetry
++\* SYMMETRY Symmetry  (REPAIR R1: dropped; VecProgress order IdSeq is not permutation-symmetric)
+ VIEW MCView
+ CONSTRAINT MessageBufferBound
+ INVARIANTS
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/Update_full.cfg repaired/Update_full.cfg
+--- provisional/Update_full.cfg	2026-12-21 05:30:29.000000000 +0000
++++ repaired/Update_full.cfg	2026-12-21 19:17:15.236695302 +0000
+@@ -17,7 +17,7 @@
+     MaxCrashes = 1
+     MaxLosses = 1
+ 
+-SYMMETRY Symmetry
++\* SYMMETRY Symmetry  (REPAIR R1: dropped; VecProgress order IdSeq is not permutation-symmetric)
+ VIEW MCView
+ CONSTRAINT MessageBufferBound
+ INVARIANTS
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/Update_open.cfg repaired/Update_open.cfg
+--- provisional/Update_open.cfg	2026-12-21 05:30:29.000000000 +0000
++++ repaired/Update_open.cfg	2026-12-21 19:17:15.239695365 +0000
+@@ -17,7 +17,7 @@
+     MaxCrashes = 1
+     MaxLosses = 1
+ 
+-SYMMETRY Symmetry
++\* SYMMETRY Symmetry  (REPAIR R1: dropped; VecProgress order IdSeq is not permutation-symmetric)
+ VIEW MCView
+ CONSTRAINT MessageBufferBound
+ INVARIANTS
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/Update.tla repaired/Update.tla
+--- provisional/Update.tla	2026-12-21 05:30:29.000000000 +0000
++++ repaired/Update.tla	2026-12-21 19:16:47.210102119 +0000
+@@ -40,7 +40,7 @@
+ ----------------------------------------------------------------------------
+ \* EnvUpdate: rely describing the omitted context's effect on update-visible
+ \* state. It may drop one in-flight message, or fail-stop/restart one node:
+-\* volatile leader data (leaderState, progress rows), commit, vote grants and the
++\* volatile leader data (leaderState, progress rows, VecProgress order/committed), commit, vote grants and the
+ \* commit witness may be cleared together; persistent vote/log/membership,
+ \* other nodes, the progress quorum set and the message pool are preserved.
+ \* reference: base!LoseMessage, base!DiscardNegativeAck, base!Crash, base!Recover
+@@ -59,7 +59,7 @@
+                    committedMembershipIndex, committedMembershipTerm,
+                    effectiveMembershipIndex, effectiveMembershipTerm,
+                    crashed, witnessIndex, witnessNodes, witnessConfig, witnessTerm,
+-                   leaderState, progressConfig, logConfig>>
++                   leaderState, progressConfig, logConfig, progOrder, progCommitted>>
+     /\ UNCHANGED <<electionActions, clientAppends, membershipChanges, crashes>>
+ 
+ EnvNode(i) ==
+@@ -72,6 +72,8 @@
+           /\ leaderState' = [leaderState EXCEPT ![i] = FALSE]
+           /\ matchedIndex' = [matchedIndex EXCEPT ![i] = NilRow]
+           /\ matchedTerm' = [matchedTerm EXCEPT ![i] = ZeroRow]
++          /\ progOrder' = [progOrder EXCEPT ![i] = <<>>]
++          /\ progCommitted' = [progCommitted EXCEPT ![i] = NoLid]
+           /\ committed' = [committed EXCEPT ![i] = Nil]
+           /\ voteGranted' = [voteGranted EXCEPT ![i] = {}]
+           /\ witnessIndex' = [witnessIndex EXCEPT ![i] = Nil]
+@@ -81,7 +83,7 @@
+        \/ /\ i \in crashed
+           /\ crashed' = crashed \ {i}
+           /\ crashes' = crashes
+-          /\ UNCHANGED <<leaderState, matchedIndex, matchedTerm, committed,
++          /\ UNCHANGED <<leaderState, matchedIndex, matchedTerm, progOrder, progCommitted, committed,
+                          voteGranted, witnessIndex, witnessNodes, witnessConfig,
+                          witnessTerm>>
+     /\ UNCHANGED <<currentTerm, voteFor, voteCommitted, lastLog, logTerm,

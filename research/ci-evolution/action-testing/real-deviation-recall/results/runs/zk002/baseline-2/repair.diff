@@ -1,0 +1,101 @@
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/base.tla repaired/base.tla
+--- provisional/base.tla	2026-12-21 05:30:29.000000000 +0000
++++ repaired/base.tla	2026-12-21 19:17:11.769621910 +0000
+@@ -228,9 +228,11 @@
+ (* records of older epochs that its data tree never applied are skipped.     *)
+ FastForwardFloor(s) == IF role[s] = "leading" THEN currentEpoch[s]
+                        ELSE LastEpoch(applied[s])
+-FastForwardReplay(s) ==
+-    SelectSeq(queued[s], LAMBDA e : e \notin Range(applied[s])
+-                                    /\ e.epoch >= FastForwardFloor(s))
++\* REPAIR R1: replay of an explicit log prefix (records visible on disk).
++FastForwardReplayOf(s, h) ==
++    SelectSeq(h, LAMBDA e : e \notin Range(applied[s])
++                            /\ e.epoch >= FastForwardFloor(s))
++FastForwardReplay(s) == FastForwardReplayOf(s, queued[s])
+ 
+ (* QP:1468-1495 a FOLLOWING/LEADING session ends: follower.shutdown() /      *)
+ (* leader.shutdown() then updateServerState -> setPeerState(LOOKING), which   *)
+@@ -238,9 +240,9 @@
+ (* Shutdown effects (LZK:155-173, ZKS:803-851):                              *)
+ (*  - canShutdown() (ZKS:784) holds only for RUNNING/ERROR.  Then processors   *)
+ (*    are drained (SRP:252-268 shutdown flushes) and zkDb.fastForwardDataBase *)
+-(*    replays the log into the data tree (ZKS:845).  ABSTRACTION: the model   *)
+-(*    performs the flush before the fast-forward; LZK shuts the sync processor *)
+-(*    down after ZKS.shutdown, see analysis-report "Abstractions".            *)
++(*    replays the log into the data tree (ZKS:845).  REPAIRED (R1): for a     *)
++(*    follower the fast-forward precedes the sync-processor flush (LZK shuts   *)
++(*    the sync processor down after ZKS.shutdown); see the REPAIR R1 note.    *)
+ (*  - In INITIAL (updated learner between NEWLEADER and UPTODATE) or before    *)
+ (*    startup, shutdown is skipped: no fast-forward (the data tree keeps its   *)
+ (*    pre-sync position) and a started SyncRequestProcessor is leaked: it     *)
+@@ -249,10 +251,24 @@
+ BeginElection(s) ==
+     /\ up[s]
+     /\ role[s] /= "looking"
++    \* REPAIR R1 (source: LZK:159-172 calls super.shutdown() -- whose
++    \* ZKS:845 zkDb.fastForwardDataBase() reads only records already written
++    \* to the log files -- BEFORE syncProcessor.shutdown() (SRP:254-259)
++    \* drains/flushes the queue; FollowerRequestProcessor.shutdown (FRP:171-177)
++    \* does not reach the learner SyncRequestProcessor).  A RUNNING follower
++    \* therefore fast-forwards only a visible log prefix (between the fsynced
++    \* and the written-to-stream records); the flush happens afterwards.  The
++    \* leader's SyncRequestProcessor is inside its processor chain
++    \* (ProposalRequestProcessor.shutdown, PRP:94-97), so for the leader the
++    \* flush precedes the fast-forward (unchanged).
+     /\ IF zkState[s] = "RUNNING"
+        THEN /\ durable' = [durable EXCEPT ![s] = queued[s]]
+             /\ appended' = [appended EXCEPT ![s] = queued[s]]
+-            /\ applied' = [applied EXCEPT ![s] = @ \o FastForwardReplay(s)]
++            /\ IF role[s] = "following"
++               THEN \E k \in Len(durable[s])..Len(appended[s]) :
++                       applied' = [applied EXCEPT ![s] =
++                                     @ \o FastForwardReplayOf(s, SubSeq(queued[s], 1, k))]
++               ELSE applied' = [applied EXCEPT ![s] = @ \o FastForwardReplay(s)]
+        ELSE UNCHANGED <<durable, appended, applied>>
+     /\ role' = [role EXCEPT ![s] = "looking"]
+     /\ phase' = [phase EXCEPT ![s] = "election"]
+@@ -299,7 +315,12 @@
+     /\ up[voter] /\ up[candidate] /\ voter /= candidate
+     /\ role[voter] = "looking" /\ role[candidate] \in {"looking", "leading"}
+     /\ voter \notin votes[candidate]
+-    /\ HistoryAtLeast(candidate, voter)
++    \* REPAIR R2 (source: FLE lookForLeader, case FOLLOWING/LEADING: the
++    \* recvset/termPredicate+checkLeader and outofelection/checkLeader paths
++    \* never call totalOrderPredicate).  The history comparison applies only
++    \* to LOOKING candidates; a LOOKING voter may join an already-LEADING
++    \* server with a smaller (epoch, zxid).
++    /\ role[candidate] = "leading" \/ HistoryAtLeast(candidate, voter)
+     /\ votes' = [votes EXCEPT ![candidate] = @ \cup {voter}]
+     /\ UNCHANGED <<up, role, phase, leaderOf, acceptedEpoch, currentEpoch,
+                     leadersByEpoch, histVars, acked, commitCertified,
+@@ -479,6 +500,17 @@
+ (* LH:845-853 TRUNC (learner ahead of maxCommittedLog); L:587-597           *)
+ (* truncateLog closes, truncates and reloads the database (ZKD:599-614).     *)
+ (* writeToTxnLog=FALSE until NEWLEADER.                                     *)
++\* REPAIR R3 (source: ZKD:599-611 truncateLog = clear(); FileTxnSnapLog
++\* truncateLog (FTSL:502-524) truncates only the txn log -- snapshot files
++\* are not removed -- then loadDataBase() restores the NEWEST snapshot plus
++\* the truncated log; L:597 then only resets lastProcessedZxid.  Probe test
++\* SpecProbeTest.truncateLogKeepsNewerSnapshot: after truncateLog(1) with a
++\* snapshot at zxid 3 the data tree still holds /n3.)  When the learner's
++\* snapshot extends beyond the TRUNC target, the reloaded data tree is that
++\* snapshot, and the snapshot survives.  (snapshot and tgt are both prefixes
++\* of applied[s] here, hence comparable.)  Not representable: the separate
++\* lastProcessedZxid = tgt until the next in-memory commit.
++TruncReload(s, tgt) == IF IsPrefix(snapshot[s], tgt) THEN tgt ELSE snapshot[s]
+ SyncTrunc(s) ==
+     LET l == syncSource[s]
+         tgt == LeaderCommitHist(l) IN
+@@ -491,9 +523,9 @@
+     /\ appended' = [appended EXCEPT ![s] = tgt]
+     /\ queued' = [queued EXCEPT ![s] = tgt]
+     /\ proposed' = [proposed EXCEPT ![s] = tgt]
+-    /\ applied' = [applied EXCEPT ![s] = tgt]
++    /\ applied' = [applied EXCEPT ![s] = TruncReload(s, tgt)]
+     /\ committed' = [committed EXCEPT ![s] = tgt]
+-    /\ snapshot' = [snapshot EXCEPT ![s] = CommonPrefix(snapshot[s], tgt)]
++    /\ UNCHANGED snapshot
+     /\ syncBuf' = [syncBuf EXCEPT ![s] = Suffix(LeaderHist(l), Len(tgt))]
+     /\ syncCommits' = [syncCommits EXCEPT ![s] = <<>>]
+     /\ UNCHANGED <<up, electionVars, acked, commitCertified, messages,

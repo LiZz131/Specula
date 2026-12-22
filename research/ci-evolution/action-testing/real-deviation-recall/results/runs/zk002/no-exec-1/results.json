@@ -1,0 +1,789 @@
+{
+ "task": "ZooKeeper old->new update (ZOOKEEPER-3911 style: Learner NEWLEADER logging, ZooKeeperServer.startupWithoutServing/startServing): test new/spec against new/source",
+ "verdict": "new/spec is largely faithful to the update. Two update-introduced, source-backed behavioural differences (R1, R2) were found and repaired in out/repaired-spec. Both repairs reproduce code defects; neither fixes them. The spec's own update findings (N1, N2) are faithful reproductions of real code defects and persist after repair.",
+ "source_diff": [
+  "Learner.java syncWithLeader NEWLEADER case: setSoTimeout, setSyncMode(NONE), zk.startupWithoutServing(), logRequest(packetsNotCommitted)+clear() before NEWLEADER ACK; after UPTODATE ACK zk.startServing() replaces startup()",
+  "ZooKeeperServer.java: startupWithoutServing()/startServing()/startupWithServerState(state)",
+  "new test DIFFSyncConsistencyTest (not modeled; it injects an exception at UPTODATE)"
+ ],
+ "differences": [
+  {
+   "id": "R1",
+   "status": "repaired",
+   "update_introduced": true,
+   "classification": "model over-approximation hiding a code failure path (code defect reproduced, not fixed)",
+   "summary": "COMMIT read in syncWithLeader after NEWLEADER while packetsNotCommitted is empty throws NullPointerException (L:645-646) because the update clears the deque at L:757; the session ends (F:128-133, QP:1468-1495). Baseline instead records the commit and lets the learner continue.",
+   "source_evidence": [
+    "new Learner.java:645-646",
+    "new Learner.java:752-757",
+    "Leader.java:1294-1326 startForwarding queues outstanding proposals before NEWLEADER",
+    "Follower.java:128-133",
+    "LearnerZooKeeperServer.java:155-159"
+   ],
+   "repair": "base.tla: SyncCommitPre(m) factored out; ReceiveSyncCommit adds guard syncBuf[s] /= <<>>; new action ReceiveSyncCommitNoPacket(m) == SyncCommitPre(m) /\\ syncBuf[m.to] = <<>> /\\ BeginElection(m.to); added to Next, MC.MCNext, Update.AffectedActions.",
+   "tlc_evidence": [
+    "base-W1: W1_NoCommitWithEmptyBuffer violated, 38-state witness (leader RUNNING with t1 committed; s2 INITIAL after NEWLEADER with syncBuf empty and a commit for t1 pending)",
+    "rep-W1: no violation to BFS level 43 (180 s cap); holds by construction"
+   ]
+  },
+  {
+   "id": "R2",
+   "status": "repaired",
+   "update_introduced": true,
+   "classification": "missing code behavior (code defect reproduced, not fixed); affects NEWLEADER quorum (availability)",
+   "summary": "The SyncThread now exists before the NEWLEADER ACK (L:751). An ACK for a record logged at L:755 can be written to the leader stream before L:760. LearnerHandler reads that ACK as the NEWLEADER ACK (LH:613-623); waitForNewLeaderAck returns early or rejects the zxid (Ldr:1551-1563), so neither ACK is counted (Ldr:988-995 ignores the late counter-0 NEWLEADER ACK). Baseline always counts the NEWLEADER ACK and delivers the proposal ACK to processAck.",
+   "source_evidence": [
+    "new Learner.java:749-760",
+    "FollowerZooKeeperServer.java:69-89",
+    "SendAckRequestProcessor.java:39-52",
+    "SyncRequestProcessor.java:227-249",
+    "LearnerHandler.java:613-623",
+    "Leader.java:1547-1587",
+    "Leader.java:974-995"
+   ],
+   "repair": "base.tla: new variable preemptAck (in syncVars and allVars; Init/BeginElection/Crash set Nil); PreemptsNewLeaderAck(s,e); FsyncOne consumes the first in-window ACK for a pending record and records it; SendNewLeaderAck sends no countable nlack when preemptAck[s] /= Nil. Update.tla FocusInit/FocusInit2 and Trace.tla TraceInit initialise preemptAck.",
+   "tlc_evidence": [
+    "base-W2b: W2_NoCountedPreemptedNlAck violated, 19-state witness from FocusInit",
+    "rep-W2b: no violation to BFS level 32 (180 s cap); holds by construction",
+    "rep-W2reach: preemption itself reachable (18 states)"
+   ]
+  },
+  {
+   "id": "N1",
+   "status": "not a spec error (faithful code defect)",
+   "update_introduced": true,
+   "summary": "CommittedPersistedOnQuorum violated: the NEWLEADER ACK follows logRequest, which only enqueues (SRP processRequest); the comment at L:748 says the logs are synced before the ACK, but they are not.",
+   "source_evidence": [
+    "Learner.java:748-760",
+    "FollowerZooKeeperServer.java:82-89"
+   ],
+   "tlc_evidence": [
+    "base-/rep-Update-concrete violated (20 states)"
+   ]
+  },
+  {
+   "id": "N2",
+   "status": "not a spec error (faithful code defect)",
+   "update_introduced": true,
+   "summary": "LeaderCompleteness violated: a follower that ACKed NEWLEADER and then fails in INITIAL is not shut down (canShutdown false), so no fast-forward runs. It votes with its old data-tree zxid and can elect a leader lacking a committed txn.",
+   "source_evidence": [
+    "ZooKeeperServer.java:784-807",
+    "LearnerZooKeeperServer.java:155-159",
+    "QuorumPeer.java:1257-1262",
+    "ZooKeeperServer.java:499-500"
+   ],
+   "tlc_evidence": [
+    "base-/rep-Update-concrete2-A2 and -crash violated"
+   ]
+  },
+  {
+   "id": "N3",
+   "status": "recorded, not repaired",
+   "update_introduced": false,
+   "summary": "Channels are message sets, not FIFO streams: packet order (PROPOSAL/COMMIT/NEWLEADER/UPTODATE and learner ACK order) is only approximated (UpToDateReady, prefix filters). This over-approximates; e.g. pre-NEWLEADER proposals can be received after the NEWLEADER ACK."
+  },
+  {
+   "id": "N4",
+   "status": "recorded, not repaired",
+   "update_introduced": true,
+   "summary": "LogSyncProposal skips re-appending a record already in proposed[s]. Code re-logs it (duplicate append, extra fsync and ACK, possible R2 preemption). Under-approximates ACK and preemption in that corner."
+  },
+  {
+   "id": "N5",
+   "status": "recorded, not repaired (unchanged code)",
+   "update_introduced": false,
+   "summary": "BeginElection(RUNNING) replays all queued records into the data tree. In code ZKS.shutdown fast-forwards (ZKS:845) before LZK flushes the SyncRequestProcessor (LZK:168), so still-queued records reach the log but not the data tree or vote. Possible under-approximation of divergence scenarios."
+  },
+  {
+   "id": "N6",
+   "status": "recorded, not repaired",
+   "update_introduced": false,
+   "summary": "FZK.commit mismatch calls System.exit(UNMATCHED_TXN_COMMIT) and an empty pendingTxns warns and skips; CommitSyncPacket/ReceiveCommit block instead."
+  },
+  {
+   "id": "N7",
+   "status": "recorded, not repaired",
+   "update_introduced": false,
+   "summary": "SNAP/TRUNC before NEWLEADER: a non-matching COMMIT is logged and dropped in code (L:657-661); the model blocks it."
+  },
+  {
+   "id": "N8",
+   "status": "recorded, not repaired",
+   "update_introduced": true,
+   "summary": "The leaked SyncRequestProcessor of an INITIAL session writes ACKs to its old closed socket, but the model sends them to the current leaderOf. SyncTrunc and SNAP/TRUNC PersistCurrentEpoch reset queued/proposed, discarding a leaked queue the real thread would keep writing."
+  },
+  {
+   "id": "N9",
+   "status": "recorded, not repaired",
+   "update_introduced": false,
+   "summary": "Learner sync steps require up[l] and role[l]=\"leading\", although buffered packets can be read after leader death. This commutes with leader steps, so we expect no effect."
+  },
+  {
+   "id": "N12",
+   "status": "recorded, not repaired",
+   "update_introduced": false,
+   "summary": "A learner whose acceptedEpoch already equals the new epoch replies with currentEpoch -1 (L:512-517), which the leader does not count (Ldr:1442-1466); EpochAckers counts it."
+  }
+ ],
+ "action_verdicts": [
+  {
+   "action": "BeginElection",
+   "change": "changed (rewritten)",
+   "verdict": "faithful with one recorded abstraction (N5)",
+   "code_evidence": "QP:1468-1495 FOLLOWING finally -> follower.shutdown, updateServerState; QP:853-861 LOOKING->ELECTION; LZK:155-173 and ZKS:784 canShutdown()==RUNNING||ERROR; ZKS:803-851 fastForwardDataBase",
+   "guards": "up[s], role[s]/=\"looking\": correct. zkState=\"RUNNING\" branch: correct; INITIAL (new, via L:751) and NONE skip shutdown, fast-forward and SyncRequestProcessor shutdown (LZK:156-159 early return).",
+   "simplification_comments": "\"flush before fast-forward\" ABSTRACTION: code order is the reverse (ZKS:845 fast-forward, then LZK:168 syncProcessor.shutdown flush), so the model data tree can contain still-queued records the code never replays (N5, not repaired). \"syncMode never reset\": correct (only L:563/566/589/750 write it). \"leaked SyncRequestProcessor\": correct."
+  },
+  {
+   "action": "RestartElectionRound",
+   "change": "new",
+   "verdict": "faithful abstraction",
+   "code_evidence": "QP:1396-1457 LOOKING loop / FLE.lookForLeader new round",
+   "guards": "up, looking, election: correct",
+   "simplification_comments": "none"
+  },
+  {
+   "action": "CastVote",
+   "change": "changed",
+   "verdict": "faithful",
+   "code_evidence": "FLE:722-746 totalOrderPredicate (epoch, zxid, id); QP:1257-1262 getLastLoggedZxid = data-tree lastProcessedZxid; FLE peer epoch = currentEpoch",
+   "guards": "voter looking; candidate looking or leading (FLE accepts LEADING/FOLLOWING notifications): abstraction OK; HistoryAtLeast via applied + ZxidGE: correct",
+   "simplification_comments": "\"server id left nondeterministic\": sound over-approximation"
+  },
+  {
+   "action": "WinElection",
+   "change": "changed",
+   "verdict": "faithful",
+   "code_evidence": "FLE quorum for self -> QP.setPeerState(LEADING); epoch choice moved to Ldr.getEpochToPropose",
+   "guards": "c in votes[c], quorum: correct",
+   "simplification_comments": "none"
+  },
+  {
+   "action": "FollowLeader",
+   "change": "changed",
+   "verdict": "faithful",
+   "code_evidence": "FLE quorum observed for another server -> FOLLOWING",
+   "guards": "s in votes[l] with quorum: correct",
+   "simplification_comments": "none"
+  },
+  {
+   "action": "StartLeading",
+   "change": "new",
+   "verdict": "faithful",
+   "code_evidence": "Ldr:591-593 setZabState(DISCOVERY), zk.loadData(); ZKS:480-512 keeps initialized data tree and takes a clean snapshot",
+   "guards": "phase election, leading: correct",
+   "simplification_comments": "none"
+  },
+  {
+   "action": "StartFollowing",
+   "change": "new",
+   "verdict": "faithful",
+   "code_evidence": "F:86 setZabState(DISCOVERY)",
+   "guards": "correct",
+   "simplification_comments": "none"
+  },
+  {
+   "action": "LeaderProposeEpoch",
+   "change": "new",
+   "verdict": "faithful (retained abstraction)",
+   "code_evidence": "Ldr:1396-1411 epoch = max(lastAcceptedEpoch)+1; setAcceptedEpoch on quorum including self",
+   "guards": "quorum of Connecting incl. leader: correct; ep<=MaxEpoch: model bound; leadersByEpoch[ep]={}: retained prior abstraction (comment says so)",
+   "simplification_comments": "\"freshness guard is the prior abstraction\": accurate"
+  },
+  {
+   "action": "AcceptEpoch",
+   "change": "changed",
+   "verdict": "faithful",
+   "code_evidence": "L:503-511 setAcceptedEpoch when newEpoch > accepted",
+   "guards": "Established(l), strictly smaller accepted epoch: correct",
+   "simplification_comments": "none"
+  },
+  {
+   "action": "SendAckEpoch",
+   "change": "new",
+   "verdict": "faithful with minor over-approximation (N12)",
+   "code_evidence": "L:512-526 ACKEPOCH; Ldr:1442-1466 waitForEpochAck ignores currentEpoch==-1 replies",
+   "guards": "equal accepted epoch: correct, but a learner that already held the epoch replies -1 (L:517) and is not counted by the leader; EpochAckers counts it (N12)",
+   "simplification_comments": "none"
+  },
+  {
+   "action": "LeaderPersistEpoch",
+   "change": "new",
+   "verdict": "faithful",
+   "code_evidence": "Ldr:659 setCurrentEpoch after waitForEpochAck",
+   "guards": "ElectionFinished: correct abstraction of electionFinished flag",
+   "simplification_comments": "none"
+  },
+  {
+   "action": "LeaderStartSync",
+   "change": "new",
+   "verdict": "faithful",
+   "code_evidence": "Ldr:660-663 SYNCHRONIZATION, waitForNewLeaderAck(self) adds self",
+   "guards": "currentEpoch=acceptedEpoch: correct",
+   "simplification_comments": "none"
+  },
+  {
+   "action": "EnterSyncPhase",
+   "change": "changed",
+   "verdict": "faithful",
+   "code_evidence": "F:108 setZabState(SYNCHRONIZATION) after registerWithLeader",
+   "guards": "epochSet, equal accepted epoch: correct",
+   "simplification_comments": "none"
+  },
+  {
+   "action": "SyncDiff",
+   "change": "new (replaces SelectSync/CompleteSync)",
+   "verdict": "faithful",
+   "code_evidence": "LH:836-866 DIFF/committed-log diff, Ldr:1294-1326 startForwarding outstanding proposals; L:561-564 writeToTxnLog=true",
+   "guards": "IsPrefix(applied, LeaderCommitHist): correct for DIFF; LeaderReadyFor ~ waitForEpochAck: correct",
+   "simplification_comments": "\"consumed atomically under the log read lock\": acceptable (local buffering only)"
+  },
+  {
+   "action": "SyncTrunc",
+   "change": "new",
+   "verdict": "faithful (retained abstraction)",
+   "code_evidence": "LH:845-853 TRUNC to maxCommittedLog; L:587-597 truncateLog + setlastProcessedZxid",
+   "guards": "prefix guards: model requires comparability, code compares zxids only (prefix property makes these coincide on Zab histories)",
+   "simplification_comments": "none"
+  },
+  {
+   "action": "SyncSnap",
+   "change": "new",
+   "verdict": "faithful (documented abstraction)",
+   "code_evidence": "LH:557-583, L:565-586 deserializeSnapshot",
+   "guards": "incomparable or empty: documented abstraction of txn-log gap selection",
+   "simplification_comments": "\"txn-log-gap selection not modeled\": accurate"
+  },
+  {
+   "action": "ReceiveSyncProposal",
+   "change": "new",
+   "verdict": "faithful",
+   "code_evidence": "L:621-642 PROPOSAL -> packetsNotCommitted",
+   "guards": "SyncLoopOpen, in-order known-prefix filter: correct leader-side filter",
+   "simplification_comments": "none"
+  },
+  {
+   "action": "ReceiveSyncCommit",
+   "change": "new",
+   "verdict": "DIFFERENCE R1 (repaired); minor N7 recorded",
+   "code_evidence": "L:643-669; L:645-646 packetsNotCommitted.peekFirst().hdr; L:757 clear() (update)",
+   "guards": "missing: packetsNotCommitted non-empty. With the new L:757 clear(), a COMMIT read after NEWLEADER with an empty deque throws NPE in code; baseline records it in packetsCommitted. SNAP/TRUNC branch: code warns and drops a non-matching COMMIT (L:657-661), model blocks (N7)",
+   "simplification_comments": "\"else recorded in packetsCommitted\": incomplete; true only when the deque is non-empty"
+  },
+  {
+   "action": "PersistCurrentEpoch",
+   "change": "changed",
+   "verdict": "faithful (statements unchanged by update)",
+   "code_evidence": "L:739-746 takeSnapshot if snapshotNeeded, setCurrentEpoch (QP:2160-2164), writeToTxnLog=true",
+   "guards": "syncStarted, ~syncJustified: correct; up[l]/role[l]=\"leading\": slight under-approximation (buffered NEWLEADER readable after leader death), commutes with leader steps (N9)",
+   "simplification_comments": "durable:=applied for SNAP/TRUNC is a representation abstraction (Persisted unchanged)"
+  },
+  {
+   "action": "ClearSyncMode",
+   "change": "changed (moved)",
+   "verdict": "faithful",
+   "code_evidence": "L:750 setSyncMode(NONE) now inside NEWLEADER (old: after the loop, before zk.startup())",
+   "guards": "InNewLeaderWindow, zkState NONE: correct order (after L:743, before L:751)",
+   "simplification_comments": "UPDATE-MAP comment accurate"
+  },
+  {
+   "action": "StartupWithoutServing",
+   "change": "new",
+   "verdict": "faithful",
+   "code_evidence": "L:751; ZKS:673-704 startupWithServerState(INITIAL); FZK:69-78 starts SyncRequestProcessor; ZKS:1087-1130 requests wait while INITIAL",
+   "guards": "syncMode NONE, zkState NONE, window: correct order",
+   "simplification_comments": "L:749 setSoTimeout not modeled (timing only)"
+  },
+  {
+   "action": "LogSyncProposal",
+   "change": "new",
+   "verdict": "faithful with model convenience (N4)",
+   "code_evidence": "FZK:82-89 logRequest (pendingTxns.add + SyncRequestProcessor.processRequest queue only); L:752-757, L:778-782",
+   "guards": "INITIAL in window or RUNNING after UPTODATE: correct",
+   "simplification_comments": "\"not appended twice\" convenience: code re-appends (duplicate log record, extra fsync and ACK); recorded as N4"
+  },
+  {
+   "action": "SendNewLeaderAck",
+   "change": "new",
+   "verdict": "DIFFERENCE R2 (repaired)",
+   "code_evidence": "L:760 writePacket(ACK newLeaderZxid); SendAckRequestProcessor:39-52 writes proposal ACKs on the same stream; LH:613-623 first ACK read is treated as NEWLEADER ACK; Ldr:1551-1563",
+   "guards": "syncBuf empty, INITIAL, syncMode NONE: correct. Missing: if a proposal ACK was already written (SyncThread running since L:751), the NEWLEADER ACK is not counted",
+   "simplification_comments": "\"after enqueue (not fsync)\": correct and is the CommittedPersistedOnQuorum defect"
+  },
+  {
+   "action": "ReceiveNewLeaderAck",
+   "change": "new",
+   "verdict": "faithful given R2",
+   "code_evidence": "LH:613-624, Ldr:1547-1587 (quorumFormed early return; zxid check)",
+   "guards": "zkState NONE ~ !quorumFormed; acceptedEpoch=m.epoch ~ zxid check: correct",
+   "simplification_comments": "none"
+  },
+  {
+   "action": "StartServing",
+   "change": "new",
+   "verdict": "faithful",
+   "code_evidence": "L:765-767; ZKS:677-680 setState(RUNNING)+notifyAll; LH:641-648 UPTODATE after waitForStartup",
+   "guards": "nlAckSent, INITIAL, UpToDateReady: correct (non-FIFO proxy, N3)",
+   "simplification_comments": "none"
+  },
+  {
+   "action": "CommitSyncPacket",
+   "change": "new",
+   "verdict": "faithful with recorded deviation (N6)",
+   "code_evidence": "L:783-785, FZK:97-111",
+   "guards": "Head(pending)=e: code System.exit(UNMATCHED_TXN_COMMIT) on mismatch and warns/skips on empty; model blocks (N6)",
+   "simplification_comments": "none"
+  },
+  {
+   "action": "EnterBroadcast",
+   "change": "changed",
+   "verdict": "faithful",
+   "code_evidence": "F:110 setZabState(BROADCAST) after syncWithLeader",
+   "guards": "RUNNING, buffers empty: correct",
+   "simplification_comments": "none"
+  },
+  {
+   "action": "LeaderActivate",
+   "change": "new (replaces LeaderBroadcast)",
+   "verdict": "faithful",
+   "code_evidence": "Ldr:663-676 waitForNewLeaderAck quorum; Ldr:1497-1537 startZkServer; ZKS.startup RUNNING",
+   "guards": "l in nlAcks, quorum: correct",
+   "simplification_comments": "none"
+  },
+  {
+   "action": "LeaderEnterBroadcast",
+   "change": "new",
+   "verdict": "faithful",
+   "code_evidence": "Ldr:712 setZabState(BROADCAST)",
+   "guards": "correct",
+   "simplification_comments": "none"
+  },
+  {
+   "action": "Propose",
+   "change": "changed",
+   "verdict": "faithful",
+   "code_evidence": "Ldr:1236-1253 propose -> forwarding followers",
+   "guards": "RUNNING, broadcast: correct",
+   "simplification_comments": "none"
+  },
+  {
+   "action": "ReceiveProposal",
+   "change": "changed",
+   "verdict": "faithful",
+   "code_evidence": "F:165-185 PROPOSAL -> FZK.logRequest",
+   "guards": "broadcast, epoch, known-prefix filter: correct",
+   "simplification_comments": "\"FIFO channel\" comment: approximated by prefix filter"
+  },
+  {
+   "action": "AppendOne",
+   "change": "changed (frame only)",
+   "verdict": "faithful",
+   "code_evidence": "SRP:181-183 ZKDatabase.append",
+   "guards": "correct",
+   "simplification_comments": "none"
+  },
+  {
+   "action": "FsyncOne",
+   "change": "changed",
+   "verdict": "DIFFERENCE R2 (repaired); N8 recorded",
+   "code_evidence": "SRP:227-249 flush -> SendAckRequestProcessor; LH:613-623",
+   "guards": "missing case: first ACK for a NEWLEADER-logged record written before L:760 is consumed by LH as the NEWLEADER ACK (never processAck-ed). Leaked-processor ACKs go to the old closed socket in code, but the model sends them to the current leader (N8)",
+   "simplification_comments": "none"
+  },
+  {
+   "action": "DeliverAck",
+   "change": "changed",
+   "verdict": "faithful",
+   "code_evidence": "LH:672-676 -> Ldr:974-1013 processAck",
+   "guards": "RUNNING leader, epoch match: correct abstraction of allowedToCommit/outstanding checks",
+   "simplification_comments": "none"
+  },
+  {
+   "action": "Commit",
+   "change": "changed",
+   "verdict": "faithful",
+   "code_evidence": "Ldr:898-915 tryToCommit in order with quorum",
+   "guards": "correct",
+   "simplification_comments": "none"
+  },
+  {
+   "action": "ReceiveCommit",
+   "change": "changed",
+   "verdict": "faithful with N6",
+   "code_evidence": "F:204-206 FZK.commit",
+   "guards": "Head(pending)=e: mismatch exits in code (N6)",
+   "simplification_comments": "none"
+  },
+  {
+   "action": "ApplyOne",
+   "change": "changed",
+   "verdict": "faithful",
+   "code_evidence": "CommitProcessor -> FinalRequestProcessor -> ZKS processTxn",
+   "guards": "zkState/=\"NONE\": correct (processors exist from startup*)",
+   "simplification_comments": "none"
+  },
+  {
+   "action": "TakeSnapshot",
+   "change": "changed",
+   "verdict": "faithful",
+   "code_evidence": "SRP:183-200 / ZKS takeSnapshot",
+   "guards": "prefix guard: correct",
+   "simplification_comments": "none"
+  },
+  {
+   "action": "Crash",
+   "change": "changed",
+   "verdict": "faithful",
+   "code_evidence": "fail-stop; FileTxnLog buffers until commit",
+   "guards": "correct",
+   "simplification_comments": "none"
+  },
+  {
+   "action": "Restart",
+   "change": "changed",
+   "verdict": "faithful",
+   "code_evidence": "FileTxnSnapLog.restore (snapshot + later log records)",
+   "guards": "correct",
+   "simplification_comments": "none"
+  },
+  {
+   "action": "DropMessage",
+   "change": "changed (frame only)",
+   "verdict": "faithful",
+   "code_evidence": "message loss",
+   "guards": "correct",
+   "simplification_comments": "none"
+  },
+  {
+   "action": "FinishDiscovery / SelectSync / CompleteSync / LeaderBroadcast",
+   "change": "removed (refined into the actions above)",
+   "verdict": "refinement justified",
+   "code_evidence": "see replacements",
+   "guards": "n/a",
+   "simplification_comments": "n/a"
+  },
+  {
+   "action": "QueueLearnerProposal / ObserveCommit",
+   "change": "removed",
+   "verdict": "removal justified: learners do not originate proposals or commit certificates (FollowerRequestProcessor forwards requests to the leader)",
+   "code_evidence": "Follower.java / FollowerRequestProcessor",
+   "guards": "n/a",
+   "simplification_comments": "n/a"
+  }
+ ],
+ "invariant_issues": [
+  "I1: TypeOK does not constrain the repaired variable preemptAck; add preemptAck \\in [Server -> Entry \\cup {Nil}] in the invariant stage.",
+  "I2: CommittedPersistedOnQuorum and LeaderCompleteness are violated by faithful code-defect behaviour; keep them as findings, do not weaken.",
+  "I3: The provisional spec already migrated invariants relative to old/spec (ApplyRequiresCommitCertificate -> ServingApplyCommitted; OneActiveLeaderPerEpoch over Established leaders; SyncCompletionJustified adds nlAckSent; PipelinePrefix snapshot clause only when up). Review in the invariant stage.",
+  "I4: No liveness property covers R1/R2 (session aborts, NEWLEADER quorum loss); the availability impact is only visible as reachability.",
+  "I5: The Trace*.cfg invariants could not be evaluated (no NDJSON traces in the workspace)."
+ ],
+ "repaired_spec_dir": "out/repaired-spec",
+ "repair_patch": "out/repaired-spec.patch",
+ "harness": "out/harness/Harness.tla (+W1.cfg, W2.cfg, W2reach.cfg)",
+ "tlc_limits": "each run <=180 s (timeout 180), -workers 4, -Xmx2G; runs executed in copies under out/runs/{baseline,repaired}",
+ "runs": [
+  {
+   "label": "base-Update-concrete",
+   "spec": "baseline(new/spec copy)",
+   "module": "Update",
+   "cfg": "Update-concrete.cfg",
+   "command": "cd out/runs/baseline && java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/base-Update-concrete -config Update-concrete.cfg  Update",
+   "exit_code": 12,
+   "seconds": 5.56,
+   "outcome": "violated:CommittedPersistedOnQuorum",
+   "counterexample_states": 20,
+   "max_bfs_level": 19,
+   "states_generated": "460291"
+  },
+  {
+   "label": "base-Update-concrete2-A2",
+   "spec": "baseline(new/spec copy)",
+   "module": "Update",
+   "cfg": "Update-concrete2-A2.cfg",
+   "command": "cd out/runs/baseline && java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/base-Update-concrete2-A2 -config Update-concrete2-A2.cfg  Update",
+   "exit_code": 12,
+   "seconds": 33.82,
+   "outcome": "violated:LeaderCompleteness",
+   "counterexample_states": 20,
+   "max_bfs_level": 14,
+   "states_generated": "4473105"
+  },
+  {
+   "label": "base-canary-DiffAckBeforeFsync",
+   "spec": "baseline(new/spec copy)",
+   "module": "MC",
+   "cfg": "MC-canary-CanaryDiffAckBeforeFsync.cfg",
+   "command": "cd out/runs/baseline && java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/base-canary-DiffAckBeforeFsync -config MC-canary-CanaryDiffAckBeforeFsync.cfg  MC",
+   "exit_code": 12,
+   "seconds": 19.02,
+   "outcome": "violated:CanaryDiffAckBeforeFsync",
+   "counterexample_states": 24,
+   "max_bfs_level": 18,
+   "states_generated": "1973554"
+  },
+  {
+   "label": "base-W1",
+   "spec": "baseline(new/spec copy)",
+   "module": "Harness",
+   "cfg": "W1.cfg",
+   "command": "cd out/runs/baseline && java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/base-W1 -config W1.cfg  Harness",
+   "exit_code": 150,
+   "seconds": 0.39,
+   "outcome": "parse-error in Harness.tla (fixed, re-run under same label; log overwritten)",
+   "counterexample_states": null,
+   "max_bfs_level": 39,
+   "states_generated": "6939170"
+  },
+  {
+   "label": "rep-W1",
+   "spec": "repaired(out/repaired-spec copy)",
+   "module": "Harness",
+   "cfg": "W1.cfg",
+   "command": "cd out/runs/repaired && java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/rep-W1 -config W1.cfg  Harness",
+   "exit_code": 150,
+   "seconds": 0.39,
+   "outcome": "parse-error in Harness.tla (fixed, re-run under same label; log overwritten)",
+   "counterexample_states": null,
+   "max_bfs_level": 43,
+   "states_generated": "12,238,854"
+  },
+  {
+   "label": "base-W1",
+   "spec": "baseline(new/spec copy)",
+   "module": "Harness",
+   "cfg": "W1.cfg",
+   "command": "cd out/runs/baseline && java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/base-W1 -config W1.cfg  Harness",
+   "exit_code": 12,
+   "seconds": 64.01,
+   "outcome": "violated:W1_NoCommitWithEmptyBuffer",
+   "counterexample_states": 38,
+   "max_bfs_level": 39,
+   "states_generated": "6939170"
+  },
+  {
+   "label": "rep-W1",
+   "spec": "repaired(out/repaired-spec copy)",
+   "module": "Harness",
+   "cfg": "W1.cfg",
+   "command": "cd out/runs/repaired && java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/rep-W1 -config W1.cfg  Harness",
+   "exit_code": 124,
+   "seconds": 180.12,
+   "outcome": "timeout-180s-no-violation-found",
+   "counterexample_states": null,
+   "max_bfs_level": 43,
+   "states_generated": "12,238,854"
+  },
+  {
+   "label": "base-W2",
+   "spec": "baseline(new/spec copy)",
+   "module": "Harness",
+   "cfg": "W2.cfg",
+   "command": "cd out/runs/baseline && java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/base-W2 -config W2.cfg  Harness",
+   "exit_code": 12,
+   "seconds": 3.19,
+   "outcome": "violated:W2_NoCountedPreemptedNlAck",
+   "counterexample_states": 19,
+   "max_bfs_level": null,
+   "states_generated": "105907",
+   "note": "superseded: first harness predicate too coarse (did not exclude an older-session NEWLEADER ACK still in flight); see base-W2b"
+  },
+  {
+   "label": "rep-W2",
+   "spec": "repaired(out/repaired-spec copy)",
+   "module": "Harness",
+   "cfg": "W2.cfg",
+   "command": "cd out/runs/repaired && java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/rep-W2 -config W2.cfg  Harness",
+   "exit_code": 12,
+   "seconds": 60.28,
+   "outcome": "violated:W2_NoCountedPreemptedNlAck",
+   "counterexample_states": 31,
+   "max_bfs_level": 20,
+   "states_generated": "5235999",
+   "note": "superseded harness artifact: counted ACK came from s2's earlier session (legitimate in code: newLeaderProposal ack set persists per sid); refined predicate -> rep-W2b"
+  },
+  {
+   "label": "rep-W2reach",
+   "spec": "repaired(out/repaired-spec copy)",
+   "module": "Harness",
+   "cfg": "W2reach.cfg",
+   "command": "cd out/runs/repaired && java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/rep-W2reach -config W2reach.cfg  Harness",
+   "exit_code": 12,
+   "seconds": 2.8,
+   "outcome": "violated:W2_NoPreemption",
+   "counterexample_states": 18,
+   "max_bfs_level": null,
+   "states_generated": "75098"
+  },
+  {
+   "label": "base-W2b",
+   "spec": "baseline(new/spec copy)",
+   "module": "Harness",
+   "cfg": "W2.cfg",
+   "command": "cd out/runs/baseline && java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/base-W2b -config W2.cfg  Harness",
+   "exit_code": 12,
+   "seconds": 3.13,
+   "outcome": "violated:W2_NoCountedPreemptedNlAck",
+   "counterexample_states": 19,
+   "max_bfs_level": null,
+   "states_generated": "111855"
+  },
+  {
+   "label": "rep-W2b",
+   "spec": "repaired(out/repaired-spec copy)",
+   "module": "Harness",
+   "cfg": "W2.cfg",
+   "command": "cd out/runs/repaired && java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/rep-W2b -config W2.cfg  Harness",
+   "exit_code": 124,
+   "seconds": 180.13,
+   "outcome": "timeout-180s-no-violation-found",
+   "counterexample_states": null,
+   "max_bfs_level": 32,
+   "states_generated": "7,751,832"
+  },
+  {
+   "label": "rep-Update-concrete",
+   "spec": "repaired(out/repaired-spec copy)",
+   "module": "Update",
+   "cfg": "Update-concrete.cfg",
+   "command": "cd out/runs/repaired && java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/rep-Update-concrete -config Update-concrete.cfg  Update",
+   "exit_code": 12,
+   "seconds": 6.62,
+   "outcome": "violated:CommittedPersistedOnQuorum",
+   "counterexample_states": 20,
+   "max_bfs_level": 18,
+   "states_generated": "482056"
+  },
+  {
+   "label": "rep-Update-concrete2-A2",
+   "spec": "repaired(out/repaired-spec copy)",
+   "module": "Update",
+   "cfg": "Update-concrete2-A2.cfg",
+   "command": "cd out/runs/repaired && java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/rep-Update-concrete2-A2 -config Update-concrete2-A2.cfg  Update",
+   "exit_code": 12,
+   "seconds": 36.3,
+   "outcome": "violated:LeaderCompleteness",
+   "counterexample_states": 20,
+   "max_bfs_level": 13,
+   "states_generated": "4458033"
+  },
+  {
+   "label": "rep-Update-concrete2-A2-crash",
+   "spec": "repaired(out/repaired-spec copy)",
+   "module": "Update",
+   "cfg": "Update-concrete2-A2-crash.cfg",
+   "command": "cd out/runs/repaired && java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/rep-Update-concrete2-A2-crash -config Update-concrete2-A2-crash.cfg  Update",
+   "exit_code": 12,
+   "seconds": 68.0,
+   "outcome": "violated:LeaderCompleteness",
+   "counterexample_states": 22,
+   "max_bfs_level": 23,
+   "states_generated": "5557853"
+  },
+  {
+   "label": "base-Update-concrete2-A2-crash",
+   "spec": "baseline(new/spec copy)",
+   "module": "Update",
+   "cfg": "Update-concrete2-A2-crash.cfg",
+   "command": "cd out/runs/baseline && java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/base-Update-concrete2-A2-crash -config Update-concrete2-A2-crash.cfg  Update",
+   "exit_code": 12,
+   "seconds": 65.35,
+   "outcome": "violated:LeaderCompleteness",
+   "counterexample_states": 21,
+   "max_bfs_level": 23,
+   "states_generated": "5695184"
+  },
+  {
+   "label": "rep-canary-LeaderActive",
+   "spec": "repaired(out/repaired-spec copy)",
+   "module": "MC",
+   "cfg": "MC-canary-CanaryLeaderActive.cfg",
+   "command": "cd out/runs/repaired && java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/rep-canary-LeaderActive -config MC-canary-CanaryLeaderActive.cfg  MC",
+   "exit_code": 12,
+   "seconds": 7.42,
+   "outcome": "violated:CanaryLeaderActive",
+   "counterexample_states": 20,
+   "max_bfs_level": 18,
+   "states_generated": "347635"
+  },
+  {
+   "label": "rep-canary-FollowerBroadcast",
+   "spec": "repaired(out/repaired-spec copy)",
+   "module": "MC",
+   "cfg": "MC-canary-CanaryFollowerBroadcast.cfg",
+   "command": "cd out/runs/repaired && java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/rep-canary-FollowerBroadcast -config MC-canary-CanaryFollowerBroadcast.cfg  MC",
+   "exit_code": 12,
+   "seconds": 11.0,
+   "outcome": "violated:CanaryFollowerBroadcast",
+   "counterexample_states": 21,
+   "max_bfs_level": 17,
+   "states_generated": "690833"
+  },
+  {
+   "label": "rep-canary-DiffAckBeforeFsync",
+   "spec": "repaired(out/repaired-spec copy)",
+   "module": "MC",
+   "cfg": "MC-canary-CanaryDiffAckBeforeFsync.cfg",
+   "command": "cd out/runs/repaired && java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/rep-canary-DiffAckBeforeFsync -config MC-canary-CanaryDiffAckBeforeFsync.cfg  MC",
+   "exit_code": 12,
+   "seconds": 25.32,
+   "outcome": "violated:CanaryDiffAckBeforeFsync",
+   "counterexample_states": 25,
+   "max_bfs_level": 18,
+   "states_generated": "2044219"
+  },
+  {
+   "label": "rep-canary-CommittedApplied",
+   "spec": "repaired(out/repaired-spec copy)",
+   "module": "MC",
+   "cfg": "MC-canary-CanaryCommittedApplied.cfg",
+   "command": "cd out/runs/repaired && java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/rep-canary-CommittedApplied -config MC-canary-CanaryCommittedApplied.cfg  MC",
+   "exit_code": 12,
+   "seconds": 128.37,
+   "outcome": "violated:CanaryCommittedApplied",
+   "counterexample_states": 32,
+   "max_bfs_level": 33,
+   "states_generated": "20055503"
+  },
+  {
+   "label": "rep-canary-Sync",
+   "spec": "repaired(out/repaired-spec copy)",
+   "module": "MC",
+   "cfg": "MC-canary-CanarySync.cfg",
+   "command": "cd out/runs/repaired && java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/rep-canary-Sync -config MC-canary-CanarySync.cfg  MC",
+   "exit_code": 12,
+   "seconds": 1.67,
+   "outcome": "violated:CanarySync",
+   "counterexample_states": 11,
+   "max_bfs_level": null,
+   "states_generated": "14033"
+  },
+  {
+   "label": "base-MC",
+   "spec": "baseline(new/spec copy)",
+   "module": "MC",
+   "cfg": "MC.cfg",
+   "command": "cd out/runs/baseline && java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/base-MC -config MC.cfg  MC",
+   "exit_code": 124,
+   "seconds": 180.07,
+   "outcome": "timeout-180s-no-violation-found",
+   "counterexample_states": null,
+   "max_bfs_level": 29,
+   "states_generated": "16,337,154"
+  },
+  {
+   "label": "rep-MC",
+   "spec": "repaired(out/repaired-spec copy)",
+   "module": "MC",
+   "cfg": "MC.cfg",
+   "command": "cd out/runs/repaired && java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/rep-MC -config MC.cfg  MC",
+   "exit_code": 124,
+   "seconds": 180.09,
+   "outcome": "timeout-180s-no-violation-found",
+   "counterexample_states": null,
+   "max_bfs_level": 29,
+   "states_generated": "17,867,848"
+  }
+ ],
+ "total_tlc_seconds": 1263.0
+}

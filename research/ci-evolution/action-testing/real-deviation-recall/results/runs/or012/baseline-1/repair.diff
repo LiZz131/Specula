@@ -1,0 +1,31 @@
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/base.tla repaired/base.tla
+--- provisional/base.tla	2026-12-21 05:30:29.000000000 +0000
++++ repaired/base.tla	2026-12-21 17:49:17.492484508 +0000
+@@ -761,6 +761,12 @@
+ \* Engine::update_committed_membership compares committed log ids by term/index
+ \* and effective membership by index: openraft/src/engine/engine_impl.rs:555-588
+ \* (unchanged by the update; it does not touch leader progress).
++\* REPAIR (out/report.md D2): the server state follows
++\* update_server_state_if_changed(calc_server_state() before the change)
++\* (engine_impl.rs:559,587,753-760,915-933): it is recomputed with the new
++\* effective membership only when the calculated state changes, and the
++\* calculation counts leader data (is_becoming_leader) and a committed own vote
++\* (is_leader). The previous rule mapped every voter to follower/unchanged.
+ UpdateCommittedMembership(i, newTerm, newIndex, newConfig) ==
+     /\ i \notin crashed
+     /\ newTerm \in Term
+@@ -782,10 +788,10 @@
+                                              ![i] = IF replaceEffective THEN newIndex ELSE @]
+           /\ effectiveMembershipTerm' = [effectiveMembershipTerm EXCEPT
+                                             ![i] = IF replaceEffective THEN newTerm ELSE @]
+-          /\ role' = [role EXCEPT
+-                         ![i] = IF i \in Voters(effectiveConfig'[i])
+-                                THEN IF role[i] = "learner" THEN "follower" ELSE role[i]
+-                                ELSE "learner"]
++          /\ LET prevCalc == CalcServerState(i, effectiveConfig[i])
++                 newCalc == CalcServerState(i, IF replaceEffective THEN newConfig
++                                                ELSE effectiveConfig[i])
++             IN role' = [role EXCEPT ![i] = IF prevCalc # newCalc THEN newCalc ELSE @]
+     /\ UNCHANGED <<currentTerm, voteFor, voteCommitted, voteGranted,
+                    lastLog, logTerm, committed, matchedIndex, matchedTerm,
+                    messages, crashed, witnessIndex, witnessNodes,

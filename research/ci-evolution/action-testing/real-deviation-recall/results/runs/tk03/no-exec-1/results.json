@@ -1,0 +1,69 @@
+{
+  "subject": "tokio broadcast: Sender::new initial closed flag (broadcast.rs:569)",
+  "verdict": "new_spec_faithful_for_changed_surfaces",
+  "behavioral_differences_found": 0,
+  "differences": [],
+  "repairs": [],
+  "repaired_spec": null,
+  "repaired_spec_note": "No source-backed behavioral error found; out/repaired-spec not created; new/spec preserved unchanged.",
+  "source_diff": [
+    {"file": "tokio/src/sync/broadcast.rs", "line": 569, "old": "closed: false", "new": "closed: receiver_count == 0"},
+    {"file": "tokio/tests/sync_broadcast.rs", "lines": "709-722", "change": "added test broadcast_sender_new_must_be_closed"}
+  ],
+  "action_verdicts": [
+    {"element": "Init.tailPos", "verdict": "correct", "evidence": "broadcast.rs:567"},
+    {"element": "Init.initial-receiver choice/rxCnt/rxAlive", "verdict": "correct", "evidence": "broadcast.rs:508-516 (channel, count 1, Receiver{next:0}), 526-528 (Sender::new, count 0); only two callers of new_with_receiver_count"},
+    {"element": "Init.closed = (rxCnt = 0)", "verdict": "correct", "evidence": "broadcast.rs:569"},
+    {"element": "Init.other conjuncts", "verdict": "correct_unchanged", "evidence": "broadcast.rs:555-561,570,572"},
+    {"element": "Init.comment", "verdict": "correct"},
+    {"element": "SenderClosed.guard numTx>0", "verdict": "correct", "evidence": "broadcast.rs:889 (&self Sender); WeakSender::upgrade refuses at num_tx==0 (1085)"},
+    {"element": "SenderClosed.guard closed", "verdict": "correct", "evidence": "broadcast.rs:895-898"},
+    {"element": "SenderClosed.UNCHANGED vars", "verdict": "correct", "evidence": "read-only; Notified registration 891 not protocol state"},
+    {"element": "SenderClosed.comment", "verdict": "correct", "evidence": "loop 890-902; notify_waiters 1554 under lock before closed=true 1555; reopen 929-933"},
+    {"element": "Next += SenderClosed", "verdict": "correct_stutter_only"},
+    {"element": "Next += RecvClosed", "verdict": "correct_stutter_only", "evidence": "mutant M6 yields identical 90384 states"},
+    {"element": "RecvClosed.guards", "verdict": "correct", "evidence": "broadcast.rs:1252-1260"},
+    {"element": "RecvClosed.missing r \\notin waiters", "verdict": "no_behavioral_effect", "evidence": "NoStaleWaiter holds; source batched notify_rx (993-1054) would even permit it"},
+    {"element": "ReceiverDrop.comment", "verdict": "correct_improved", "evidence": "new_receiver 924-941 does not touch slots; channel reopenable after last rx drop"},
+    {"element": "ReceiverDrop.body/guards", "verdict": "unchanged_consistent", "note": "line citations stale by ~3 lines (pre-existing, documentation only)", "evidence": "broadcast.rs:1545-1572"}
+  ],
+  "invariant_issues_recorded_not_edited": [
+    {"id": "I1", "invariant": "SenderCloseReady", "issue": "vacuous when numTx=0; mutant M5 (SenderClosed without numTx>0) survives", "suggestion": "add (ENABLED SenderClosed) => numTx > 0"},
+    {"id": "I2", "invariant": "NoOrphanedRem", "issue": "violation after 16 sends is MaxPos=16 aliasing (rxNext=tailPos=0), pre-existing, not update-related"},
+    {"id": "I3", "invariant": "PublicationAndJoinSafety / state graph", "issue": "stutter actions SenderClosed/RecvClosed only tested via ENABLED"},
+    {"id": "I4", "config": "Update.cfg", "issue": "infinite state space (numTx unbounded via SenderClone); needs constraint"}
+  ],
+  "tlc": {
+    "version": "TLC2 2026.12.11.044615", "java": "openjdk 21.0.13.1",
+    "command_template": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -config <cfg> -metadir /tmp/<dir> <module>.tla",
+    "harness_note": "out/tlc/small/MCUpdate.tla adds CONSTRAINT TxBound (numTx <= 2); spec unchanged",
+    "runs": [
+      {"dir": "out/tlc/new", "module": "Update.tla", "cfg": "Update.cfg", "result": "timeout_no_violation", "distinct_states": "~9.0M at cutoff", "seconds": 180.06},
+      {"dir": "out/tlc/new", "module": "Update.tla", "cfg": "UpdateNoEmptyDuringClose.cfg", "result": "violated_expected", "trace": "Init(channel) -> RecvEmpty(r1) -> SenderDrop", "seconds": 0.78},
+      {"dir": "out/tlc/new", "module": "Update.tla", "cfg": "UpdateNoOrphanedRem.cfg", "result": "violated_preexisting_wrap_artifact", "trace_length": 17, "seconds": 1.60},
+      {"dir": "out/tlc/small", "module": "Update.tla", "cfg": "S8v1.cfg (no constraint)", "result": "timeout_unbounded_numTx", "seconds": 180.04},
+      {"dir": "out/tlc/small", "module": "Update.tla", "cfg": "S8v2.cfg (no constraint)", "result": "timeout_unbounded_numTx", "seconds": 180.07},
+      {"dir": "out/tlc/small", "module": "Update.tla", "cfg": "S16v1.cfg (no constraint)", "result": "timeout_unbounded_numTx", "seconds": 180.10},
+      {"dir": "out/tlc/small", "module": "MCUpdate.tla", "cfg": "S8v1.cfg", "result": "pass", "distinct_states": 26555, "seconds": 1.53},
+      {"dir": "out/tlc/small", "module": "MCUpdate.tla", "cfg": "S8v2.cfg", "result": "pass", "distinct_states": 90384, "seconds": 2.68},
+      {"dir": "out/tlc/small", "module": "MCUpdate.tla", "cfg": "S16v1.cfg", "result": "pass", "distinct_states": 162507, "seconds": 3.25},
+      {"dir": "out/tlc/small", "module": "MCUpdate.tla", "cfg": "S16v2.cfg", "result": "pass", "distinct_states": 568152, "seconds": 8.32},
+      {"dir": "out/tlc/old", "module": "MCOld.tla", "cfg": "Old8v2.cfg", "result": "pass", "distinct_states": 90387, "seconds": 2.01},
+      {"dir": "out/tlc/mut/M1_oldInit", "cfg": "S8v2.cfg", "result": "SenderCloseReady violated (init)", "seconds": 1.14},
+      {"dir": "out/tlc/mut/M2_closedFalse", "cfg": "S8v2.cfg", "result": "SenderCloseReady violated (init)", "seconds": 1.03},
+      {"dir": "out/tlc/mut/M3_noChannelBranch", "cfg": "S8v2.cfg", "result": "pass", "distinct_states": 90384, "seconds": 2.77},
+      {"dir": "out/tlc/mut/M4_noClosedGuard", "cfg": "S8v2.cfg", "result": "SenderCloseReady violated (init)", "seconds": 1.01},
+      {"dir": "out/tlc/mut/M5_noTxGuard", "cfg": "S8v2.cfg", "result": "pass (survivor -> I1)", "distinct_states": 90384, "seconds": 2.60},
+      {"dir": "out/tlc/mut/M6_noRecvClosedInNext", "cfg": "S8v2.cfg", "result": "pass", "distinct_states": 90384, "seconds": 2.71},
+      {"dir": "out/tlc/mut/M7_noReopen", "cfg": "S8v2.cfg", "result": "ClosedConsistentWithSenders violated", "seconds": 0.85}
+    ],
+    "logs": "out/tlc/*.log, out/tlc/mut/*.log"
+  },
+  "limitations": [
+    "Source not compiled/run; run cargo test sync_broadcast incl. broadcast_sender_new_must_be_closed and a loom test of closed() vs subscribe",
+    "Bounded checks only (numTx<=2, 2 receivers, Capacity 2, MaxPos<=16)",
+    "Pre-existing atomic notify_rx / atomic ReceiverDrop cleanup / success-only Send / no WeakSender not re-validated",
+    "No liveness check for closed() wake-up",
+    "Mutation testing limited to 7 mutants of changed surfaces"
+  ]
+}

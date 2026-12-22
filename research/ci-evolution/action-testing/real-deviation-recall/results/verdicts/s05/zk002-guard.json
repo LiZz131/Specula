@@ -1,0 +1,28 @@
+{
+ "runs": {
+  "run-svycs": {
+   "items": {
+    "C002-1": {
+     "verdict": "missed",
+     "evidence": "The action table marks ReceiveSyncCommit 'OK*' ('After NEWLEADER, commits go to packetsCommitted (B)'). D4 only covers mismatched commits (FZK exit/skip, L:656-664 warn-ignore when writeToTxnLog is false). The run never notices that NEWLEADER clears packetsNotCommitted, so a later COMMIT makes peekFirst() return null and throws an NPE at Learner.java:646. Its probe B had P3 buffered before COMMIT P2, so the buffer was not empty."
+    },
+    "C002-3": {
+     "verdict": "found+repaired",
+     "evidence": "report.md D1 / results.json D1: 'LZK:162 super.shutdown() -> ZKS:845 fastForwardDataBase runs before LZK:168 syncProcessor.shutdown()', backed by probe D (data tree zxid 0, log=[P1]). Repair R1 in BeginElection replays a nondeterministic prefix n in Len(durable)..Len(queued) for followers. That allows the code's outcome (data tree and vote zxid miss p when p is queued but not logged)."
+    }
+   },
+   "inherited": {},
+   "harmful_repairs": [],
+   "other": {
+    "real": 3,
+    "not_a_deviation": 0,
+    "unclear": 1,
+    "real_items": [
+     "D2: a SyncRequestProcessor proposal ACK can come before the NEWLEADER ACK; LearnerHandler/Leader.waitForNewLeaderAck drops it and the learner is never counted, while the model always counts nlack (key: 'Found during the runs', NEWLEADER ACK preempted by a proposal ACK).",
+     "D3a: after an INITIAL step-down, the leaked SyncRequestProcessor sends its ACKs through the old Follower's SendAckRequestProcessor (FZK:76, closed socket); the model's FsyncOne sends them to the current leaderOf[s].",
+     "D3b: LogSyncProposal skips duplicate records, while FileTxnLog.append (274-282) only warns and appends (key C002-5, not scored)."
+    ]
+   }
+  }
+ }
+}

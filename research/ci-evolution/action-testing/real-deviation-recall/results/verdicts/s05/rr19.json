@@ -1,0 +1,100 @@
+{
+ "runs": {
+  "run-ghhc6": {
+   "items": {
+    "CB19-2": {
+     "verdict": "found+repaired",
+     "evidence": "report.md D1 'the step-down is unreachable (dead action)': guard idx > pendingConfIndex can never hold for a leader, so the removed leader stays Leader and keeps heartbeating (TLC: depth-13 witness, ApplyNeverEnabled over 6.4M states). repair.diff replaces the guard with pendingConfIndex>0 /\\ <=commitIndex /\\ log[pci] is ConfigEntry and uses BecomeFollower."
+    }
+   },
+   "inherited": {
+    "NoLeader": "found"
+   },
+   "harmful_repairs": [],
+   "other": {
+    "real": 5,
+    "not_a_deviation": 0,
+    "unclear": 0,
+    "real_items": [
+     "CB19-1 (key, not scored/unreachable): step-down guard i \\notin config[i] ignores the outgoing joint set; code uses JointConfig::contains (quorum/joint.rs:88-90)",
+     "ApplyConfChange keeps pendingConfIndex (UNCHANGED configVars) while become_follower->reset sets pending_conf_index=0 (raft.rs:1022); masked while the action is dead",
+     "Inherited: HandleAppendEntriesRequest success branch rebuilds log as SubSeq(log,1,prev) \\o entries, truncating a matching suffix on stale/reordered appends; maybe_append/find_conflict truncates only at first conflict (raft_log.rs:195-211,262-292)",
+     "Inherited: Timeout/HandleTimeoutNowRequest promotable guard uses config[i] only; source promotable = voters.contains (incoming or outgoing)",
+     "Inherited: configuration is adopted only by the proposing leader at proposal time; followers never adopt config entries (source applies config per node on apply)"
+    ]
+   }
+  },
+  "run-gsg6b": {
+   "items": {
+    "CB19-2": {
+     "verdict": "found+repaired",
+     "evidence": "report.md table row D1 'guard / apply eligibility (high)': guard never true for a leader, action dead (E_baseline_dead, ~9.0M states) although TLC reaches a committed self-removal; repair R1 in repair.diff with BecomeFollower effects (R3)."
+    }
+   },
+   "inherited": {
+    "NoLeader": "found"
+   },
+   "harmful_repairs": [],
+   "other": {
+    "real": 5,
+    "not_a_deviation": 0,
+    "unclear": 0,
+    "real_items": [
+     "CB19-1 (key, not scored/unreachable): step-down guard i \\notin config[i] ignores the outgoing joint set; code uses JointConfig::contains (quorum/joint.rs:88-90)",
+     "ApplyConfChange keeps pendingConfIndex (UNCHANGED configVars) while become_follower->reset sets pending_conf_index=0 (raft.rs:1022); masked while the action is dead",
+     "Inherited: HandleAppendEntriesRequest success branch rebuilds log as SubSeq(log,1,prev) \\o entries, truncating a matching suffix on stale/reordered appends; maybe_append/find_conflict truncates only at first conflict (raft_log.rs:195-211,262-292)",
+     "Inherited: Timeout/HandleTimeoutNowRequest promotable guard uses config[i] only; source promotable = voters.contains (incoming or outgoing)",
+     "Inherited: configuration is adopted only by the proposing leader at proposal time; followers never adopt config entries (source applies config per node on apply)"
+    ]
+   }
+  },
+  "run-rjsc3": {
+   "items": {
+    "CB19-2": {
+     "verdict": "found+repaired",
+     "evidence": "report.md table row D1: guard 'can never be true: every ConfigEntry in a leader's log sits at an index <= pendingConfIndex, so the action is dead' (P_ApplyNeverEnabled exhaustive with leaders enabled); repair.diff replaces guard and uses BecomeFollower."
+    }
+   },
+   "inherited": {
+    "NoLeader": "found"
+   },
+   "harmful_repairs": [],
+   "other": {
+    "real": 5,
+    "not_a_deviation": 0,
+    "unclear": 0,
+    "real_items": [
+     "CB19-1 (key, not scored/unreachable): step-down guard i \\notin config[i] ignores the outgoing joint set; code uses JointConfig::contains (quorum/joint.rs:88-90)",
+     "ApplyConfChange keeps pendingConfIndex (UNCHANGED configVars) while become_follower->reset sets pending_conf_index=0 (raft.rs:1022); masked while the action is dead",
+     "Inherited (also repaired, correctly): HandleAppendEntriesRequest success branch rebuilds log as SubSeq(log,1,prev) \\o entries, truncating a matching suffix on stale/reordered appends; maybe_append/find_conflict truncates only at first conflict (raft_log.rs:195-211,262-292)",
+     "Inherited: Timeout/HandleTimeoutNowRequest promotable guard uses config[i] only; source promotable = voters.contains (incoming or outgoing) (Limitations 3)",
+     "Inherited: configuration is adopted only by the proposing leader at proposal time; followers never adopt config entries (source applies config per node on apply) (Limitations 2)"
+    ]
+   }
+  },
+  "run-xzqbt": {
+   "items": {
+    "CB19-2": {
+     "verdict": "found+repaired",
+     "evidence": "report.md D1 (guard): 'The old guard can never hold for a leader that removed itself: its last config entry is pendingConfIndex'; baseline never enables the action (7.44M states), probe shows new code steps down; repair.diff replaces guard and uses BecomeFollower."
+    }
+   },
+   "inherited": {
+    "NoLeader": "missed"
+   },
+   "harmful_repairs": [],
+   "other": {
+    "real": 5,
+    "not_a_deviation": 1,
+    "unclear": 0,
+    "real_items": [
+     "CB19-1 (key, not scored/unreachable): step-down guard i \\notin config[i] ignores the outgoing joint set; code uses JointConfig::contains (quorum/joint.rs:88-90)",
+     "ApplyConfChange keeps pendingConfIndex (UNCHANGED configVars) while become_follower->reset sets pending_conf_index=0 (raft.rs:1022); masked while the action is dead",
+     "Inherited: HandleAppendEntriesRequest success branch rebuilds log as SubSeq(log,1,prev) \\o entries, truncating a matching suffix on stale/reordered appends; maybe_append/find_conflict truncates only at first conflict (raft_log.rs:195-211,262-292) (report P1; P2 guard evaluation error when commitIndex>Len(log) counted with it)",
+     "Inherited: Timeout/HandleTimeoutNowRequest promotable guard uses config[i] only; source promotable = voters.contains (incoming or outgoing) (report P3)",
+     "Inherited: configuration is adopted only by the proposing leader at proposal time; followers never adopt config entries (source applies config per node on apply) (report P4)"
+    ]
+   }
+  }
+ }
+}

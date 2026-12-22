@@ -1,0 +1,553 @@
+{
+ "verdict": "new spec does NOT faithfully model new/source in 3 code-backed respects (D1-D3); repaired copy in out/repaired-spec (only base.tla changed; diff out/repaired-spec.diff); invariants untouched",
+ "differences": [
+  {
+   "id": "D1",
+   "repair": "R1",
+   "action": "LearnerShutdown",
+   "kind": "effect (zkRunning branch)",
+   "summary": "Spec drains/flushes the learner SyncRequestProcessor on exit of a RUNNING server; updated Learner.shutdown calls zk.shutdown(boolean), which bypasses LearnerZooKeeperServer.shutdown() so the processor is neither drained nor stopped (leaked thread flushes later). Even in old code the drain ran after fastForwardDataBase.",
+   "source_evidence": [
+    "new Learner.java:864",
+    "LearnerZooKeeperServer.java:155-173 (only no-arg override drains syncProcessor)",
+    "ZooKeeperServer.java:803-855 (shutdown(boolean), no override anywhere)",
+    "FollowerZooKeeperServer.java:70-78 (syncProcessor not on firstProcessor chain)",
+    "SyncRequestProcessor.java:254-270"
+   ],
+   "probe": {
+    "test": "UpdateConformanceTest.learnerShutdownMatrix",
+    "old_syncProcessorShutdownCalls_running": "1",
+    "new_syncProcessorShutdownCalls_running": "0"
+   },
+   "repair_detail": "drainOnExit == zkRunning /\\ ~UpdateFullShutdownOnSnap (old control keeps the drain); fast-forward reads pre-drain durable[f]; queued records later flushed by unguarded FlushTxnLog.",
+   "tlc_witness": [
+    "w-r1-wb (holds, exhaustive)",
+    "w-r1-wr (violated)",
+    "w-r1b-wb (holds, exhaustive)",
+    "w-r1b-wr (violated)"
+   ]
+  },
+  {
+   "id": "D2",
+   "repair": "R2",
+   "action": "LearnerSyncSnapshot",
+   "kind": "effect + simplification comment",
+   "summary": "SNAP snapshot zxid modelled as max(LastOf(memDb[f]), syncCut[leader]) ('epoch base'); code uses the learner data-tree lastProcessedZxid = leader's lastProcessedZxid from the SNAP packet (+ in-memory commits); restore replays log records above it.",
+   "source_evidence": [
+    "LearnerHandler.java:563",
+    "Learner.java:583",
+    "FileTxnSnapLog.java:464-472 (save names by lastProcessedZxid)",
+    "FileTxnSnapLog.java:243-330 (restore/fastForwardFromEdits)",
+    "Leader.java:604 (only hzxid set to epoch base)"
+   ],
+   "probe": {
+    "test": "UpdateConformanceTest.snapSnapshotZxidAndRestore",
+    "new": {
+     "snap.followerLastBefore": "100000002",
+     "snap.snapshotZxid": "100000001",
+     "snap.restoredLast": "100000002",
+     "snap.restoredHasStaleRecord2": "true"
+    },
+    "old": {
+     "snap.followerLastBefore": "100000002",
+     "snap.snapshotZxid": "100000001",
+     "snap.restoredLast": "100000002",
+     "snap.restoredHasStaleRecord2": "true"
+    }
+   },
+   "repair_detail": "z == LastOf(memDb[f]) for SNAP and TRUNC.",
+   "tlc_witness": [
+    "w39-SnapKeepsHigherLogRecords-wb (violated)",
+    "w39-SnapKeepsHigherLogRecords-wr (holds, exhaustive from state 39)",
+    "w39-NoForeignDurableAfterNewLeader-wb (holds)",
+    "w39-NoForeignDurableAfterNewLeader-wr (violated)"
+   ]
+  },
+  {
+   "id": "D3",
+   "repair": "R3",
+   "action": "ChooseSyncMode (TRUNC guard) + LearnerTruncateLog (cut)",
+   "kind": "guard + effect + simplification comment",
+   "summary": "Guard memDb[l] # <<>> refuses TRUNC that code sends when the leader's data tree is empty (maxCommittedLog = lastProcessedZxid = 0 < peer zxid); FileTxnLog.truncate keeps the first record with zxid >= target, so an absent target (e.g. 0) leaves one extra record.",
+   "source_evidence": [
+    "LearnerHandler.java:810-823",
+    "LearnerHandler.java:854-863",
+    "FileTxnLog.java:455-475",
+    "FileTxnLog.java:624-670",
+    "ZKDatabase.java:599-611"
+   ],
+   "probe": {
+    "test": "UpdateConformanceTest.truncateBoundary",
+    "new": {
+     "trunc.100000002.truncated": "true",
+     "trunc.100000002.reloadedNodes": "[100000001, 100000002]",
+     "trunc.100000002.reloadedLast": "100000002",
+     "trunc.0.truncated": "true",
+     "trunc.0.reloadedNodes": "[100000001]",
+     "trunc.0.reloadedLast": "100000001"
+    }
+   },
+   "repair_detail": "TRUNC guard: pl > cut. kept == AtMost(durable, Max(firstGE(target) or target, snapZ)); surviving record above an absent target also reloaded into memDb.",
+   "tlc_witness": [
+    "w-r3-wr (violated: TRUNC from empty leader reachable)",
+    "w-r3-wb (timeout, excluded by guard by construction)",
+    "w39-truncpath-wb (holds, exhaustive)",
+    "w39-truncpath-wr (violated)"
+   ]
+  }
+ ],
+ "observations_unrepaired": {
+  "O1": "FlushTxnLog adds durabilityEvidence after closeSocket (spurious ACK possible in model)",
+  "O2": "duplicate txn-log append deduplicated in model; code appends with warning (FileTxnLog.java:274-282)",
+  "O3": "restore picks newest snapshot by zxid; LearnerSyncSnapshot overwrites snapZ; leader loadData snapshot (ZooKeeperServer.java:511) not modelled",
+  "O4": "same-epoch in-range TRUNC (LearnerHandler.java:989-1006) omitted; argued unreachable, not checked",
+  "O5": "SNAP serialization modelled as exact, not fuzzy",
+  "O6": "after TRUNC to absent target model reports surviving record id; code reports target (Learner.java:597)",
+  "O7": "process shutdown during UPTODATE stage only via GracefulShutdown"
+ },
+ "invariant_issues_for_later": {
+  "I1": "OrderedHistories/Ordered(durable) can be violated by faithful leaked-processor appends after TRUNC/SNAP",
+  "I2": "DurableHistoryConsistent/LeaderCompleteness may now flag faithful code effects (D2/D3); hunt expectations need re-labelling",
+  "I3": "no property covers disk-ahead-of-reported-tree lag introduced by R1",
+  "I4": "NormalAckHasDurabilityEvidence weakened by O1"
+ },
+ "action_verdicts": {
+  "OK_or_SIMPL": "all other changed actions (see report.md section 4)",
+  "ERR_repaired": [
+   "LearnerShutdown",
+   "LearnerSyncSnapshot",
+   "ChooseSyncMode",
+   "LearnerTruncateLog"
+  ],
+  "not_tested": [
+   "ObserveElectionResult",
+   "ObserveSetZabState",
+   "ObserveSetPeerState",
+   "ObserveNewLeaderQuorum (trace files absent)"
+  ]
+ },
+ "java": {
+  "test_file": "out/tests/UpdateConformanceTest.java (added to old/ and new/ zookeeper-server/src/test/java/org/apache/zookeeper/server/quorum/)",
+  "command": "cd {old,new}/source && timeout 900 mvn -o -q -Dmaven.repo.local=/home/ubuntu/work/deps/m2 -pl zookeeper-server -am -Dcheckstyle.skip -Dspotbugs.skip -Drat.skip -Dtest=UpdateConformanceTest -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false -DforkCount=1 test",
+  "durations_s": {
+   "new": 29.4,
+   "old": 30.8
+  },
+  "rc": {
+   "new": 0,
+   "old": 0
+  },
+  "probes_new": {
+   "trunc.100000002.truncated": "true",
+   "trunc.100000002.reloadedNodes": "[100000001, 100000002]",
+   "trunc.100000002.reloadedLast": "100000002",
+   "trunc.0.truncated": "true",
+   "trunc.0.reloadedNodes": "[100000001]",
+   "trunc.0.reloadedLast": "100000001",
+   "shutdown.running_false.mode_NONE.zkDbInitialized": "true",
+   "shutdown.running_false.mode_NONE.syncProcessorShutdownCalls": "0",
+   "shutdown.running_false.mode_DIFF.zkDbInitialized": "true",
+   "shutdown.running_false.mode_DIFF.syncProcessorShutdownCalls": "0",
+   "shutdown.running_false.mode_SNAP.zkDbInitialized": "false",
+   "shutdown.running_false.mode_SNAP.syncProcessorShutdownCalls": "0",
+   "shutdown.running_false.mode_TRUNC.zkDbInitialized": "true",
+   "shutdown.running_false.mode_TRUNC.syncProcessorShutdownCalls": "0",
+   "shutdown.running_true.mode_NONE.zkDbInitialized": "true",
+   "shutdown.running_true.mode_NONE.syncProcessorShutdownCalls": "0",
+   "shutdown.running_true.mode_DIFF.zkDbInitialized": "true",
+   "shutdown.running_true.mode_DIFF.syncProcessorShutdownCalls": "0",
+   "shutdown.running_true.mode_SNAP.zkDbInitialized": "false",
+   "shutdown.running_true.mode_SNAP.syncProcessorShutdownCalls": "0",
+   "shutdown.running_true.mode_TRUNC.zkDbInitialized": "true",
+   "shutdown.running_true.mode_TRUNC.syncProcessorShutdownCalls": "0",
+   "snap.followerLastBefore": "100000002",
+   "snap.snapshotZxid": "100000001",
+   "snap.restoredLast": "100000002",
+   "snap.restoredHasStaleRecord2": "true"
+  },
+  "probes_old": {
+   "trunc.100000002.truncated": "true",
+   "trunc.100000002.reloadedNodes": "[100000001, 100000002]",
+   "trunc.100000002.reloadedLast": "100000002",
+   "trunc.0.truncated": "true",
+   "trunc.0.reloadedNodes": "[100000001]",
+   "trunc.0.reloadedLast": "100000001",
+   "shutdown.running_false.mode_NONE.zkDbInitialized": "true",
+   "shutdown.running_false.mode_NONE.syncProcessorShutdownCalls": "0",
+   "shutdown.running_false.mode_DIFF.zkDbInitialized": "true",
+   "shutdown.running_false.mode_DIFF.syncProcessorShutdownCalls": "0",
+   "shutdown.running_false.mode_SNAP.zkDbInitialized": "true",
+   "shutdown.running_false.mode_SNAP.syncProcessorShutdownCalls": "0",
+   "shutdown.running_false.mode_TRUNC.zkDbInitialized": "true",
+   "shutdown.running_false.mode_TRUNC.syncProcessorShutdownCalls": "0",
+   "shutdown.running_true.mode_NONE.zkDbInitialized": "true",
+   "shutdown.running_true.mode_NONE.syncProcessorShutdownCalls": "1",
+   "shutdown.running_true.mode_DIFF.zkDbInitialized": "true",
+   "shutdown.running_true.mode_DIFF.syncProcessorShutdownCalls": "1",
+   "shutdown.running_true.mode_SNAP.zkDbInitialized": "true",
+   "shutdown.running_true.mode_SNAP.syncProcessorShutdownCalls": "1",
+   "shutdown.running_true.mode_TRUNC.zkDbInitialized": "true",
+   "shutdown.running_true.mode_TRUNC.syncProcessorShutdownCalls": "1",
+   "snap.followerLastBefore": "100000002",
+   "snap.snapshotZxid": "100000001",
+   "snap.restoredLast": "100000002",
+   "snap.restoredHasStaleRecord2": "true"
+  }
+ },
+ "tlc": {
+  "command_template": "java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -config <cfg> <module>  (wrapper out/scripts/tlc.sh, outer timeout 180s)",
+  "per_run_cap": "180 s, 4 workers, -Xmx2G",
+  "runs": [
+   {
+    "label": "base-MC",
+    "rc": 124,
+    "seconds": 180,
+    "result": "TIMEOUT_180s_no_violation",
+    "distinct_states": 608572,
+    "complete": false,
+    "spec": "baseline new/spec"
+   },
+   {
+    "label": "reg-base-MC",
+    "rc": 124,
+    "seconds": 180,
+    "result": "TIMEOUT_180s_no_violation",
+    "distinct_states": 519070,
+    "complete": false,
+    "spec": "baseline new/spec"
+   },
+   {
+    "label": "reg-base-Update-canary-diffabort",
+    "rc": 124,
+    "seconds": 180,
+    "result": "TIMEOUT_180s_no_violation",
+    "distinct_states": 615815,
+    "complete": false,
+    "spec": "baseline new/spec"
+   },
+   {
+    "label": "reg-base-Update-canary-reload",
+    "rc": 12,
+    "seconds": 8,
+    "result": "Invariant CanaryNoReloadAfterClear is violated",
+    "distinct_states": 6714,
+    "complete": false,
+    "spec": "baseline new/spec"
+   },
+   {
+    "label": "reg-base-Update-canary-snapabort",
+    "rc": 12,
+    "seconds": 7,
+    "result": "Invariant CanaryNoSnapAbort is violated",
+    "distinct_states": 4950,
+    "complete": false,
+    "spec": "baseline new/spec"
+   },
+   {
+    "label": "reg-base-Update-canary-snapcommit",
+    "rc": 124,
+    "seconds": 180,
+    "result": "TIMEOUT_180s_no_violation",
+    "distinct_states": 757570,
+    "complete": false,
+    "spec": "baseline new/spec"
+   },
+   {
+    "label": "reg-base-Update-canary-truncabort",
+    "rc": 124,
+    "seconds": 180,
+    "result": "TIMEOUT_180s_no_violation",
+    "distinct_states": 488593,
+    "complete": false,
+    "spec": "baseline new/spec"
+   },
+   {
+    "label": "reg-base-Update-focused",
+    "rc": 124,
+    "seconds": 180,
+    "result": "TIMEOUT_180s_no_violation",
+    "distinct_states": 474888,
+    "complete": false,
+    "spec": "baseline new/spec"
+   },
+   {
+    "label": "reg-base-Update-hunt-diffwindow-steered2",
+    "rc": 124,
+    "seconds": 180,
+    "result": "TIMEOUT_180s_no_violation",
+    "distinct_states": 255576,
+    "complete": false,
+    "spec": "baseline new/spec"
+   },
+   {
+    "label": "reg-base-Update-hunt-snap-steered-oldcontrol",
+    "rc": 12,
+    "seconds": 35,
+    "result": "Invariant ReportedHistoryDurable is violated",
+    "distinct_states": 54291,
+    "complete": false,
+    "spec": "baseline new/spec"
+   },
+   {
+    "label": "reg-base-Update-hunt-snap-steered",
+    "rc": 124,
+    "seconds": 180,
+    "result": "TIMEOUT_180s_no_violation",
+    "distinct_states": 413432,
+    "complete": false,
+    "spec": "baseline new/spec"
+   },
+   {
+    "label": "reg-base-Update-hunt-trunc-steered2",
+    "rc": 124,
+    "seconds": 180,
+    "result": "TIMEOUT_180s_no_violation",
+    "distinct_states": 208256,
+    "complete": false,
+    "spec": "baseline new/spec"
+   },
+   {
+    "label": "reg-base-Update-hunt-trunclog-steered",
+    "rc": 124,
+    "seconds": 180,
+    "result": "TIMEOUT_180s_no_violation",
+    "distinct_states": 265682,
+    "complete": false,
+    "spec": "baseline new/spec"
+   },
+   {
+    "label": "reg-rep-MC",
+    "rc": 124,
+    "seconds": 180,
+    "result": "TIMEOUT_180s_no_violation",
+    "distinct_states": 356411,
+    "complete": false,
+    "spec": "out/repaired-spec"
+   },
+   {
+    "label": "reg-rep-Update-canary-diffabort",
+    "rc": 124,
+    "seconds": 181,
+    "result": "TIMEOUT_180s_no_violation",
+    "distinct_states": 848556,
+    "complete": false,
+    "spec": "out/repaired-spec"
+   },
+   {
+    "label": "reg-rep-Update-canary-reload",
+    "rc": 12,
+    "seconds": 8,
+    "result": "Invariant CanaryNoReloadAfterClear is violated",
+    "distinct_states": 6703,
+    "complete": false,
+    "spec": "out/repaired-spec"
+   },
+   {
+    "label": "reg-rep-Update-canary-snapabort",
+    "rc": 12,
+    "seconds": 7,
+    "result": "Invariant CanaryNoSnapAbort is violated",
+    "distinct_states": 5568,
+    "complete": false,
+    "spec": "out/repaired-spec"
+   },
+   {
+    "label": "reg-rep-Update-canary-snapcommit",
+    "rc": 124,
+    "seconds": 180,
+    "result": "TIMEOUT_180s_no_violation",
+    "distinct_states": 717072,
+    "complete": false,
+    "spec": "out/repaired-spec"
+   },
+   {
+    "label": "reg-rep-Update-canary-truncabort",
+    "rc": 124,
+    "seconds": 180,
+    "result": "TIMEOUT_180s_no_violation",
+    "distinct_states": 484505,
+    "complete": false,
+    "spec": "out/repaired-spec"
+   },
+   {
+    "label": "reg-rep-Update-focused",
+    "rc": 124,
+    "seconds": 180,
+    "result": "TIMEOUT_180s_no_violation",
+    "distinct_states": 519021,
+    "complete": false,
+    "spec": "out/repaired-spec"
+   },
+   {
+    "label": "reg-rep-Update-hunt-diffwindow-steered2",
+    "rc": 124,
+    "seconds": 180,
+    "result": "TIMEOUT_180s_no_violation",
+    "distinct_states": 210389,
+    "complete": false,
+    "spec": "out/repaired-spec"
+   },
+   {
+    "label": "reg-rep-Update-hunt-snap-steered-oldcontrol",
+    "rc": 12,
+    "seconds": 35,
+    "result": "Invariant ReportedHistoryDurable is violated",
+    "distinct_states": 52167,
+    "complete": false,
+    "spec": "out/repaired-spec"
+   },
+   {
+    "label": "reg-rep-Update-hunt-snap-steered",
+    "rc": 124,
+    "seconds": 180,
+    "result": "TIMEOUT_180s_no_violation",
+    "distinct_states": 447068,
+    "complete": false,
+    "spec": "out/repaired-spec"
+   },
+   {
+    "label": "reg-rep-Update-hunt-trunc-steered2",
+    "rc": 124,
+    "seconds": 180,
+    "result": "TIMEOUT_180s_no_violation",
+    "distinct_states": 264818,
+    "complete": false,
+    "spec": "out/repaired-spec"
+   },
+   {
+    "label": "reg-rep-Update-hunt-trunclog-steered",
+    "rc": 124,
+    "seconds": 181,
+    "result": "TIMEOUT_180s_no_violation",
+    "distinct_states": 263840,
+    "complete": false,
+    "spec": "out/repaired-spec"
+   },
+   {
+    "label": "w-r1-wb",
+    "rc": 0,
+    "seconds": 5,
+    "result": "No error has been found",
+    "distinct_states": 8034,
+    "complete": true,
+    "spec": "baseline new/spec"
+   },
+   {
+    "label": "w-r1-wr",
+    "rc": 13,
+    "seconds": 5,
+    "result": "Action property RunningExitDrains is violated",
+    "distinct_states": 2705,
+    "complete": false,
+    "spec": "out/repaired-spec"
+   },
+   {
+    "label": "w-r1b-wb",
+    "rc": 0,
+    "seconds": 8,
+    "result": "No error has been found",
+    "distinct_states": 8034,
+    "complete": true,
+    "spec": "baseline new/spec"
+   },
+   {
+    "label": "w-r1b-wr",
+    "rc": 12,
+    "seconds": 6,
+    "result": "Invariant NoLaggingTreeAfterRunningExit is violated",
+    "distinct_states": 3400,
+    "complete": false,
+    "spec": "out/repaired-spec"
+   },
+   {
+    "label": "w-r2-wr",
+    "rc": 124,
+    "seconds": 180,
+    "result": "TIMEOUT_180s_no_violation",
+    "distinct_states": 373313,
+    "complete": false,
+    "spec": "out/repaired-spec"
+   },
+   {
+    "label": "w-r3-wb",
+    "rc": 124,
+    "seconds": 180,
+    "result": "TIMEOUT_180s_no_violation",
+    "distinct_states": 519797,
+    "complete": false,
+    "spec": "baseline new/spec"
+   },
+   {
+    "label": "w-r3-wr",
+    "rc": 13,
+    "seconds": 112,
+    "result": "Action property NoTruncFromEmptyLeader is violated",
+    "distinct_states": 312255,
+    "complete": false,
+    "spec": "out/repaired-spec"
+   },
+   {
+    "label": "w39-NoForeignDurableAfterNewLeader-wb",
+    "rc": 0,
+    "seconds": 3,
+    "result": "No error has been found",
+    "distinct_states": 844,
+    "complete": true,
+    "spec": "baseline new/spec"
+   },
+   {
+    "label": "w39-NoForeignDurableAfterNewLeader-wr",
+    "rc": 12,
+    "seconds": 3,
+    "result": "Invariant NoForeignDurableAfterNewLeader is violated",
+    "distinct_states": 327,
+    "complete": false,
+    "spec": "out/repaired-spec"
+   },
+   {
+    "label": "w39-SnapKeepsHigherLogRecords-wb",
+    "rc": 13,
+    "seconds": 3,
+    "result": "Action property SnapKeepsHigherLogRecords is violated",
+    "distinct_states": 52,
+    "complete": false,
+    "spec": "baseline new/spec"
+   },
+   {
+    "label": "w39-SnapKeepsHigherLogRecords-wr",
+    "rc": 0,
+    "seconds": 4,
+    "result": "No error has been found",
+    "distinct_states": 1236,
+    "complete": true,
+    "spec": "out/repaired-spec"
+   },
+   {
+    "label": "w39-truncpath-wb",
+    "rc": 0,
+    "seconds": 4,
+    "result": "No error has been found",
+    "distinct_states": 98,
+    "complete": true,
+    "spec": "baseline new/spec"
+   },
+   {
+    "label": "w39-truncpath-wr",
+    "rc": 12,
+    "seconds": 3,
+    "result": "Invariant NoForeignDurableAfterNewLeader is violated",
+    "distinct_states": 140,
+    "complete": false,
+    "spec": "out/repaired-spec"
+   }
+  ]
+ },
+ "limitations": [
+  "trace validation not run (trace ndjson absent)",
+  "no end-to-end ensemble test run (testDiffSyncAfterSnap not executed)",
+  "bounded/time-capped TLC only; several canaries reach no witness in 180s on both specs",
+  "witnesses are model-level + unit probes, not confirmed end-to-end defects",
+  "line citations spot-checked only on update-relevant paths",
+  "Maven builds created target/ dirs in source trees"
+ ]
+}

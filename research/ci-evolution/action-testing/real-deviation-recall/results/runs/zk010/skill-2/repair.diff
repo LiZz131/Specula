@@ -1,0 +1,112 @@
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/base.tla repaired/base.tla
+--- provisional/base.tla	2026-12-21 05:30:29.000000000 +0000
++++ repaired/base.tla	2026-12-22 05:19:45.032518191 +0000
+@@ -3,6 +3,7 @@
+ 
+ (***************************************************************************)
+ (* Code-faithful finite abstraction of the UPDATED ZooKeeper Zab path       *)
++(* [out/repaired-spec: repairs R1, R1b, R3 -- see out/report.md]           *)
+ (* (neutral synthetic commit "update").                                     *)
+ (*                                                                         *)
+ (* Transaction identifiers are global and allocated in proposal order, so  *)
+@@ -259,8 +260,10 @@
+                    syncVars, commitVars, snapVars>>
+ 
+ \* QuorumPeer.shutdown sets running=false first (QuorumPeer.java:1538-1539);
+-\* the role objects then drain their SyncRequestProcessor (FlushTxnLog below
+-\* does not require running) and the process exits. Restart reloads disk.
++\* a leader's ProposalRequestProcessor drains its SyncRequestProcessor; a
++\* learner's is NOT drained in the updated source (see LearnerShutdown, R1) but
++\* its thread may still flush until the process exits (FlushTxnLog below does
++\* not require running). Restart reloads disk; un-flushed queue entries are lost.
+ GracefulShutdown(s) ==
+     /\ s \in Server /\ running[s]
+     /\ running' = [running EXCEPT ![s] = FALSE]
+@@ -310,34 +313,53 @@
+ \* survives into the next role (only Learner.java:563/566/589/750 write it).
+ LearnerShutdown(f) ==
+     /\ f \in Server /\ role[f] = "FOLLOWING"
+-    /\ syncStage[f] # "UPTODATE"   \* UPTODATE post-loop performs no I/O (Learner.java:765-811)
++    \* UPTODATE post-loop performs no I/O after startServing (Learner.java:767-811);
++    \* a failure of the ACK write at :766 precedes startServing and is the ACKED exit.
++    /\ syncStage[f] # "UPTODATE"
++    \* REPAIR R1b: inside the NEWLEADER handler the only I/O after setSyncMode(NONE)
++    \* is writePacket(ACK) (Learner.java:760), reached after the logRequest loop
++    \* over packetsNotCommitted (:752-758); an exit there finds them all logged.
++    /\ syncStage[f] = "NEWLEADER" => syncBuf[f] = <<>>
+     /\ LET full == UpdateFullShutdownOnSnap /\ syncMode[f] = "SNAP"
+            \* canShutdown(): state RUNNING|ERROR (ZooKeeperServer.java:784-786);
+            \* a learner's server is RUNNING only after startServing
+            \* (Learner.java:767; ZooKeeperServer.java:677-680).
+            zkRunning == syncComplete[f]
+-           \* Running server: SyncRequestProcessor.shutdown drains and flushes
+-           \* (SyncRequestProcessor.java:254-270) before the zkDb branch.
+-           \* records handed to logRequest but not yet enqueued in the model are
+-           \* enqueued atomically by logRequest in the code, so they drain too
+-           drained == syncQueued[f] \o SubSeq(prepared[f], logPos[f] + 1, Len(prepared[f]))
+-           flushed == IF zkRunning
+-                      THEN durable[f] \o SelectSeq(drained,
++           \* logRequest enqueues atomically in the code
++           \* (FollowerZooKeeperServer.java:82-89): records the model has handed to
++           \* logRequest but not yet moved by QueueForSync are in the processor queue.
++           rest == SubSeq(prepared[f], logPos[f] + 1, Len(prepared[f]))
++           queued == syncQueued[f] \o SelectSeq(rest,
++                         LAMBDA t : t \notin Elems(durable[f]) /\ t \notin Elems(syncQueued[f]))
++           \* REPAIR R1: who drains the learner's SyncRequestProcessor.
++           \*  NEW: Learner.java:864 calls zk.shutdown(boolean), i.e.
++           \*   ZooKeeperServer.shutdown(boolean) (ZooKeeperServer.java:803-855).
++           \*   LearnerZooKeeperServer overrides only the no-arg shutdown()
++           \*   (LearnerZooKeeperServer.java:155-173), which is where
++           \*   syncProcessor.shutdown() lives, so the processor is never shut down:
++           \*   its thread keeps flushing the queue after the exit (FlushTxnLog is
++           \*   not guarded by running/role). Confirmed by the added probe
++           \*   UpdateShutdownPathTest (thread alive, txn written after shutdown).
++           \*  OLD control: zk.shutdown() -> LearnerZooKeeperServer.shutdown():
++           \*   super.shutdown() fast-forwards first, then syncProcessor.shutdown()
++           \*   drains (SyncRequestProcessor.java:254-270) -- only when running.
++           drain == zkRunning /\ ~UpdateFullShutdownOnSnap
++           drainedDurable == durable[f] \o SelectSeq(queued,
+                                  LAMBDA t : t \notin Elems(durable[f]))
+-                      ELSE durable[f]
+        IN
+-       /\ durable' = [durable EXCEPT ![f] = flushed]
+-       /\ syncQueued' = [syncQueued EXCEPT ![f] =
+-                           IF zkRunning THEN <<>> ELSE @]
+-       /\ logPos' = [logPos EXCEPT ![f] = IF zkRunning THEN Len(prepared[f]) ELSE @]
++       /\ durable' = [durable EXCEPT ![f] = IF drain THEN drainedDurable ELSE @]
++       /\ syncQueued' = [syncQueued EXCEPT ![f] = IF drain THEN <<>> ELSE queued]
++       /\ logPos' = [logPos EXCEPT ![f] = Len(prepared[f])]
+        \* closeSocket() precedes zk.shutdown (Learner.java:859-865): records
+        \* flushed by the drain cannot be ACKed to the leader.
+        /\ UNCHANGED durabilityEvidence
+        /\ memDb' = [memDb EXCEPT ![f] =
+              IF full THEN <<>>                              \* zkDb.clear()  (ZooKeeperServer.java:805,835)
+              ELSE IF zkRunning
+-                  THEN @ \o Above(flushed, LastOf(@))      \* fastForwardDataBase (ZooKeeperServer.java:848; ZKDatabase.java:300-304)
+-                  ELSE @]                                   \* old early return keeps the image (ZooKeeperServer.java:808-809)
++                  \* fastForwardDataBase reads the log as it is at this point,
++                  \* before any drain (ZooKeeperServer.java:846-848; ZKDatabase.java:300-304)
++                  THEN @ \o Above(durable[f], LastOf(@))
++                  ELSE @]                                   \* early return keeps the image (ZooKeeperServer.java:804-810)
+        /\ memInit' = [memInit EXCEPT ![f] = IF full THEN FALSE ELSE @]
+     /\ pending' = [pending EXCEPT ![f] = <<>>]   \* FollowerZooKeeperServer is discarded (QuorumPeer.java:1477)
+     /\ syncStage' = [syncStage EXCEPT ![f] = "EXITED"]
+@@ -713,11 +735,13 @@
+     /\ syncStage[f] \in {"DATA", "ACKED"}
+     /\ leaderOf[f] \in Server /\ LeaderEpochAgreed(leaderOf[f])
+     /\ t \in Txn /\ t = NextAfter(prepared[leaderOf[f]], syncPos[f])
+-    \* FIFO: NEWLEADER is queued right after syncFollower returns
+-    \* (LearnerHandler.java:551-600), so before NEWLEADER only proposals queued
+-    \* by the diff / startForwarding (up to lastProposed at decision) are read.
+-    /\ syncStage[f] = "DATA" => t <= syncCut[f]
+-    /\ syncBuf' = [syncBuf EXCEPT ![f] = Append(@, t)]
++    \* REPAIR R3: no upper cap before NEWLEADER. startForwarding registers the
++    \* handler in forwardingFollowers (Leader.java:1315-1316) inside syncFollower,
++    \* but NEWLEADER is queued only after the SNAP dump / throttler
++    \* (LearnerHandler.java:551-600); proposals sent by Leader.sendPacket
++    \* (Leader.java:1115-1120) in between precede NEWLEADER in queuedPackets.
++    \* syncCut[f] remains the lower bound for reading NEWLEADER.
++    /\ syncBuf'= [syncBuf EXCEPT ![f] = Append(@, t)]
+     /\ syncPos' = [syncPos EXCEPT ![f] = t]
+     /\ UNCHANGED <<serverVars, epochVars, electionVars, zabVars, logVars,
+                    dbVars, syncStage, syncCommits, syncCut, commitVars,

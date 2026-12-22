@@ -1,0 +1,37 @@
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/base.tla repaired/base.tla
+--- provisional/base.tla	2026-12-22 04:01:17.923718935 +0000
++++ repaired/base.tla	2026-12-22 04:24:52.055726108 +0000
+@@ -359,9 +359,15 @@
+ \* UPDATE-MAP
+ \* code: core/raft_core.rs:1981-2035
+ \* update: Update!AffectedActions (MCTickElect/MCTickPreElect)
++\* REPAIR R1 (source-backed): handle_tick_election returns without electing
++\* when there is exactly one voter and Engine.candidate is Some
++\* (core/raft_core.rs:1988-1995, identical in old source). The provisional
++\* model let a single voter re-elect on every tick while its candidate
++\* was still waiting for the local vote response.
+ TickElect(i) ==
+     /\ role[i] /= "Leader"
+     /\ (FALSE \in PreVoteSetting \/ ~MultiVoter(i, effectiveConfig[i]))
++    /\ (MultiVoter(i, effectiveConfig[i]) \/ ~candidateActive[i])
+     /\ StartElection(i, FALSE, TRUE)
+ 
+ TickPreElect(i) ==
+@@ -413,9 +419,16 @@
+  * its frozen copy. Those are equal at election start.                       *
+  * openraft/src/core/raft_core.rs:1385-1478,2339-2341                       *
+  *************************************************************************)
++\* REPAIR R2 (source-backed): Engine::do_elect pushes Command::SendVote
++\* unconditionally (engine/engine_impl.rs:262-289) and RaftCore dispatches it
++\* to every effective voter (core/raft_core.rs:1385-1393,2339-2341), even
++\* when update_vote -> become_following dropped the candidate because the
++\* node is no longer a voter. That DoElect branch (stays = FALSE) is newly
++\* reachable through HandlePreVoteResponse, which has no voter check
++\* (engine_impl.rs:516-554). Probe: probe_pre_vote_win_after_removal_sends_vote.
+ SendVoteRequest(i, j) ==
+     /\ ~crashed[i]
+-    /\ candidateActive[i]
++    /\ (candidateActive[i] \/ ~InConfig(i, candidateConfig[i]))
+     /\ sendVotePending[i]
+     /\ candidateVote[i] = vote[i]
+     /\ VoteLE(candidateVote[i], durableVote[i])

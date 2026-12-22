@@ -1,0 +1,87 @@
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/base.tla repaired/base.tla
+--- provisional/base.tla	2026-12-21 05:30:29.000000000 +0000
++++ repaired/base.tla	2026-12-21 20:35:27.980761687 +0000
+@@ -231,6 +231,22 @@
+ FastForwardReplay(s) ==
+     SelectSeq(queued[s], LAMBDA e : e \notin Range(applied[s])
+                                     /\ e.epoch >= FastForwardFloor(s))
++\* REPAIR R1 (out/report.md D1): replay of the first n queued records only,
++\* i.e. of the txn-log prefix that is readable when fastForwardFromEdits runs.
++FastForwardReplayUpTo(s, n) ==
++    SelectSeq(SubSeq(queued[s], 1, n),
++              LAMBDA e : e \notin Range(applied[s])
++                         /\ e.epoch >= FastForwardFloor(s))
++\* Readable log prefix at fast-forward time.  Leader: ZKS.shutdown first
++\* shuts down firstProcessor, whose chain reaches ProposalRequestProcessor
++\* .shutdown -> syncProcessor.shutdown (PRP:94-98), so the queue is flushed
++\* before fastForwardDataBase (ZKS:845): the whole queue.  Follower: LZK:155-173
++\* calls super.shutdown() (fast-forward) BEFORE syncProcessor.shutdown(), and
++\* the SyncThread runs concurrently, so any prefix between the fsynced log
++\* (durable) and the whole queue may be readable (probe scenario D).
++FastForwardPrefixes(s) ==
++    IF role[s] = "following" THEN Len(durable[s])..Len(queued[s])
++    ELSE {Len(queued[s])}
+ 
+ (* QP:1468-1495 a FOLLOWING/LEADING session ends: follower.shutdown() /      *)
+ (* leader.shutdown() then updateServerState -> setPeerState(LOOKING), which   *)
+@@ -238,9 +254,11 @@
+ (* Shutdown effects (LZK:155-173, ZKS:803-851):                              *)
+ (*  - canShutdown() (ZKS:784) holds only for RUNNING/ERROR.  Then processors   *)
+ (*    are drained (SRP:252-268 shutdown flushes) and zkDb.fastForwardDataBase *)
+-(*    replays the log into the data tree (ZKS:845).  ABSTRACTION: the model   *)
+-(*    performs the flush before the fast-forward; LZK shuts the sync processor *)
+-(*    down after ZKS.shutdown, see analysis-report "Abstractions".            *)
++(*    replays the log into the data tree (ZKS:845).  REPAIRED (R1): for a     *)
++(*    follower LZK:155-173 fast-forwards BEFORE syncProcessor.shutdown()     *)
++(*    flushes, so the data tree may miss records that end up fsynced; the    *)
++(*    replayed prefix is chosen between durable and queued.  A leader's       *)
++(*    processor chain flushes first (PRP:94-98): full replay.                *)
+ (*  - In INITIAL (updated learner between NEWLEADER and UPTODATE) or before    *)
+ (*    startup, shutdown is skipped: no fast-forward (the data tree keeps its   *)
+ (*    pre-sync position) and a started SyncRequestProcessor is leaked: it     *)
+@@ -252,7 +270,8 @@
+     /\ IF zkState[s] = "RUNNING"
+        THEN /\ durable' = [durable EXCEPT ![s] = queued[s]]
+             /\ appended' = [appended EXCEPT ![s] = queued[s]]
+-            /\ applied' = [applied EXCEPT ![s] = @ \o FastForwardReplay(s)]
++            /\ \E n \in FastForwardPrefixes(s) :
++                  applied' = [applied EXCEPT ![s] = @ \o FastForwardReplayUpTo(s, n)]
+        ELSE UNCHANGED <<durable, appended, applied>>
+     /\ role' = [role EXCEPT ![s] = "looking"]
+     /\ phase' = [phase EXCEPT ![s] = "election"]
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/REPAIR.diff repaired/REPAIR.diff
+--- provisional/REPAIR.diff	1970-01-01 00:00:00.000000000 +0000
++++ repaired/REPAIR.diff	2026-12-21 20:50:46.949643546 +0000
+@@ -0,0 +1,32 @@
++233a234,249
++> \* REPAIR R1 (out/report.md D1): replay of the first n queued records only,
++> \* i.e. of the txn-log prefix that is readable when fastForwardFromEdits runs.
++> FastForwardReplayUpTo(s, n) ==
++>     SelectSeq(SubSeq(queued[s], 1, n),
++>               LAMBDA e : e \notin Range(applied[s])
++>                          /\ e.epoch >= FastForwardFloor(s))
++> \* Readable log prefix at fast-forward time.  Leader: ZKS.shutdown first
++> \* shuts down firstProcessor, whose chain reaches ProposalRequestProcessor
++> \* .shutdown -> syncProcessor.shutdown (PRP:94-98), so the queue is flushed
++> \* before fastForwardDataBase (ZKS:845): the whole queue.  Follower: LZK:155-173
++> \* calls super.shutdown() (fast-forward) BEFORE syncProcessor.shutdown(), and
++> \* the SyncThread runs concurrently, so any prefix between the fsynced log
++> \* (durable) and the whole queue may be readable (probe scenario D).
++> FastForwardPrefixes(s) ==
++>     IF role[s] = "following" THEN Len(durable[s])..Len(queued[s])
++>     ELSE {Len(queued[s])}
++241,243c257,261
++< (*    replays the log into the data tree (ZKS:845).  ABSTRACTION: the model   *)
++< (*    performs the flush before the fast-forward; LZK shuts the sync processor *)
++< (*    down after ZKS.shutdown, see analysis-report "Abstractions".            *)
++---
++> (*    replays the log into the data tree (ZKS:845).  REPAIRED (R1): for a     *)
++> (*    follower LZK:155-173 fast-forwards BEFORE syncProcessor.shutdown()     *)
++> (*    flushes, so the data tree may miss records that end up fsynced; the    *)
++> (*    replayed prefix is chosen between durable and queued.  A leader's       *)
++> (*    processor chain flushes first (PRP:94-98): full replay.                *)
++255c273,274
++<             /\ applied' = [applied EXCEPT ![s] = @ \o FastForwardReplay(s)]
++---
++>             /\ \E n \in FastForwardPrefixes(s) :
++>                   applied' = [applied EXCEPT ![s] = @ \o FastForwardReplayUpTo(s, n)]

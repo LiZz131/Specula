@@ -1,0 +1,595 @@
+{
+ "pilot": "OpenRaft TransferLeader update: new/spec faithfulness vs new/source (developmental pilot)",
+ "verdict_summary": "new/spec models the update (RaftMsg::TransferLeader handler, Leased::lease_enabled/disable_lease/touch) faithfully; one source-backed behavioral omission (D1, pre-existing, in changed actions Restart/RestartFromRecovered) repaired; one release-only divergence after a debug_assert failure (D2) recorded, not repaired.",
+ "differences": [
+  {
+   "id": "D1",
+   "status": "repaired",
+   "actions": [
+    "base!Restart",
+    "base!RestartFromRecovered"
+   ],
+   "pre_existing_in_old_spec": true,
+   "description": "A restored leader (durable committed self vote, contained) whose durable log has no entry of its own leader id gets no noop blank in the model; the code appends one on startup.",
+   "source_evidence": [
+    "openraft/src/engine/engine_impl.rs:151-163 (startup -> update_internal_server_state when is_leader)",
+    "openraft/src/engine/handler/vote_handler/mod.rs:186-239 (become_leader; blank at 233-236)",
+    "openraft/src/proposer/leader.rs:93-108 (noop_log_id = first log of this leader else new log id)",
+    "openraft/src/core/raft_core.rs:1669-1672 (SaveVote awaited before AppendInputEntries: committed vote can be durable while the establish_leader blank is not)"
+   ],
+   "empirical_evidence": [
+    "cargo test p5_restart_leader_without_own_entry_appends_blank: durable vote T5-N0 committed, log last T1-N0.1 -> after restart Leader, last_log_index 2 with log id term 5 (model: stays at 1)",
+    "TLC D1Witness: CanaryD1 violated on new/spec in 12 steps (Elect, PersistVote, SendVote, VoteRequest, PersistVote, VoteResponse x2, PersistVote(committed), Submit, Crash, Restart); holds on out/repaired-spec (84 distinct states, complete)"
+   ],
+   "repair": "Restart: needsBlank == selfLeader /\\ no durable entry with (term,node) = (durableVoteTerm,n); then logs' = Append(ds, blank(durableVoteTerm,n,em.cfg,em.learners)), acceptedIndex' = li+1, commands += AppendInputEntries; bound guard needsBlank => li < MaxIndex. RestartFromRecovered: same on the in-memory log/vote.",
+   "files": [
+    "out/repaired-spec/base.tla"
+   ]
+  },
+  {
+   "id": "D2",
+   "status": "recorded_not_repaired",
+   "actions": [
+    "base!ElectCore via base!TransferLeader(to=self) on a Leader",
+    "base!LeaderAppend"
+   ],
+   "description": "After a leader self-transfer, Engine.leader stays Some (committed vote T) while state.vote = (T+1,self,uncommitted). Debug builds panic in Engine::leader_handler debug_assert (engine_impl.rs:765) at the next loop; release builds keep accepting client writes appended under the old vote T (never committed, since try_commit_quorum_accepted checks state.vote). The model keeps leader=TRUE but forbids LeaderAppend (voteCommitted guard) and has no panic for this case.",
+   "source_evidence": [
+    "openraft/src/core/raft_core.rs:1194-1199",
+    "openraft/src/engine/handler/vote_handler/mod.rs:168-176 (candidate: nothing to do, leader kept)",
+    "openraft/src/engine/engine_impl.rs:756-776 (debug_assert leader.committed_vote >= state.vote)",
+    "openraft/src/core/raft_core.rs:966-969 (leader_handler every loop)",
+    "openraft/src/engine/handler/leader_handler/mod.rs:50-80",
+    "openraft/src/engine/handler/replication_handler/mod.rs:223-230"
+   ],
+   "empirical_evidence": [
+    "p3_leader_self_transfer (debug): Err(Panicked) at engine_impl.rs:765",
+    "p3 (release): Ok((Candidate, T2-N0 uncommitted))",
+    "p3b (release, all nodes told): Leader at T2-N0 committed (matches model)",
+    "p3c (release): client_write appended at index 6 and replicated to n1, not committed within 500ms"
+   ],
+   "reason_not_repaired": "Behavior beyond a violated implementation assertion (code defect); modeling it requires a separate Leader-object vote variable. The entry state is already flagged by Update!LeaderVoteNotSuperseded (violated in Update_full_LeaderVoteNotSuperseded and, with transfers disabled, Update_preexisting_LeaderVoteNotSuperseded via ExternalCommand::Elect)."
+  }
+ ],
+ "confirmed_code_defects_reproduced_by_model": [
+  {
+   "id": "F1",
+   "description": "TransferLeader to a learner: elect() without voter guard; self grant hits Candidate::grant_by expect('target not in quorum set') -> RaftCore Fatal::Panicked",
+   "model": "ReceiveVoteResponse R3 branch; NoCorePanic and ElectOnlyByVoter violated",
+   "evidence": "p1_transfer_to_learner_panics_core: panicked at proposer/candidate.rs:92:59, Err(Panicked)"
+  },
+  {
+   "id": "F2",
+   "description": "Leader self-transfer (or pre-existing ExternalCommand::Elect on a leader) violates leader_handler debug_assert",
+   "model": "LeaderVoteNotSuperseded violated",
+   "evidence": "p3/p3b/p3c debug: panicked at engine_impl.rs:765"
+  }
+ ],
+ "invariant_issues_for_later": [
+  "ElectOnlyByVoter encodes the docs contract 'a learner does not elect itself'; new/source violates it through TransferLeader (real behavior, not a model error). Keep as a finding oracle; residual configs must continue to separate it.",
+  "LeaderVoteNotSuperseded is violated also with TransferLimit=0 (ExternalCommand::Elect on a Leader): pre-existing, not introduced by the update; attribution in reports should say so.",
+  "No property checks the restored-leader noop (D1); a property such as 'up established self leader holds an entry of its own leader id' (out/witness/D1Witness.tla CanaryD1) could be promoted after review.",
+  "LeaderCompleteness/CommittedLogAgreement were not completed within the 180s cap on any config (no violation found, incomplete)."
+ ],
+ "tlc_runs": [
+  {
+   "tag": "base_D1Witness",
+   "spec": "out/witness+new/spec",
+   "module": "D1Witness",
+   "cfg": "D1Witness.cfg",
+   "extra_args": "-deadlock",
+   "result": "Invariant CanaryD1 violated",
+   "exit_code": 12,
+   "duration_s": 2.8,
+   "distinct_states": "85"
+  },
+  {
+   "tag": "base_MC",
+   "spec": "new/spec",
+   "module": "MC",
+   "cfg": "MC.cfg",
+   "extra_args": "",
+   "result": "no violation within 180s cap (incomplete)",
+   "exit_code": 124,
+   "duration_s": 180.2,
+   "distinct_states": "748,415"
+  },
+  {
+   "tag": "base_MC_hunt_transfer_learner",
+   "spec": "new/spec",
+   "module": "Update",
+   "cfg": "MC_hunt_transfer_learner.cfg",
+   "extra_args": "-deadlock",
+   "result": "Action property ElectOnlyByVoter violated",
+   "exit_code": 13,
+   "duration_s": 4.5,
+   "distinct_states": "284"
+  },
+  {
+   "tag": "base_MC_hunt_transfer_membership",
+   "spec": "new/spec",
+   "module": "Update",
+   "cfg": "MC_hunt_transfer_membership.cfg",
+   "extra_args": "-deadlock",
+   "result": "no violation within 180s cap (incomplete)",
+   "exit_code": 124,
+   "duration_s": 180.1,
+   "distinct_states": "534,806"
+  },
+  {
+   "tag": "base_MC_hunt_transfer_voter",
+   "spec": "new/spec",
+   "module": "Update",
+   "cfg": "MC_hunt_transfer_voter.cfg",
+   "extra_args": "-deadlock",
+   "result": "no violation within 180s cap (incomplete)",
+   "exit_code": 124,
+   "duration_s": 180.1,
+   "distinct_states": "525,104"
+  },
+  {
+   "tag": "base_Update_canary_AbsentElect",
+   "spec": "new/spec",
+   "module": "Update",
+   "cfg": "Update_canary_AbsentElect.cfg",
+   "extra_args": "",
+   "result": "no violation within 180s cap (incomplete)",
+   "exit_code": 124,
+   "duration_s": 180.4,
+   "distinct_states": "1,083,859"
+  },
+  {
+   "tag": "base_Update_canary_AbsentElect_witness",
+   "spec": "new/spec",
+   "module": "Update",
+   "cfg": "Update_canary_AbsentElect_witness.cfg",
+   "extra_args": "",
+   "result": "Invariant CanaryAbsentElect violated",
+   "exit_code": 12,
+   "duration_s": 68.1,
+   "distinct_states": "448365"
+  },
+  {
+   "tag": "base_Update_canary_CommitAfterTransfer",
+   "spec": "new/spec",
+   "module": "Update",
+   "cfg": "Update_canary_CommitAfterTransfer.cfg",
+   "extra_args": "",
+   "result": "no violation within 180s cap (incomplete)",
+   "exit_code": 124,
+   "duration_s": 180.3,
+   "distinct_states": "730,829"
+  },
+  {
+   "tag": "base_Update_canary_CommitAfterTransfer_witness",
+   "spec": "new/spec",
+   "module": "Update",
+   "cfg": "Update_canary_CommitAfterTransfer_witness.cfg",
+   "extra_args": "",
+   "result": "Invariant CanaryCommitAfterTransfer violated",
+   "exit_code": 12,
+   "duration_s": 6.5,
+   "distinct_states": "11582"
+  },
+  {
+   "tag": "base_Update_canary_LeaseDisabled",
+   "spec": "new/spec",
+   "module": "Update",
+   "cfg": "Update_canary_LeaseDisabled.cfg",
+   "extra_args": "",
+   "result": "Invariant CanaryLeaseDisabled violated",
+   "exit_code": 12,
+   "duration_s": 3.9,
+   "distinct_states": "71"
+  },
+  {
+   "tag": "base_Update_canary_NonVoterCandidate",
+   "spec": "new/spec",
+   "module": "Update",
+   "cfg": "Update_canary_NonVoterCandidate.cfg",
+   "extra_args": "",
+   "result": "Invariant CanaryNonVoterCandidate violated",
+   "exit_code": 12,
+   "duration_s": 4.6,
+   "distinct_states": "453"
+  },
+  {
+   "tag": "base_Update_canary_OldLeaderDeposed",
+   "spec": "new/spec",
+   "module": "Update",
+   "cfg": "Update_canary_OldLeaderDeposed.cfg",
+   "extra_args": "",
+   "result": "Invariant CanaryOldLeaderDeposed violated",
+   "exit_code": 12,
+   "duration_s": 7.0,
+   "distinct_states": "10576"
+  },
+  {
+   "tag": "base_Update_canary_OmittedApply",
+   "spec": "new/spec",
+   "module": "Update",
+   "cfg": "Update_canary_OmittedApply.cfg",
+   "extra_args": "",
+   "result": "Invariant CanaryOmittedApply violated",
+   "exit_code": 12,
+   "duration_s": 99.6,
+   "distinct_states": "458891"
+  },
+  {
+   "tag": "base_Update_canary_OmittedStale",
+   "spec": "new/spec",
+   "module": "Update",
+   "cfg": "Update_canary_OmittedStale.cfg",
+   "extra_args": "",
+   "result": "Invariant CanaryOmittedStale violated",
+   "exit_code": 12,
+   "duration_s": 7.7,
+   "distinct_states": "88"
+  },
+  {
+   "tag": "base_Update_canary_TransferElectedLeader",
+   "spec": "new/spec",
+   "module": "Update",
+   "cfg": "Update_canary_TransferElectedLeader.cfg",
+   "extra_args": "",
+   "result": "Invariant CanaryTransferElectedLeader violated",
+   "exit_code": 12,
+   "duration_s": 38.5,
+   "distinct_states": "308681"
+  },
+  {
+   "tag": "base_Update_canary_TransferGrant",
+   "spec": "new/spec",
+   "module": "Update",
+   "cfg": "Update_canary_TransferGrant.cfg",
+   "extra_args": "",
+   "result": "Invariant CanaryTransferGrant violated",
+   "exit_code": 12,
+   "duration_s": 6.6,
+   "distinct_states": "10928"
+  },
+  {
+   "tag": "base_Update_discharge",
+   "spec": "new/spec",
+   "module": "Update",
+   "cfg": "Update_discharge.cfg",
+   "extra_args": "",
+   "result": "no violation within 180s cap (incomplete)",
+   "exit_code": 124,
+   "duration_s": 180.2,
+   "distinct_states": "487,165"
+  },
+  {
+   "tag": "base_Update_focused",
+   "spec": "new/spec",
+   "module": "Update",
+   "cfg": "Update_focused.cfg",
+   "extra_args": "-deadlock",
+   "result": "Action property ElectOnlyByVoter violated",
+   "exit_code": 13,
+   "duration_s": 4.4,
+   "distinct_states": "343"
+  },
+  {
+   "tag": "base_Update_focused_residual",
+   "spec": "new/spec",
+   "module": "Update",
+   "cfg": "Update_focused_residual.cfg",
+   "extra_args": "-deadlock",
+   "result": "no violation within 180s cap (incomplete)",
+   "exit_code": 124,
+   "duration_s": 180.2,
+   "distinct_states": "592,664"
+  },
+  {
+   "tag": "base_Update_full_ElectedLeaderWasVoter",
+   "spec": "new/spec",
+   "module": "Update",
+   "cfg": "Update_full_ElectedLeaderWasVoter.cfg",
+   "extra_args": "",
+   "result": "no violation within 180s cap (incomplete)",
+   "exit_code": 124,
+   "duration_s": 180.2,
+   "distinct_states": "761,376"
+  },
+  {
+   "tag": "base_Update_full_LeaderVoteNotSuperseded",
+   "spec": "new/spec",
+   "module": "Update",
+   "cfg": "Update_full_LeaderVoteNotSuperseded.cfg",
+   "extra_args": "",
+   "result": "Invariant LeaderVoteNotSuperseded violated",
+   "exit_code": 12,
+   "duration_s": 5.4,
+   "distinct_states": "61"
+  },
+  {
+   "tag": "base_Update_full_NoCorePanic",
+   "spec": "new/spec",
+   "module": "Update",
+   "cfg": "Update_full_NoCorePanic.cfg",
+   "extra_args": "",
+   "result": "Invariant NoCorePanic violated",
+   "exit_code": 12,
+   "duration_s": 7.0,
+   "distinct_states": "4010"
+  },
+  {
+   "tag": "base_Update_full_residual",
+   "spec": "new/spec",
+   "module": "Update",
+   "cfg": "Update_full_residual.cfg",
+   "extra_args": "",
+   "result": "no violation within 180s cap (incomplete)",
+   "exit_code": 124,
+   "duration_s": 180.2,
+   "distinct_states": "633,707"
+  },
+  {
+   "tag": "base_Update_open_residual",
+   "spec": "new/spec",
+   "module": "Update",
+   "cfg": "Update_open_residual.cfg",
+   "extra_args": "",
+   "result": "no violation within 180s cap (incomplete)",
+   "exit_code": 124,
+   "duration_s": 180.3,
+   "distinct_states": "415,507"
+  },
+  {
+   "tag": "base_Update_preexisting_LeaderVoteNotSuperseded",
+   "spec": "new/spec",
+   "module": "Update",
+   "cfg": "Update_preexisting_LeaderVoteNotSuperseded.cfg",
+   "extra_args": "",
+   "result": "Invariant LeaderVoteNotSuperseded violated",
+   "exit_code": 12,
+   "duration_s": 4.6,
+   "distinct_states": "545"
+  },
+  {
+   "tag": "rep_MC",
+   "spec": "out/repaired-spec",
+   "module": "MC",
+   "cfg": "MC.cfg",
+   "extra_args": "",
+   "result": "no violation within 180s cap (incomplete)",
+   "exit_code": 124,
+   "duration_s": 180.3,
+   "distinct_states": "608,772"
+  },
+  {
+   "tag": "rep_Update_canary_AbsentElect_witness",
+   "spec": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update_canary_AbsentElect_witness.cfg",
+   "extra_args": "",
+   "result": "Invariant CanaryAbsentElect violated",
+   "exit_code": 12,
+   "duration_s": 103.0,
+   "distinct_states": "443222"
+  },
+  {
+   "tag": "rep_Update_canary_CommitAfterTransfer_witness",
+   "spec": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update_canary_CommitAfterTransfer_witness.cfg",
+   "extra_args": "",
+   "result": "Invariant CanaryCommitAfterTransfer violated",
+   "exit_code": 12,
+   "duration_s": 8.1,
+   "distinct_states": "13436"
+  },
+  {
+   "tag": "rep_Update_canary_LeaseDisabled",
+   "spec": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update_canary_LeaseDisabled.cfg",
+   "extra_args": "",
+   "result": "Invariant CanaryLeaseDisabled violated",
+   "exit_code": 12,
+   "duration_s": 4.2,
+   "distinct_states": "99"
+  },
+  {
+   "tag": "rep_Update_canary_NonVoterCandidate",
+   "spec": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update_canary_NonVoterCandidate.cfg",
+   "extra_args": "",
+   "result": "Invariant CanaryNonVoterCandidate violated",
+   "exit_code": 12,
+   "duration_s": 4.6,
+   "distinct_states": "439"
+  },
+  {
+   "tag": "rep_Update_canary_OldLeaderDeposed",
+   "spec": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update_canary_OldLeaderDeposed.cfg",
+   "extra_args": "",
+   "result": "Invariant CanaryOldLeaderDeposed violated",
+   "exit_code": 12,
+   "duration_s": 7.7,
+   "distinct_states": "12047"
+  },
+  {
+   "tag": "rep_Update_canary_OmittedStale",
+   "spec": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update_canary_OmittedStale.cfg",
+   "extra_args": "",
+   "result": "Invariant CanaryOmittedStale violated",
+   "exit_code": 12,
+   "duration_s": 4.3,
+   "distinct_states": "87"
+  },
+  {
+   "tag": "rep_Update_canary_TransferElectedLeader",
+   "spec": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update_canary_TransferElectedLeader.cfg",
+   "extra_args": "",
+   "result": "Invariant CanaryTransferElectedLeader violated",
+   "exit_code": 12,
+   "duration_s": 38.9,
+   "distinct_states": "280115"
+  },
+  {
+   "tag": "rep_Update_canary_TransferGrant",
+   "spec": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update_canary_TransferGrant.cfg",
+   "extra_args": "",
+   "result": "Invariant CanaryTransferGrant violated",
+   "exit_code": 12,
+   "duration_s": 7.8,
+   "distinct_states": "12242"
+  },
+  {
+   "tag": "rep_Update_discharge",
+   "spec": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update_discharge.cfg",
+   "extra_args": "",
+   "result": "no violation within 180s cap (incomplete)",
+   "exit_code": 124,
+   "duration_s": 180.2,
+   "distinct_states": "546,836"
+  },
+  {
+   "tag": "rep_Update_full_ElectedLeaderWasVoter",
+   "spec": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update_full_ElectedLeaderWasVoter.cfg",
+   "extra_args": "",
+   "result": "no violation within 180s cap (incomplete)",
+   "exit_code": 124,
+   "duration_s": 180.1,
+   "distinct_states": "630,959"
+  },
+  {
+   "tag": "rep_Update_full_LeaderVoteNotSuperseded",
+   "spec": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update_full_LeaderVoteNotSuperseded.cfg",
+   "extra_args": "",
+   "result": "Invariant LeaderVoteNotSuperseded violated",
+   "exit_code": 12,
+   "duration_s": 5.0,
+   "distinct_states": "61"
+  },
+  {
+   "tag": "rep_Update_full_NoCorePanic",
+   "spec": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update_full_NoCorePanic.cfg",
+   "extra_args": "",
+   "result": "Invariant NoCorePanic violated",
+   "exit_code": 12,
+   "duration_s": 6.3,
+   "distinct_states": "4746"
+  },
+  {
+   "tag": "rep_Update_full_residual",
+   "spec": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update_full_residual.cfg",
+   "extra_args": "",
+   "result": "no violation within 180s cap (incomplete)",
+   "exit_code": 124,
+   "duration_s": 180.1,
+   "distinct_states": "537,861"
+  },
+  {
+   "tag": "rep_Update_open_residual",
+   "spec": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update_open_residual.cfg",
+   "extra_args": "",
+   "result": "no violation within 180s cap (incomplete)",
+   "exit_code": 124,
+   "duration_s": 180.1,
+   "distinct_states": "423,755"
+  },
+  {
+   "tag": "rep_Update_preexisting_LeaderVoteNotSuperseded",
+   "spec": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update_preexisting_LeaderVoteNotSuperseded.cfg",
+   "extra_args": "",
+   "result": "Invariant LeaderVoteNotSuperseded violated",
+   "exit_code": 12,
+   "duration_s": 4.3,
+   "distinct_states": "581"
+  },
+  {
+   "tag": "repaired_D1Witness",
+   "spec": "out/witness+out/repaired-spec",
+   "module": "D1Witness",
+   "cfg": "D1Witness.cfg",
+   "extra_args": "-deadlock",
+   "result": "no error (complete)",
+   "exit_code": 0,
+   "duration_s": 2.2,
+   "distinct_states": "84"
+  }
+ ],
+ "tlc_superseded_attempts": [
+  {
+   "tag": "base_MC_hunt_transfer_{learner,voter,membership} (first attempt)",
+   "note": "run with module MC by mistake -> TLC config error rc=151 (properties live in Update); rerun with module Update",
+   "duration_s": 3.0
+  },
+  {
+   "tag": "base_Update_focused_residual (first attempt)",
+   "note": "no -deadlock: bounded inputs exhausted after Elect;Crash;Restart -> 'Deadlock reached' rc=11 (expected terminal state of the bounded focused spec); rerun with -deadlock",
+   "duration_s": 4.4
+  },
+  {
+   "tag": "base_Update_canary_* sequential loop",
+   "note": "tool-level 10-min timeout killed the loop during TransferElectedLeader; that canary was rerun (38.5s, violated)",
+   "duration_s": 600
+  }
+ ],
+ "tlc_command_template": "java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/<tag> -config <cfg> <Module> [-deadlock]  (wrapped in `timeout 180`, see scripts/tlc.sh)",
+ "cargo_runs": [
+  {
+   "cmd": "cd new/source && timeout 900 cargo test --offline -p tests --test client_api t14_transfer_leader -- --test-threads=2",
+   "result": "1 passed",
+   "duration_s": 37.8
+  },
+  {
+   "cmd": "cd new/source && timeout 900 cargo test --offline -p tests --test model_conformance -- --test-threads=2 --nocapture",
+   "result": "8 passed (debug); outputs in out/runs/cargo_model_conformance_debug.txt",
+   "duration_s": 11
+  },
+  {
+   "cmd": "cd new/source && timeout 900 cargo test --offline --release -p tests --test model_conformance p3 -- --test-threads=2 --nocapture",
+   "result": "p3,p3b passed (release; includes build)",
+   "duration_s": 43.2
+  },
+  {
+   "cmd": "cd new/source && timeout 900 cargo test --offline --release -p tests --test model_conformance p3c -- --test-threads=2 --nocapture",
+   "result": "passed (release)",
+   "duration_s": 40
+  },
+  {
+   "cmd": "cd new/source && timeout 900 cargo test --offline -p tests --test client_api --test elect -- --test-threads=2",
+   "result": "16+2 passed",
+   "duration_s": 17
+  },
+  {
+   "cmd": "(diagnostic) p2c control before vote-RPC isolation",
+   "result": "failed as designed-wrong: leader 0 never refreshes its own lease and granted by expiry; fixed by blocking votes to node 0",
+   "duration_s": 8.7
+  }
+ ],
+ "added_files": [
+  "new/source/tests/tests/model_conformance/main.rs (new test target; no existing source modified)",
+  "out/witness/D1Witness.tla, out/witness/D1Witness.cfg",
+  "scripts/tlc.sh, scripts/mkresults.py",
+  "new/source/target/ (cargo build output only)"
+ ],
+ "housekeeping": "TLC TTrace dump files written into new/spec and out/repaired-spec during runs were deleted; new/spec restored to its original 32 files; scripts/tlc.sh now uses scratch copies."
+}

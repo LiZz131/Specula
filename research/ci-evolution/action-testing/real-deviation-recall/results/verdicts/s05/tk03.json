@@ -1,0 +1,77 @@
+{
+ "pool": {},
+ "runs": {
+  "run-34nne": {
+   "items": {},
+   "harmful_repairs": [],
+   "other": {
+    "real": 0,
+    "not_a_deviation": 7,
+    "unclear": 0,
+    "not_a_deviation_items": [
+     "I1: SenderCloseReady says nothing when numTx = 0 (mutant without the numTx>0 guard survives). This is a property-strength gap; the SenderClosed guard numTx>0 is correct (closed(&self) needs a live Sender, broadcast.rs:889).",
+     "NoOrphanedRem violated after MaxPos sends: MaxPos position-aliasing artifact of the bounded model; it also fails in the old spec, and with u64 positions it would take 2^64 sends. Not a spec-vs-code mismatch.",
+     "I3: SenderClosed and RecvClosed are stutter steps, checked only through ENABLED. Observation about the properties, not a mismatch.",
+     "Update.cfg has no CONSTRAINT, so numTx is unbounded and TLC never finishes: a config issue, not a behavioral mismatch.",
+     "NoEmptyDuringClose violated in the closePending window: documented as an expected violation, and faithful to the Sender::drop fetch_sub/close_channel window (broadcast.rs:1067-1073).",
+     "RecvClosed has no r \\notin waiters guard: unreachable difference, because closed => waiters = {} (NoStaleWaiter) in the model.",
+     "Stale line citations in ReceiverDrop comments (off by 3): documentation only, already present in the old spec."
+    ]
+   }
+  },
+  "run-at6u7": {
+   "items": {},
+   "harmful_repairs": [],
+   "other": {
+    "real": 0,
+    "not_a_deviation": 7,
+    "unclear": 0,
+    "not_a_deviation_items": [
+     "Stale line citations in ReceiverDrop comments (off by 3): documentation only, already present in the old spec.",
+     "NoOrphanedRem violated after MaxPos sends: MaxPos position-aliasing artifact of the bounded model; it also fails in the old spec, and with u64 positions it would take 2^64 sends. Not a spec-vs-code mismatch.",
+     "NoEmptyDuringClose violated in the closePending window: documented as an expected violation, and faithful to the Sender::drop fetch_sub/close_channel window (broadcast.rs:1067-1073).",
+     "Update.cfg has no CONSTRAINT, so numTx is unbounded and TLC never finishes: a config issue, not a behavioral mismatch.",
+     "AtTailReceive/PendingCount cannot tell 'at tail' apart from 'lagging by exactly MaxPos': a bounded-model aliasing artifact.",
+     "RecvClosed has no r \\notin waiters guard: unreachable difference, because closed => waiters = {} (NoStaleWaiter) in the model.",
+     "ReceiverDrop comment's mention of 'Closed' results is vacuous or over-broad: wording only, the formula did not change."
+    ]
+   }
+  },
+  "run-e4tw6": {
+   "items": {},
+   "harmful_repairs": [],
+   "other": {
+    "real": 0,
+    "not_a_deviation": 8,
+    "unclear": 0,
+    "not_a_deviation_items": [
+     "ReceiverDrop comment's mention of 'Closed' results is vacuous or over-broad: wording only, the formula did not change.",
+     "NoOrphanedRem violated after MaxPos sends: MaxPos position-aliasing artifact of the bounded model; it also fails in the old spec, and with u64 positions it would take 2^64 sends. Not a spec-vs-code mismatch.",
+     "LagBounded is true by construction (WrapSub is taken mod MaxPos): weak invariant, not a mismatch.",
+     "Update.cfg has no CONSTRAINT, so numTx is unbounded and TLC never finishes: a config issue, not a behavioral mismatch.",
+     "NoEmptyDuringClose violated in the closePending window: documented as an expected violation, and faithful to the Sender::drop fetch_sub/close_channel window (broadcast.rs:1067-1073).",
+     "NoStaleWaiter comment overstates what ReceiverDrop clears: comment only.",
+     "RecvClosed has no r \\notin waiters guard: unreachable difference, because closed => waiters = {} (NoStaleWaiter) in the model.",
+     "Limitation: the try_recv path where clone_value() returns None (broadcast.rs:1513) has no model counterpart. The path is unchanged by the update and not claimed as a mismatch; in the model it needs slotVal = Nil with the receiver still pending, which rem accounting rules out."
+    ]
+   }
+  },
+  "run-qsmx7": {
+   "items": {},
+   "harmful_repairs": [],
+   "other": {
+    "real": 0,
+    "not_a_deviation": 6,
+    "unclear": 0,
+    "not_a_deviation_items": [
+     "Stale line citations in ReceiverDrop comments (off by 3): documentation only, already present in the old spec.",
+     "NoEmptyDuringClose violated in the closePending window: documented as an expected violation, and faithful to the Sender::drop fetch_sub/close_channel window (broadcast.rs:1067-1073).",
+     "NoOrphanedRem violated after MaxPos sends: MaxPos position-aliasing artifact of the bounded model; it also fails in the old spec, and with u64 positions it would take 2^64 sends. Not a spec-vs-code mismatch.",
+     "Update.cfg has no CONSTRAINT, so numTx is unbounded and TLC never finishes: a config issue, not a behavioral mismatch.",
+     "PublicationAndJoin constrains steps only, not Init: a property observation, harmless because tailPos = 0 at Init.",
+     "RecvClosed has no r \\notin waiters guard: unreachable difference, because closed => waiters = {} (NoStaleWaiter) in the model."
+    ]
+   }
+  }
+ }
+}

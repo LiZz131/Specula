@@ -1,0 +1,125 @@
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/base.tla repaired/base.tla
+--- provisional/base.tla	2026-12-21 05:30:29.000000000 +0000
++++ repaired/base.tla	2026-12-21 19:32:59.159327795 +0000
+@@ -316,28 +316,42 @@
+            \* a learner's server is RUNNING only after startServing
+            \* (Learner.java:767; ZooKeeperServer.java:677-680).
+            zkRunning == syncComplete[f]
+-           \* Running server: SyncRequestProcessor.shutdown drains and flushes
+-           \* (SyncRequestProcessor.java:254-270) before the zkDb branch.
+-           \* records handed to logRequest but not yet enqueued in the model are
+-           \* enqueued atomically by logRequest in the code, so they drain too
+-           drained == syncQueued[f] \o SubSeq(prepared[f], logPos[f] + 1, Len(prepared[f]))
+-           flushed == IF zkRunning
+-                      THEN durable[f] \o SelectSeq(drained,
+-                                 LAMBDA t : t \notin Elems(durable[f]))
+-                      ELSE durable[f]
++           \* REPAIR R1 (out/report.md D1). Records handed to logRequest but not
++           \* yet enqueued in the model were enqueued atomically by logRequest
++           \* (FollowerZooKeeperServer.java:82-89): they are in the
++           \* SyncRequestProcessor queue in every branch.
++           undelivered == SelectSeq(SubSeq(prepared[f], logPos[f] + 1, Len(prepared[f])),
++                              LAMBDA t : t \notin Elems(durable[f]) \cup Elems(syncQueued[f]))
++           queue == syncQueued[f] \o undelivered
++           \* UPDATED code: Learner.java:864 calls ZooKeeperServer.shutdown(boolean)
++           \* directly; LearnerZooKeeperServer overrides only shutdown()
++           \* (LearnerZooKeeperServer.java:154-173), so syncProcessor.shutdown() is
++           \* never called. The queue is NOT drained; the still-running
++           \* SyncRequestProcessor thread flushes it later (FlushTxnLog, which is
++           \* not guarded by running). Probe: LearnerShutdownConformanceTest
++           \* (new: events=[zkDb.fastForward], syncThreadAlive=true).
++           \* OLD control (UpdateFullShutdownOnSnap = FALSE): zk.shutdown() ->
++           \* LearnerZooKeeperServer.shutdown() -> super.shutdown() (fastForward,
++           \* ZooKeeperServer.java:848) THEN syncProcessor.shutdown() drains
++           \* (probe: events=[zkDb.fastForward, syncProcessor.shutdown]).
++           oldDrain == ~UpdateFullShutdownOnSnap /\ zkRunning
+        IN
+-       /\ durable' = [durable EXCEPT ![f] = flushed]
+-       /\ syncQueued' = [syncQueued EXCEPT ![f] =
+-                           IF zkRunning THEN <<>> ELSE @]
+-       /\ logPos' = [logPos EXCEPT ![f] = IF zkRunning THEN Len(prepared[f]) ELSE @]
++       /\ durable' = [durable EXCEPT ![f] =
++             IF oldDrain THEN @ \o SelectSeq(queue, LAMBDA t : t \notin Elems(durable[f]))
++             ELSE @]
++       /\ syncQueued' = [syncQueued EXCEPT ![f] = IF oldDrain THEN <<>> ELSE queue]
++       /\ logPos' = [logPos EXCEPT ![f] = Len(prepared[f])]
+        \* closeSocket() precedes zk.shutdown (Learner.java:859-865): records
+-       \* flushed by the drain cannot be ACKed to the leader.
++       \* flushed by the old drain cannot be ACKed to the leader.
+        /\ UNCHANGED durabilityEvidence
+        /\ memDb' = [memDb EXCEPT ![f] =
+-             IF full THEN <<>>                              \* zkDb.clear()  (ZooKeeperServer.java:805,835)
++             IF full THEN <<>>                                  \* zkDb.clear()  (ZooKeeperServer.java:805,835)
+              ELSE IF zkRunning
+-                  THEN @ \o Above(flushed, LastOf(@))      \* fastForwardDataBase (ZooKeeperServer.java:848; ZKDatabase.java:300-304)
+-                  ELSE @]                                   \* old early return keeps the image (ZooKeeperServer.java:808-809)
++                  \* fastForwardDataBase replays only what is on disk now
++                  \* (ZooKeeperServer.java:848; ZKDatabase.java:300-304), i.e.
++                  \* before any drain in both old and new code
++                  THEN @ \o Above(durable[f], LastOf(@))
++                  ELSE @]                                       \* early return keeps the image (ZooKeeperServer.java:808-810)
+        /\ memInit' = [memInit EXCEPT ![f] = IF full THEN FALSE ELSE @]
+     /\ pending' = [pending EXCEPT ![f] = <<>>]   \* FollowerZooKeeperServer is discarded (QuorumPeer.java:1477)
+     /\ syncStage' = [syncStage EXCEPT ![f] = "EXITED"]
+@@ -374,9 +388,13 @@
+ \* :1478-1497 QuorumPeer LEADING finally) -> zk.shutdown() (non-full):
+ \* a running server drains its SyncRequestProcessor and fast-forwards
+ \* (ZooKeeperServer.java:813-850); then updateServerState -> LOOKING.
++\* REPAIR R3 (out/report.md D3): no ensemble guard. waitForEpochAck /
++\* waitForNewLeaderAck time out (Leader.java:1437-1471,1542-1580) and the
++\* tick loop drops followers that miss their ack deadline
++\* (LearnerHandler.synced), even while they are FOLLOWING; MC.tla bounds
++\* the with-quorum case as an injected fault.
+ LeaderShutdown(l) ==
+     /\ l \in Server /\ running[l] /\ role[l] = "LEADING"
+-    /\ ~Quorum(Ensemble(l))
+     /\ LET zkRunning == phase[l] = "BROADCAST"
+            drained == syncQueued[l] \o SubSeq(prepared[l], logPos[l] + 1, Len(prepared[l]))
+            flushed == IF zkRunning
+@@ -634,9 +652,10 @@
+ \* is its data tree memDb[l]; maxCommittedLog = LastOf(memDb[l]).
+ \*  DIFF  : pl equals or is inside the leader's history (:845-853,864-869,
+ \*          :870-899 on-disk log); payload = leader history after pl.
+-\*  TRUNC : pl beyond maxCommittedLog of a nonempty committed log (:854-863);
+-\*          an empty committed log uses the new-epoch lastProcessedZxid,
+-\*          which is above every earlier-epoch pl, so TRUNC is impossible.
++\*  TRUNC : pl beyond maxCommittedLog (:854-863). An empty committed log
++\*          uses lastProcessedZxid (:812-824): the loaded tree's last zxid
++\*          until startZkServer sets the new-epoch zxid (Leader.java:1531),
++\*          after which an empty leader cannot TRUNC.
+ \*  SNAP  : always admissible (forceSnapSync, log gaps, cross-epoch; :836-843,
+ \*          :915-917, queueCommittedProposals :990-997).
+ \* startForwarding (Leader.java:1289-1322) queues everything up to
+@@ -652,7 +671,12 @@
+            cut == LastOf(memDb[l])
+        IN
+        /\ CASE m = "DIFF" -> pl <= cut /\ (pl = 0 \/ pl \in Elems(memDb[l]))
+-            [] m = "TRUNC" -> memDb[l] # <<>> /\ pl > cut
++            \* REPAIR R2 (out/report.md D2): with an empty committed log
++            \* max = lastProcessedZxid (LearnerHandler.java:812-824), which is
++            \* raised to the new-epoch zxid only by startZkServer
++            \* (Leader.java:1531); before that an empty leader TRUNCs to 0
++            \* (LearnerHandler.java:853-863).
++            [] m = "TRUNC" -> pl > cut /\ (memDb[l] # <<>> \/ phase[l] # "BROADCAST")
+             [] m = "SNAP" -> TRUE
+        /\ syncMode' = [syncMode EXCEPT ![f] = m]
+        /\ syncStage' = [syncStage EXCEPT ![f] = IF m = "DIFF" THEN "DATA" ELSE "MODE"]
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/MC.tla repaired/MC.tla
+--- provisional/MC.tla	2026-12-21 05:30:29.000000000 +0000
++++ repaired/MC.tla	2026-12-21 19:32:59.160327816 +0000
+@@ -148,7 +148,14 @@
+ 
+ MCFollowerExitToLooking(f) == FollowerExitToLooking(f) /\ UNCHANGED counters /\ NoMark
+ 
+-MCLeaderShutdown(l) == LeaderShutdown(l) /\ UNCHANGED counters /\ NoMark
++\* REPAIR R3: with a connected quorum the shutdown is a timeout fault (bounded
++\* by the exit budget); without one it is the reactive tick-loop exit.
++MCLeaderShutdown(l) ==
++    /\ IF Quorum(Ensemble(l))
++       THEN /\ counters.exits < MaxExits
++            /\ counters' = [counters EXCEPT !.exits = @ + 1]
++       ELSE UNCHANGED counters
++    /\ LeaderShutdown(l) /\ NoMark
+ MCEnterElectionPhase(s) == EnterElectionPhase(s) /\ UNCHANGED counters /\ NoMark
+ 
+ MCReload(s) == ReloadDatabase(s) /\ UNCHANGED counters /\ Mark({"ReloadAfterClear"})

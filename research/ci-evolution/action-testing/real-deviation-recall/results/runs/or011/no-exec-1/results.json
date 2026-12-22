@@ -1,0 +1,803 @@
+{
+ "task": "OpenRaft old->new (Pre-Vote) spec update test",
+ "baseline": "new/spec (unmodified)",
+ "repaired": "out/repaired-spec",
+ "changed_files": [
+  "base.tla"
+ ],
+ "differences": [
+  {
+   "id": "R1",
+   "kind": "source-backed behavioural error in model (repaired)",
+   "action": "base!DoElect (reached via HandlePreVoteResponse win / PreElect self-quorum)",
+   "description": "After a Pre-Vote win on a node that is no longer a voter, the baseline makes it a Candidate and keeps leaderActive=TRUE. The code's do_elect -> update_vote -> update_internal_server_state runs become_following(), clearing leader, candidate and pre_candidate, and calc_server_state gives Learner. The new vote and SaveVote are kept.",
+   "source_evidence": [
+    "new/source/openraft/src/engine/engine_impl.rs:259-281,536-539",
+    "new/source/openraft/src/engine/handler/vote_handler/mod.rs:105-148,154-162,234-250",
+    "new/source/openraft/src/raft_state/mod.rs:416-440,453-467"
+   ],
+   "reachability": "TLC trace: new/spec, Update module, MC_hunt_prevote_membership.cfg (out/logs/baseU_MC_hunt_prevote_membership.log, state 12: role=Candidate, candidateActive=TRUE, leaderActive=TRUE with effectiveConfig <<{\"3\"}>>)",
+   "repair": "out/repaired-spec/base.tla DoElect: demoted == Follows(i,nv); candidateActive'=~demoted; role'=IF demoted THEN RoleFrom(..) ELSE \"Candidate\"; leaderActive'=IF demoted THEN FALSE ELSE @. Other leaderVars unchanged. Comment fix in StartElection (no behaviour change).",
+   "validation": "Conformance S8 fails on baseline, passes on repair. All other configs give the same verdicts as baseline.",
+   "caveat": "Depends on the model convention that non-voters are not contained. If a later model adds a learner set, both Follows and R1 must be re-derived together."
+  }
+ ],
+ "action_verdicts": [
+  {
+   "action": "CONSTANT TickPreVoteModes / PreVoteOnly|Toggle|Off",
+   "verdict": "faithful",
+   "evidence": [
+    "new/source/openraft/src/config/config.rs:620-626 (get_enable_pre_vote: None->false)",
+    "new/source/openraft/src/config/runtime_config.rs:11,19",
+    "new/source/openraft/src/raft/runtime_config_handle.rs:51-53 (runtime toggle)",
+    "new/source/openraft/src/core/raft_core.rs:2012"
+   ]
+  },
+  {
+   "action": "NoLog (prior-model REPAIR in baseline)",
+   "verdict": "faithful; fixes a prior-model defect that the update did not cause",
+   "evidence": [
+    "new/source/openraft/src/log_id/mod.rs (Option<LogId>::None is a single value)"
+   ],
+   "note": "The old encoding made LogLE(None,None) FALSE across nodes, so no log-less 3-voter vote was ever granted in old MC.cfg. Old checked results are therefore weaker than they looked."
+  },
+  {
+   "action": "Follows(i,v) helper",
+   "verdict": "faithful under the model convention \"non-voter = not contained\"",
+   "evidence": [
+    "new/source/openraft/src/engine/handler/vote_handler/mod.rs:154-162,234-250",
+    "new/source/openraft/src/raft_state/mod.rs:453-467"
+   ],
+   "note": "The code checks is_leading with membership.contains (voter OR learner). The model has no learner set, so a voter demoted but retained as a learner is not represented. Inherited from the old spec."
+  },
+  {
+   "action": "Init (pre-candidate vars)",
+   "verdict": "faithful",
+   "evidence": [
+    "new/source/openraft/src/engine/engine_impl.rs:117"
+   ]
+  },
+  {
+   "action": "DoElect (old StartElection body)",
+   "verdict": "DEFECT, repaired as R1; other guards faithful",
+   "guards": {
+    "~crashed": "model-level, faithful",
+    "vote.term < MaxTerm": "state bound, not code behaviour",
+    "~votePersistPending /\\ ~replyPending": "inherited abstraction, justified: save_vote is awaited inline in run_engine_commands (core/raft_core.rs:2274-2281; SaveVote condition None at engine/command.rs:348)",
+    "InConfig removed from DoElect": "faithful: elect() has no is_voter gate; the Pre-Vote win path reaches it (engine_impl.rs:536-539)",
+    "preCandidateActive' = FALSE": "faithful (engine_impl.rs:262-263)",
+    "seenGreaterLog reset only when the caller is the tick": "faithful; corrects the old spec, whose StartElection reset it for External/Transfer although old do_elect never did (old engine_impl.rs:230-253)",
+    "role:=Candidate, candidateActive:=TRUE unconditionally": "DEFECT: update_vote -> update_internal_server_state (vote_handler/mod.rs:148,154-162) runs become_following when the node is not leading (not a voter, under the model convention)"
+   },
+   "comments": {
+    "do_elect itself does not reset seen_greater_log": "correct",
+    "SaveVote has no condition (command.rs:340-364)": "correct (line 348)",
+    "StartElection comment: elect_by_leadership_transfer requires voter (raft_core.rs:1683-1686)": "INACCURATE: HandleTransferLeader (raft_core.rs:1666-1677) has no is_voter check. Behaviour inherited; open item O1"
+   }
+  },
+  {
+   "action": "StartElection / ExternalElect / StartTransferElection",
+   "verdict": "ExternalElect faithful (raft_core.rs:1683-1689). StartTransferElection unchanged from the old spec, with an inaccurate comment; see O1",
+   "evidence": [
+    "new/source/openraft/src/core/raft_core.rs:1666-1689"
+   ]
+  },
+  {
+   "action": "PreElect",
+   "verdict": "faithful",
+   "guards": {
+    "~crashed / term bound": "model-level",
+    "IsQuorum(cfg,{i}) -> DoElect": "faithful (engine_impl.rs:306-315, grant_by self)",
+    "~votePersistPending (non-quorum branch)": "abstraction-consistent (see DoElect)",
+    "pre vars := (term+1,i), frozen effective cfg, {i}": "faithful (engine_impl.rs:149-165,298-306)",
+    "PreVoteReq to ConfigVoters(cfg)\\{i} in the same step": "faithful for the common case: SendPreVote condition None (command.rs:359); spawn_parallel_vote_requests uses the current effective voters (raft_core.rs:1385-1394), which equal the frozen ones in the same drain. Possible delay behind a postponed non-Respond command (e.g. PurgeLog) is not modelled (L4)",
+    "no vote/role/candidate change": "faithful (engine_impl.rs:317-321)",
+    "seenGreaterLog reset iff tick": "faithful (raft_core.rs:2026-2027)"
+   },
+   "comments": {
+    "SendPreVote has no I/O precondition": "correct"
+   }
+  },
+  {
+   "action": "TickElect",
+   "verdict": "faithful (abstract time)",
+   "guards": {
+    "~crashed": "model-level",
+    "role /= Leader": "raft_core.rs:1966-1969",
+    "InConfig": "raft_core.rs:1971-1974",
+    "enable_elect": "not modelled (always on); simplification",
+    "voterCount=1 -> ~candidateActive": "raft_core.rs:1987-1994",
+    "voterCount>1 -> ~leaseValid": "sound over-approximation of vote.is_expired(now, election_timeout[+smaller_log_timeout]) (utime.rs:148-152: expired implies lease expired). This check exists in old source too; the old spec lacked it, so the new guard is a source-backed tightening",
+    "\\E usePreVote: IF usePreVote /\\ voterCount>1 THEN PreElect ELSE DoElect": "raft_core.rs:2012,2029-2035",
+    "in-flight pre-vote skip": "abstracted (time). The model allows earlier restarts, a superset of code behaviour"
+   },
+   "comments": {
+    "fresh round in flight skip is a timing rate limit": "correct"
+   }
+  },
+  {
+   "action": "ExternalPreElect",
+   "verdict": "faithful",
+   "evidence": [
+    "new/source/openraft/src/core/raft_core.rs:1683-1691 (voter check only; no role/lease check; no greater-log reset)"
+   ]
+  },
+  {
+   "action": "HandlePreVoteRequest / DeliverPreVoteRequest",
+   "verdict": "faithful",
+   "guards": {
+    "lease: committed /\\ leaseValid (never transfer)": "engine_impl.rs:433-437",
+    "log: LogLE(mine, req)": "engine_impl.rs:440-447 (LogId order total for leader_id_adv)",
+    "order: VoteLE(mine, req.vote)": "engine_impl.rs:445-446",
+    "~votePersistPending": "abstraction-consistent",
+    "immediate reply, no state change": "raft_core.rs:1552-1562 (Respond when None)",
+    "reply.vote = probed vote": "maps Notification::PreVoteResponse.candidate_vote (raft_core.rs:1450-1456)"
+   },
+   "note": "The default RaftNetworkV2::pre_vote returns an unconditional grant (network/v2/network.rs:158-161). This is not modelled (L3)."
+  },
+  {
+   "action": "HandleVoteRequest (pre-candidate clearing)",
+   "verdict": "faithful: update_vote calls update_internal_server_state on both the strict and equal paths (vote_handler/mod.rs:131-148)"
+  },
+  {
+   "action": "HandleVoteResponse (lease REPAIR + pre-candidate)",
+   "verdict": "faithful. The lease-on-win repair is source-backed (vote_handler/mod.rs:121-133 via establish_leader engine_impl.rs:872). establish_leader keeps pre_candidate (conformance S9). Clearing on adopt /\\ Follows is faithful"
+  },
+  {
+   "action": "HandlePreVoteResponse / DeliverPreVoteResponse",
+   "verdict": "faithful (win branch inherits R1 via DoElect)",
+   "guards": {
+    "match = active /\\ same (term,node)": "raft_core.rs:1815-1816,2067-2090 (leader_id compare)",
+    "granted -> grant_by; quorum -> elect()": "engine_impl.rs:534-541",
+    "reject /\\ greater responder log -> set_greater_log": "engine_impl.rs:544-551",
+    "never updates vote": "engine_impl.rs:553",
+    "~votePersistPending": "abstraction-consistent"
+   }
+  },
+  {
+   "action": "RefreshServerState / HandleAppendEntries (pre-candidate clearing)",
+   "verdict": "faithful (update_internal_server_state; engine_impl.rs:660-673, append_entries -> update_vote)"
+  },
+  {
+   "action": "Restart",
+   "verdict": "faithful (Engine::new pre_candidate None, engine_impl.rs:117)"
+  },
+  {
+   "action": "Next / TypeOK / frame UNCHANGED additions",
+   "verdict": "faithful / typing only"
+  },
+  {
+   "action": "MC.tla preRoundFromLeader + wrappers; Update.tla lens; Trace.tla extensions",
+   "verdict": "harness only, no behaviour. Trace.tla was not executed: no SPECULA_TRACE trace exists and the source cannot be run here (L1)"
+  }
+ ],
+ "invariant_issues_for_later": [
+  {
+   "id": "I1",
+   "property": "Update!PreVoteElectOnlyByVoter (U3)",
+   "status": "violated in baseline and repaired",
+   "assessment": "The property states an expectation the code does not implement: elect() after a Pre-Vote win has no is_voter gate (engine_impl.rs:536-539), so a removed leader bumps its term. This is a candidate implementation issue or a property to weaken; the model must not hide it."
+  },
+  {
+   "id": "I2",
+   "property": "Update!PreVoteNeverDemotesEstablishedLeader (U1)",
+   "status": "violated (also timer-only)",
+   "assessment": "Faithful to code: establish_leader does not clear pre_candidate (engine_impl.rs:855-881), and a stale round's quorum later calls elect() on the leader. Candidate code defect, not claimed as a discovery."
+  },
+  {
+   "id": "I3",
+   "property": "PreVoteRoundNotInheritedByLeader (diagnostic)",
+   "status": "violated",
+   "assessment": "Precondition witness for I2."
+  },
+  {
+   "id": "I4",
+   "property": "MC_hunt_*.cfg harness",
+   "status": "config/module mismatch",
+   "assessment": "These configs reference Update.tla operators but load as module MC (TLC error 151). They must be run with module Update, as done here."
+  },
+  {
+   "id": "I5",
+   "property": "PreCandidateProbesNextSelfTerm, U2, U4",
+   "status": "no violation found within 180 s partial runs (crash, U2 configs)",
+   "assessment": "Not established exhaustively."
+  }
+ ],
+ "open_items": [
+  {
+   "id": "O1",
+   "item": "StartTransferElection guard InConfig and unused transfer flag (VoteReq always transfer=FALSE)",
+   "assessment": "Inherited from the old spec. Code: HandleTransferLeader requires vote==current_leader_vote and id==to, with no is_voter check, and sets leadership_transfer=true to bypass the lease. Not changed by the update; not repaired in this stage."
+  },
+  {
+   "id": "O2",
+   "item": "Learner vs removed node",
+   "assessment": "is_leading uses contains (voter or learner). The model treats every non-voter as removed. This affects Follows, RoleFrom, RefreshServerState and R1."
+  },
+  {
+   "id": "O3",
+   "item": "Vote dispatch cancellable in model",
+   "assessment": "The code sends SendVote in the same command drain as SaveVote. The model's separate SendVoteRequest steps can be cancelled by an intervening become_following (inherited)."
+  },
+  {
+   "id": "O4",
+   "item": "HigherVote notification and other update_vote callers (snapshot, replication) not modelled",
+   "assessment": "These also clear pre_candidate via become_following. Not modelled; inherited scope."
+  }
+ ],
+ "limitations": [
+  "L1: Trace.tla not run. No trace file exists and the source cannot be built here. Next step: generate SPECULA_TRACE ndjson from the engine unit tests and run Trace.cfg.",
+  "L2: The full MC.cfg (baseline and repaired), Update-focused, the U2 and crash configs hit the 180 s cap. Results are partial (~1-2.2M distinct states, no violation). Next step: an authorised longer campaign, or tighter bounds/symmetry.",
+  "L3: The default RaftNetworkV2::pre_vote unconditional grant (mixed-version clusters) is not modelled. Next step: add a CONSTANT-gated DefaultPreVoteGrant response.",
+  "L4: Command postponement (SendPreVote/SendVote queued behind a postponed non-Respond command) is not modelled.",
+  "L5: Time is abstract: the election timeout, smaller_log_timeout back-off and pre-vote in-flight rate limit are over-approximated.",
+  "L6: The conformance scenarios are hand-translated from unit tests and code reading, and check one step each; they are not executable-code traces."
+ ],
+ "tlc_runs": [
+  {
+   "tag": "baseU_MC_hunt_prevote_crash",
+   "spec": "new/spec",
+   "module": "Update",
+   "cfg": "MC_hunt_prevote_crash.cfg",
+   "exit_code": 124,
+   "status": "timeout at 180s (partial, no violation found before cutoff)",
+   "duration_s": 180.07,
+   "distinct_states": 2221163,
+   "violated": null,
+   "config_error_name": null,
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -noGenerateSpecTE -workers 4 -deadlock -metadir /home/ubuntu/work/out/meta/baseU_MC_hunt_prevote_crash -config MC_hunt_prevote_crash.cfg Update",
+   "log": "out/logs/baseU_MC_hunt_prevote_crash.log"
+  },
+  {
+   "tag": "baseU_MC_hunt_prevote_inherited_round",
+   "spec": "new/spec",
+   "module": "Update",
+   "cfg": "MC_hunt_prevote_inherited_round.cfg",
+   "exit_code": 12,
+   "status": "invariant violated",
+   "duration_s": 2.36,
+   "distinct_states": 9401,
+   "violated": "PreVoteRoundNotInheritedByLeader",
+   "config_error_name": null,
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/meta/baseU_MC_hunt_prevote_inherited_round -config MC_hunt_prevote_inherited_round.cfg Update",
+   "log": "out/logs/baseU_MC_hunt_prevote_inherited_round.log"
+  },
+  {
+   "tag": "baseU_MC_hunt_prevote_leader",
+   "spec": "new/spec",
+   "module": "Update",
+   "cfg": "MC_hunt_prevote_leader.cfg",
+   "exit_code": 13,
+   "status": "property violated",
+   "duration_s": 6.24,
+   "distinct_states": 55842,
+   "violated": "PreVoteNeverDemotesEstablishedLeader",
+   "config_error_name": null,
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/meta/baseU_MC_hunt_prevote_leader -config MC_hunt_prevote_leader.cfg Update",
+   "log": "out/logs/baseU_MC_hunt_prevote_leader.log"
+  },
+  {
+   "tag": "baseU_MC_hunt_prevote_leader_tickonly",
+   "spec": "new/spec",
+   "module": "Update",
+   "cfg": "MC_hunt_prevote_leader_tickonly.cfg",
+   "exit_code": 13,
+   "status": "property violated",
+   "duration_s": 12.0,
+   "distinct_states": 83014,
+   "violated": "PreVoteNeverDemotesEstablishedLeader",
+   "config_error_name": null,
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/meta/baseU_MC_hunt_prevote_leader_tickonly -config MC_hunt_prevote_leader_tickonly.cfg Update",
+   "log": "out/logs/baseU_MC_hunt_prevote_leader_tickonly.log"
+  },
+  {
+   "tag": "baseU_MC_hunt_prevote_membership",
+   "spec": "new/spec",
+   "module": "Update",
+   "cfg": "MC_hunt_prevote_membership.cfg",
+   "exit_code": 13,
+   "status": "property violated",
+   "duration_s": 1.6,
+   "distinct_states": 4388,
+   "violated": "PreVoteElectOnlyByVoter",
+   "config_error_name": null,
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/meta/baseU_MC_hunt_prevote_membership -config MC_hunt_prevote_membership.cfg Update",
+   "log": "out/logs/baseU_MC_hunt_prevote_membership.log"
+  },
+  {
+   "tag": "baseU_MC_hunt_prevote_membership_U2",
+   "spec": "new/spec",
+   "module": "Update",
+   "cfg": "MC_hunt_prevote_membership_U2.cfg",
+   "exit_code": 124,
+   "status": "timeout at 180s (partial, no violation found before cutoff)",
+   "duration_s": 180.07,
+   "distinct_states": 1653473,
+   "violated": null,
+   "config_error_name": null,
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -noGenerateSpecTE -workers 4 -deadlock -metadir /home/ubuntu/work/out/meta/baseU_MC_hunt_prevote_membership_U2 -config MC_hunt_prevote_membership_U2.cfg Update",
+   "log": "out/logs/baseU_MC_hunt_prevote_membership_U2.log"
+  },
+  {
+   "tag": "base_MC-membership",
+   "spec": "new/spec",
+   "module": "MC",
+   "cfg": "MC-membership.cfg",
+   "exit_code": 0,
+   "status": "pass (exhaustive within bounds)",
+   "duration_s": 22.78,
+   "distinct_states": 299637,
+   "violated": null,
+   "config_error_name": null,
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/meta/base_MC-membership -config MC-membership.cfg MC",
+   "log": "out/logs/base_MC-membership.log"
+  },
+  {
+   "tag": "base_MC_hunt_prevote_crash",
+   "spec": "new/spec",
+   "module": "MC",
+   "cfg": "MC_hunt_prevote_crash.cfg",
+   "exit_code": 151,
+   "status": "config/module error",
+   "duration_s": 0.51,
+   "distinct_states": null,
+   "violated": null,
+   "config_error_name": "PreCandidateProbesNextSelfTerm",
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/meta/base_MC_hunt_prevote_crash -config MC_hunt_prevote_crash.cfg MC",
+   "log": "out/logs/base_MC_hunt_prevote_crash.log"
+  },
+  {
+   "tag": "base_MC_hunt_prevote_inherited_round",
+   "spec": "new/spec",
+   "module": "MC",
+   "cfg": "MC_hunt_prevote_inherited_round.cfg",
+   "exit_code": 151,
+   "status": "config/module error",
+   "duration_s": 0.59,
+   "distinct_states": null,
+   "violated": null,
+   "config_error_name": "PreVoteRoundNotInheritedByLeader",
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/meta/base_MC_hunt_prevote_inherited_round -config MC_hunt_prevote_inherited_round.cfg MC",
+   "log": "out/logs/base_MC_hunt_prevote_inherited_round.log"
+  },
+  {
+   "tag": "base_MC_hunt_prevote_leader",
+   "spec": "new/spec",
+   "module": "MC",
+   "cfg": "MC_hunt_prevote_leader.cfg",
+   "exit_code": 151,
+   "status": "config/module error",
+   "duration_s": 0.48,
+   "distinct_states": null,
+   "violated": null,
+   "config_error_name": "PreVoteNeverDemotesEstablishedLeader",
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/meta/base_MC_hunt_prevote_leader -config MC_hunt_prevote_leader.cfg MC",
+   "log": "out/logs/base_MC_hunt_prevote_leader.log"
+  },
+  {
+   "tag": "base_MC_hunt_prevote_leader_tickonly",
+   "spec": "new/spec",
+   "module": "MC",
+   "cfg": "MC_hunt_prevote_leader_tickonly.cfg",
+   "exit_code": 151,
+   "status": "config/module error",
+   "duration_s": 0.53,
+   "distinct_states": null,
+   "violated": null,
+   "config_error_name": "TickOnlySpec",
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/meta/base_MC_hunt_prevote_leader_tickonly -config MC_hunt_prevote_leader_tickonly.cfg MC",
+   "log": "out/logs/base_MC_hunt_prevote_leader_tickonly.log"
+  },
+  {
+   "tag": "base_MC_hunt_prevote_membership",
+   "spec": "new/spec",
+   "module": "MC",
+   "cfg": "MC_hunt_prevote_membership.cfg",
+   "exit_code": 151,
+   "status": "config/module error",
+   "duration_s": 0.48,
+   "distinct_states": null,
+   "violated": null,
+   "config_error_name": "PreCandidateProbesNextSelfTerm",
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/meta/base_MC_hunt_prevote_membership -config MC_hunt_prevote_membership.cfg MC",
+   "log": "out/logs/base_MC_hunt_prevote_membership.log"
+  },
+  {
+   "tag": "base_Update-canary-cancel-following",
+   "spec": "new/spec",
+   "module": "Update",
+   "cfg": "Update-canary-cancel-following.cfg",
+   "exit_code": 13,
+   "status": "property violated",
+   "duration_s": 1.17,
+   "distinct_states": 1796,
+   "violated": "CanaryNoPreCandidateCancelledByFollowing",
+   "config_error_name": null,
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/meta/base_Update-canary-cancel-following -config Update-canary-cancel-following.cfg Update",
+   "log": "out/logs/base_Update-canary-cancel-following.log"
+  },
+  {
+   "tag": "base_Update-canary-lease-reject",
+   "spec": "new/spec",
+   "module": "Update",
+   "cfg": "Update-canary-lease-reject.cfg",
+   "exit_code": 13,
+   "status": "property violated",
+   "duration_s": 9.93,
+   "distinct_states": 166345,
+   "violated": "CanaryNoLeaseRejectedPreVote",
+   "config_error_name": null,
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/meta/base_Update-canary-lease-reject -config Update-canary-lease-reject.cfg Update",
+   "log": "out/logs/base_Update-canary-lease-reject.log"
+  },
+  {
+   "tag": "base_Update-canary-preround-leader",
+   "spec": "new/spec",
+   "module": "Update",
+   "cfg": "Update-canary-preround-leader.cfg",
+   "exit_code": 12,
+   "status": "invariant violated",
+   "duration_s": 4.77,
+   "distinct_states": 59453,
+   "violated": "CanaryNoPreRoundOnLeader",
+   "config_error_name": null,
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/meta/base_Update-canary-preround-leader -config Update-canary-preround-leader.cfg Update",
+   "log": "out/logs/base_Update-canary-preround-leader.log"
+  },
+  {
+   "tag": "base_Update-canary-prevote-win",
+   "spec": "new/spec",
+   "module": "Update",
+   "cfg": "Update-canary-prevote-win.cfg",
+   "exit_code": 13,
+   "status": "property violated",
+   "duration_s": 0.83,
+   "distinct_states": 280,
+   "violated": "CanaryNoPreVoteWin",
+   "config_error_name": null,
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/meta/base_Update-canary-prevote-win -config Update-canary-prevote-win.cfg Update",
+   "log": "out/logs/base_Update-canary-prevote-win.log"
+  },
+  {
+   "tag": "base_Update-canary-win-after-membership",
+   "spec": "new/spec",
+   "module": "Update",
+   "cfg": "Update-canary-win-after-membership.cfg",
+   "exit_code": 13,
+   "status": "property violated",
+   "duration_s": 1.53,
+   "distinct_states": 2537,
+   "violated": "CanaryNoPreVoteWinAfterMembershipChange",
+   "config_error_name": null,
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/meta/base_Update-canary-win-after-membership -config Update-canary-win-after-membership.cfg Update",
+   "log": "out/logs/base_Update-canary-win-after-membership.log"
+  },
+  {
+   "tag": "base_Update-discharge-seed1",
+   "spec": "new/spec",
+   "module": "Update",
+   "cfg": "Update-discharge-seed1.cfg",
+   "exit_code": 0,
+   "status": "pass (exhaustive within bounds)",
+   "duration_s": 40.47,
+   "distinct_states": 299637,
+   "violated": null,
+   "config_error_name": null,
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/meta/base_Update-discharge-seed1 -config Update-discharge-seed1.cfg Update",
+   "log": "out/logs/base_Update-discharge-seed1.log"
+  },
+  {
+   "tag": "base_Update-focused",
+   "spec": "new/spec",
+   "module": "Update",
+   "cfg": "Update-focused.cfg",
+   "exit_code": 124,
+   "status": "timeout at 180s (partial, no violation found before cutoff)",
+   "duration_s": 180.06,
+   "distinct_states": 1817692,
+   "violated": null,
+   "config_error_name": null,
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/meta/base_Update-focused -config Update-focused.cfg Update",
+   "log": "out/logs/base_Update-focused.log"
+  },
+  {
+   "tag": "conf_baseline",
+   "spec": "new/spec",
+   "module": "Conformance",
+   "cfg": "Conformance.cfg",
+   "exit_code": 13,
+   "status": "property violated",
+   "duration_s": 1.36,
+   "distinct_states": 20,
+   "violated": "PostOK",
+   "config_error_name": null,
+   "command": "cd /home/ubuntu/work/out/checks && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar -DTLA-Library=/home/ubuntu/work/new/spec tlc2.TLC -noGenerateSpecTE -workers 1 -deadlock -metadir /home/ubuntu/work/out/meta/conf_baseline -config Conformance.cfg Conformance",
+   "log": "out/logs/conf_baseline.log"
+  },
+  {
+   "tag": "conf_baseline_no8",
+   "spec": "new/spec",
+   "module": "ConformanceNo8",
+   "cfg": "Conformance.cfg",
+   "exit_code": 0,
+   "status": "pass (exhaustive within bounds)",
+   "duration_s": 1.42,
+   "distinct_states": 22,
+   "violated": null,
+   "config_error_name": null,
+   "command": "cd /home/ubuntu/work/out/checks && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar -DTLA-Library=/home/ubuntu/work/new/spec tlc2.TLC -noGenerateSpecTE -workers 1 -deadlock -metadir /home/ubuntu/work/out/meta/conf_baseline_no8 -config Conformance.cfg ConformanceNo8",
+   "log": "out/logs/conf_baseline_no8.log"
+  },
+  {
+   "tag": "conf_repaired",
+   "spec": "out/repaired-spec",
+   "module": "Conformance",
+   "cfg": "Conformance.cfg",
+   "exit_code": 0,
+   "status": "pass (exhaustive within bounds)",
+   "duration_s": 1.31,
+   "distinct_states": 24,
+   "violated": null,
+   "config_error_name": null,
+   "command": "cd /home/ubuntu/work/out/checks && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar -DTLA-Library=/home/ubuntu/work/out/repaired-spec tlc2.TLC -noGenerateSpecTE -workers 1 -deadlock -metadir /home/ubuntu/work/out/meta/conf_repaired -config Conformance.cfg Conformance",
+   "log": "out/logs/conf_repaired.log"
+  },
+  {
+   "tag": "new_MC",
+   "spec": "new/spec",
+   "module": "MC",
+   "cfg": "MC.cfg",
+   "exit_code": 124,
+   "status": "timeout at 180s (partial, no violation found before cutoff)",
+   "duration_s": 180.06,
+   "distinct_states": 1594858,
+   "violated": null,
+   "config_error_name": null,
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -noGenerateSpecTE -workers 4 -deadlock -metadir /home/ubuntu/work/out/meta/new_MC -config MC.cfg MC",
+   "log": "out/logs/new_MC.log"
+  },
+  {
+   "tag": "old_MC",
+   "spec": "old/spec",
+   "module": "MC",
+   "cfg": "MC.cfg",
+   "exit_code": 0,
+   "status": "pass (exhaustive within bounds)",
+   "duration_s": 67.29,
+   "distinct_states": 640830,
+   "violated": null,
+   "config_error_name": null,
+   "command": "cd /home/ubuntu/work/old/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/meta/old_MC -config MC.cfg MC",
+   "log": "out/logs/old_MC.log"
+  },
+  {
+   "tag": "rep_MC",
+   "spec": "out/repaired-spec",
+   "module": "MC",
+   "cfg": "MC.cfg",
+   "exit_code": 124,
+   "status": "timeout at 180s (partial, no violation found before cutoff)",
+   "duration_s": 180.17,
+   "distinct_states": 1462744,
+   "violated": null,
+   "config_error_name": null,
+   "command": "cd /home/ubuntu/work/out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -noGenerateSpecTE -workers 4 -deadlock -metadir /home/ubuntu/work/out/meta/rep_MC -config MC.cfg MC",
+   "log": "out/logs/rep_MC.log"
+  },
+  {
+   "tag": "rep_MC-membership",
+   "spec": "out/repaired-spec",
+   "module": "MC",
+   "cfg": "MC-membership.cfg",
+   "exit_code": 0,
+   "status": "pass (exhaustive within bounds)",
+   "duration_s": 42.42,
+   "distinct_states": 299637,
+   "violated": null,
+   "config_error_name": null,
+   "command": "cd /home/ubuntu/work/out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -noGenerateSpecTE -workers 4 -deadlock -metadir /home/ubuntu/work/out/meta/rep_MC-membership -config MC-membership.cfg MC",
+   "log": "out/logs/rep_MC-membership.log"
+  },
+  {
+   "tag": "rep_MC_hunt_prevote_crash",
+   "spec": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "MC_hunt_prevote_crash.cfg",
+   "exit_code": 124,
+   "status": "timeout at 180s (partial, no violation found before cutoff)",
+   "duration_s": 180.09,
+   "distinct_states": 1890149,
+   "violated": null,
+   "config_error_name": null,
+   "command": "cd /home/ubuntu/work/out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -noGenerateSpecTE -workers 4 -deadlock -metadir /home/ubuntu/work/out/meta/rep_MC_hunt_prevote_crash -config MC_hunt_prevote_crash.cfg Update",
+   "log": "out/logs/rep_MC_hunt_prevote_crash.log"
+  },
+  {
+   "tag": "rep_MC_hunt_prevote_inherited_round",
+   "spec": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "MC_hunt_prevote_inherited_round.cfg",
+   "exit_code": 12,
+   "status": "invariant violated",
+   "duration_s": 2.61,
+   "distinct_states": 9147,
+   "violated": "PreVoteRoundNotInheritedByLeader",
+   "config_error_name": null,
+   "command": "cd /home/ubuntu/work/out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -noGenerateSpecTE -workers 4 -deadlock -metadir /home/ubuntu/work/out/meta/rep_MC_hunt_prevote_inherited_round -config MC_hunt_prevote_inherited_round.cfg Update",
+   "log": "out/logs/rep_MC_hunt_prevote_inherited_round.log"
+  },
+  {
+   "tag": "rep_MC_hunt_prevote_leader",
+   "spec": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "MC_hunt_prevote_leader.cfg",
+   "exit_code": 13,
+   "status": "property violated",
+   "duration_s": 9.0,
+   "distinct_states": 53114,
+   "violated": "PreVoteNeverDemotesEstablishedLeader",
+   "config_error_name": null,
+   "command": "cd /home/ubuntu/work/out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -noGenerateSpecTE -workers 4 -deadlock -metadir /home/ubuntu/work/out/meta/rep_MC_hunt_prevote_leader -config MC_hunt_prevote_leader.cfg Update",
+   "log": "out/logs/rep_MC_hunt_prevote_leader.log"
+  },
+  {
+   "tag": "rep_MC_hunt_prevote_leader_tickonly",
+   "spec": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "MC_hunt_prevote_leader_tickonly.cfg",
+   "exit_code": 13,
+   "status": "property violated",
+   "duration_s": 15.52,
+   "distinct_states": 90079,
+   "violated": "PreVoteNeverDemotesEstablishedLeader",
+   "config_error_name": null,
+   "command": "cd /home/ubuntu/work/out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -noGenerateSpecTE -workers 4 -deadlock -metadir /home/ubuntu/work/out/meta/rep_MC_hunt_prevote_leader_tickonly -config MC_hunt_prevote_leader_tickonly.cfg Update",
+   "log": "out/logs/rep_MC_hunt_prevote_leader_tickonly.log"
+  },
+  {
+   "tag": "rep_MC_hunt_prevote_membership",
+   "spec": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "MC_hunt_prevote_membership.cfg",
+   "exit_code": 13,
+   "status": "property violated",
+   "duration_s": 2.72,
+   "distinct_states": 5061,
+   "violated": "PreVoteElectOnlyByVoter",
+   "config_error_name": null,
+   "command": "cd /home/ubuntu/work/out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -noGenerateSpecTE -workers 4 -deadlock -metadir /home/ubuntu/work/out/meta/rep_MC_hunt_prevote_membership -config MC_hunt_prevote_membership.cfg Update",
+   "log": "out/logs/rep_MC_hunt_prevote_membership.log"
+  },
+  {
+   "tag": "rep_MC_hunt_prevote_membership_U2",
+   "spec": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "MC_hunt_prevote_membership_U2.cfg",
+   "exit_code": 124,
+   "status": "timeout at 180s (partial, no violation found before cutoff)",
+   "duration_s": 180.09,
+   "distinct_states": 1054903,
+   "violated": null,
+   "config_error_name": null,
+   "command": "cd /home/ubuntu/work/out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -noGenerateSpecTE -workers 4 -deadlock -metadir /home/ubuntu/work/out/meta/rep_MC_hunt_prevote_membership_U2 -config MC_hunt_prevote_membership_U2.cfg Update",
+   "log": "out/logs/rep_MC_hunt_prevote_membership_U2.log"
+  },
+  {
+   "tag": "rep_Update-canary-cancel-following",
+   "spec": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-canary-cancel-following.cfg",
+   "exit_code": 13,
+   "status": "property violated",
+   "duration_s": 1.3,
+   "distinct_states": 2096,
+   "violated": "CanaryNoPreCandidateCancelledByFollowing",
+   "config_error_name": null,
+   "command": "cd /home/ubuntu/work/out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -noGenerateSpecTE -workers 4 -deadlock -metadir /home/ubuntu/work/out/meta/rep_Update-canary-cancel-following -config Update-canary-cancel-following.cfg Update",
+   "log": "out/logs/rep_Update-canary-cancel-following.log"
+  },
+  {
+   "tag": "rep_Update-canary-lease-reject",
+   "spec": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-canary-lease-reject.cfg",
+   "exit_code": 13,
+   "status": "property violated",
+   "duration_s": 11.28,
+   "distinct_states": 152349,
+   "violated": "CanaryNoLeaseRejectedPreVote",
+   "config_error_name": null,
+   "command": "cd /home/ubuntu/work/out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -noGenerateSpecTE -workers 4 -deadlock -metadir /home/ubuntu/work/out/meta/rep_Update-canary-lease-reject -config Update-canary-lease-reject.cfg Update",
+   "log": "out/logs/rep_Update-canary-lease-reject.log"
+  },
+  {
+   "tag": "rep_Update-canary-preround-leader",
+   "spec": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-canary-preround-leader.cfg",
+   "exit_code": 12,
+   "status": "invariant violated",
+   "duration_s": 4.99,
+   "distinct_states": 61078,
+   "violated": "CanaryNoPreRoundOnLeader",
+   "config_error_name": null,
+   "command": "cd /home/ubuntu/work/out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -noGenerateSpecTE -workers 4 -deadlock -metadir /home/ubuntu/work/out/meta/rep_Update-canary-preround-leader -config Update-canary-preround-leader.cfg Update",
+   "log": "out/logs/rep_Update-canary-preround-leader.log"
+  },
+  {
+   "tag": "rep_Update-canary-prevote-win",
+   "spec": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-canary-prevote-win.cfg",
+   "exit_code": 13,
+   "status": "property violated",
+   "duration_s": 0.99,
+   "distinct_states": 316,
+   "violated": "CanaryNoPreVoteWin",
+   "config_error_name": null,
+   "command": "cd /home/ubuntu/work/out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -noGenerateSpecTE -workers 4 -deadlock -metadir /home/ubuntu/work/out/meta/rep_Update-canary-prevote-win -config Update-canary-prevote-win.cfg Update",
+   "log": "out/logs/rep_Update-canary-prevote-win.log"
+  },
+  {
+   "tag": "rep_Update-canary-win-after-membership",
+   "spec": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-canary-win-after-membership.cfg",
+   "exit_code": 13,
+   "status": "property violated",
+   "duration_s": 1.42,
+   "distinct_states": 2335,
+   "violated": "CanaryNoPreVoteWinAfterMembershipChange",
+   "config_error_name": null,
+   "command": "cd /home/ubuntu/work/out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -noGenerateSpecTE -workers 4 -deadlock -metadir /home/ubuntu/work/out/meta/rep_Update-canary-win-after-membership -config Update-canary-win-after-membership.cfg Update",
+   "log": "out/logs/rep_Update-canary-win-after-membership.log"
+  },
+  {
+   "tag": "rep_Update-discharge-seed1",
+   "spec": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-discharge-seed1.cfg",
+   "exit_code": 0,
+   "status": "pass (exhaustive within bounds)",
+   "duration_s": 38.73,
+   "distinct_states": 299637,
+   "violated": null,
+   "config_error_name": null,
+   "command": "cd /home/ubuntu/work/out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -noGenerateSpecTE -workers 4 -deadlock -metadir /home/ubuntu/work/out/meta/rep_Update-discharge-seed1 -config Update-discharge-seed1.cfg Update",
+   "log": "out/logs/rep_Update-discharge-seed1.log"
+  }
+ ],
+ "tlc_settings": {
+  "workers": "<=4",
+  "heap": "-Xmx2G",
+  "timeout_s": 180,
+  "flags": "-deadlock (bounded counters), -noGenerateSpecTE after first batch"
+ },
+ "scripts": [
+  "out/scripts/tlc.sh",
+  "out/scripts/conf.sh",
+  "out/scripts/batch_baseline.sh",
+  "out/scripts/batch_repaired.sh",
+  "out/scripts/collect.py",
+  "out/scripts/trace_summary.py"
+ ],
+ "conformance": {
+  "module": "out/checks/Conformance.tla",
+  "scenarios": {
+   "1": "pre_elect_test multi-node",
+   "2": "pre_elect_test single-node",
+   "3": "handle_pre_vote_req lease reject",
+   "4": "handle_pre_vote_req smaller log reject",
+   "5": "handle_pre_vote_req grant w/o mutation",
+   "6": "handle_pre_vote_resp quorum -> elect",
+   "7": "handle_pre_vote_resp reject keeps waiting",
+   "8": "R1 non-voter pre-vote win -> become_following",
+   "9": "establish_leader keeps pre_candidate",
+   "10": "AppendEntries clears pre_candidate",
+   "11": "stale pre-vote response dropped",
+   "12": "reject with greater log sets seen_greater_log"
+  },
+  "baseline": "S8 fails; S1-S7, S9-S12 pass",
+  "repaired": "all 12 pass"
+ }
+}

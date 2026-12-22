@@ -1,0 +1,126 @@
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/base.tla repaired/base.tla
+--- provisional/base.tla	2026-12-21 17:34:53.328110977 +0000
++++ repaired/base.tla	2026-12-21 19:36:29.248930172 +0000
+@@ -20,6 +20,10 @@
+  * progress and vote state (raft.go:501-508).  V0 kept read state across those
+  * transitions and kept stale leader progress in BecomeLeader.
+  *
++ * out/repaired-spec: repairs R1-R5 (see out/report.md) mark lower-term
++ * Step filtering, MsgReadIndexResp term handling and local ReadIndex
++ * ownership; search for 'REPAIR R'.
++ *
+  * Ghost evidence (no implementation counterpart, never read by a guard):
+  *   pendingReads[i][c].inc/bound/freshAcks, Msg.rinc, readInc, readReleases.
+  *************************************************************************)
+@@ -228,6 +232,9 @@
+                  /\ IsUpToDate(i, m.index, m.logTerm)
+         resp == Msg(MsgVoteResp, i, m.from, nt, 0, 0, 0, 0,
+                     Nil, Nil, ~grant)
++        \* REPAIR R3 (raft.go:713-734): Step returns before answering a
++        \* lower-term MsgVote ("ignore other cases"); no MsgVoteResp is sent.
++        out == IF m.term < term[i] THEN {} ELSE {resp}
+     IN
+     /\ alive[i]
+     /\ m.mtype = MsgVote
+@@ -242,7 +249,7 @@
+     /\ pendingReads' = [pendingReads EXCEPT ![i] =
+                           IF higher THEN ClearedPending ELSE @]
+     /\ readQueue' = [readQueue EXCEPT ![i] = IF higher THEN <<>> ELSE @]
+-    /\ messages' = (messages \ {m}) \cup {resp}
++    /\ messages' = (messages \ {m}) \cup out
+     /\ UNCHANGED <<logs, commitIndex, appliedIndex, durableVars, leaderVars,
+                     producedReads, publishedReads, interfaceVars, alive,
+                     historyVars, readGhostVars>>
+@@ -347,7 +354,14 @@
+         lastNew == m.index + IF hasEntry THEN 1 ELSE 0
+         nc == IF accept THEN Max2(commitIndex[i], Min2(m.commit, lastNew))
+               ELSE commitIndex[i]
+-        resp == Msg(MsgAppResp, i, m.from,
++        \* REPAIR R2 (raft.go:713-728): a lower-term MsgApp never reaches
++        \* handleAppendEntries; with checkQuorum (CheckQuorum is modeled) Step
++        \* answers pb.Message{To: m.From, Type: MsgAppResp} -- Index 0, no
++        \* Reject -- at the receiver's term.
++        resp == IF ~termOK
++                THEN Msg(MsgAppResp, i, m.from, term[i], 0, 0, 0, 0,
++                         Nil, Nil, FALSE)
++                ELSE Msg(MsgAppResp, i, m.from,
+                     IF m.term > term[i] THEN m.term ELSE term[i],
+                     IF accept THEN lastNew ELSE m.index,
+                     0, 0, 0, Nil, Nil, ~accept)
+@@ -437,7 +451,14 @@
+         \* Ghost tag: the requesting leader's incarnation counter for m.ctx at
+         \* the moment this response is generated (evidence only).
+         respInc == IF m.ctx \in ReadContexts THEN readInc[m.from][m.ctx] ELSE 0
+-        resp == MsgR(MsgHeartbeatResp, i, m.from, nt, 0, 0, 0, 0,
++        \* REPAIR R1 (raft.go:713-728): a lower-term MsgHeartbeat never
++        \* reaches handleHeartbeat (raft.go:1099-1102), so no
++        \* MsgHeartbeatResp echoing its context is produced; with checkQuorum
++        \* Step answers an empty MsgAppResp at the receiver's term instead.
++        resp == IF ~termOK
++                THEN Msg(MsgAppResp, i, m.from, term[i], 0, 0, 0, 0,
++                         Nil, Nil, FALSE)
++                ELSE MsgR(MsgHeartbeatResp, i, m.from, nt, 0, 0, 0, 0,
+                      Nil, m.ctx, FALSE, respInc)
+     IN
+     /\ alive[i]
+@@ -513,8 +534,15 @@
+     /\ UNCHANGED <<serverVars, durableVars, leaderVars, publishedReads,
+                     interfaceVars, alive, leaderHistory, commitHistory>>
+ 
++\* REPAIR R5 (node.go:502-504, rawnode.go:262-263): the local ReadIndex
++\* message carries no From, so stepLeader treats it as local
++\* (raft.go:843, 927 'm.From == None || m.From == r.id').  A request
++\* owned by another server reaches the leader only as a MsgReadIndex
++\* (ForwardReadIndex + HandleReadIndexRequest).  The parameter is kept for
++\* interface compatibility with MC/Update/Trace.
+ ClientReadIndex(i, c, requester) ==
+-    ProcessReadIndex(i, c, requester, {})
++    /\ requester = i
++    /\ ProcessReadIndex(i, c, requester, {})
+ 
+ \* stepFollower MsgReadIndex (raft.go:1068-1074); send() attaches no term
+ \* to MsgReadIndex (raft.go:356-362).
+@@ -618,8 +646,18 @@
+ \* stepFollower MsgReadIndexResp (raft.go:1075-1080).  Ghost justification
+ \* is looked up in the release history because the updated leader no longer
+ \* retains the released pending entry.
++\* REPAIR R4: MsgReadIndexResp carries the leader's term (raft.go:356-362), so
++\* raft.Step filters it like any other term-bearing message:
++\*   m.Term < r.Term  -> ignored (raft.go:713-734; checkQuorum reply is only
++\*                       for MsgHeartbeat/MsgApp);
++\*   m.Term > r.Term  -> becomeFollower(m.Term, m.From) -> reset (raft.go:
++\*                       684-710, 489-511), then stepFollower records it;
++\*   m.Term = r.Term  -> recorded only by stepFollower; stepCandidate and
++\*                       stepLeader have no MsgReadIndexResp case.
+ HandleReadIndexResponse(i, m) ==
+-    LET matches == {r \in readReleases :
++    LET higher == m.term > term[i]
++        record == higher \/ (m.term = term[i] /\ role[i] = Follower)
++        matches == {r \in readReleases :
+                       /\ r.leader = m.from /\ r.owner = i
+                       /\ r.ctx = m.ctx /\ r.index = m.index
+                       /\ r.term = m.term}
+@@ -633,11 +671,19 @@
+     /\ m.mtype = MsgReadIndexResp
+     /\ m.to = i
+     /\ m.ctx \in ReadContexts
+-    /\ producedReads' = [producedReads EXCEPT ![i] = Append(@, rr)]
++    /\ term' = [term EXCEPT ![i] = IF higher THEN m.term ELSE @]
++    /\ vote' = [vote EXCEPT ![i] = IF higher THEN Nil ELSE @]
++    /\ role' = [role EXCEPT ![i] = IF higher THEN Follower ELSE @]
++    /\ leader' = [leader EXCEPT ![i] = IF higher THEN m.from ELSE @]
++    /\ pendingReads' = [pendingReads EXCEPT ![i] =
++                          IF higher THEN ClearedPending ELSE @]
++    /\ readQueue' = [readQueue EXCEPT ![i] = IF higher THEN <<>> ELSE @]
++    /\ producedReads' = [producedReads EXCEPT ![i] =
++                           IF record THEN Append(@, rr) ELSE @]
+     /\ messages' = messages \ {m}
+-    /\ scenarioSeen' = [scenarioSeen EXCEPT !.readResponse = TRUE]
+-    /\ UNCHANGED <<serverVars, durableVars, leaderVars, pendingReads,
+-                    readQueue, publishedReads, interfaceVars, alive,
++    /\ scenarioSeen' = [scenarioSeen EXCEPT !.readResponse = @ \/ record]
++    /\ UNCHANGED <<logs, commitIndex, appliedIndex, durableVars, leaderVars,
++                    publishedReads, interfaceVars, alive,
+                     leaderHistory, commitHistory, readGhostVars>>
+ 
+ (***************************************************************************

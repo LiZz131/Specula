@@ -1,0 +1,118 @@
+{
+  "pilot": "OpenRaft old->new update; conformance of provisional new/spec against new/source (developmental pilot, not a general conformance claim)",
+  "baseline_spec": "new/spec (unchanged)",
+  "repaired_spec": "out/repaired-spec (copy of new/spec; base.tla UpdateCommittedMembership role rule repaired; invariants untouched)",
+  "verdict_summary": "With one exception, the new spec matches new/source Engine behavior for every changed action exercised (36,670 Engine events + 3,000 AppendEntries requests, two seeds). The exception (D2: UpdateCommittedMembership role rule, trace-only action) is repaired. A real code defect in VecProgress::update (D1) makes the code commit without a quorum. The model idealizes it, and it is reported rather than modeled. A pre-existing vote-ordering abstraction (D3) is recorded but not repaired.",
+  "differences": [
+    {
+      "id": "D1",
+      "kind": "implementation_defect (code diverges from intended Raft; model idealizes)",
+      "repaired_in_model": false,
+      "reason_not_repaired": "Implementation bug; task forbids repairing implementation bugs into the model. The model's GreatestQuorumValue states the intended commit rule.",
+      "spec_location": "new/spec/base.tla QuorumValues/GreatestQuorumValue/UpdateProgressF (lines 163-258)",
+      "source_evidence": [
+        "new/source/openraft/src/progress/mod.rs:163-205 VecProgress::update: re-sort (move_up) and recalculation only when `prev <= self.committed && self.committed < value` (line 184); a value already above `committed` that grows past a neighbour leaves the 'sorted above committed' invariant broken, and a later recalculation treats vector[0..=i] as the ids with value >= vector[i]",
+        "new/source/openraft/src/engine/engine_impl.rs:618-647 Engine::update_progress commits `*leader.progress.update(..)` (only leader-id filter added)",
+        "Algorithm unchanged from old/source progress/mod.rs, where VecProgress was not on the commit path (old commit used Membership::greatest_majority_value, deleted by the update)"
+      ],
+      "reproductions": [
+        {"test": "engine::model_conformance_test::engine_mc_scope_joint_commit_without_quorum", "scope": "MC scope: 3 voters, joint {0,1,2},{0,1} (in MCAllowedConfigs), leader 2", "observed": "leader commits index 2 (the joint membership entry) and promotes it to committed membership while node 0 holds only index 1", "expected_by_model": "committed index 1"},
+        {"test": "engine::model_conformance_test::engine_update_progress_commit_without_quorum", "scope": "7 uniform voters, all current-leader log ids, leader value maximal", "observed": "committed index 8 with 3/7 replicas", "expected_by_model": "committed index 7"},
+        {"test": "engine::model_conformance_test::vec_progress_differential", "results": {"unconstrained_5_nodes": "43/3000 runs mismatch", "leader_constrained_MC_3_nodes": "5/20000", "leader_constrained_uniform_5": "0/20000", "leader_constrained_random_joint_5": "102/20000"}},
+        {"test": "TLC replay out/harness/MTrace.tla", "observed": "3 (seed 1) + 2 (seed 2) UpdateProgress events unmatched; all have post-state vp_ok=false (code committed != brute-force greatest quorum value)"}
+      ]
+    },
+    {
+      "id": "D2",
+      "kind": "model_error (source-backed), pre-existing rule in a changed (frame-extended) action",
+      "action": "UpdateCommittedMembership (trace-only; not in MC Next)",
+      "repaired_in_model": true,
+      "repair": "role' = IF CalcServerState(i, old effective) # CalcServerState(i, new effective) THEN the new calculation ELSE unchanged (out/repaired-spec/base.tla, UpdateCommittedMembership)",
+      "previous_rule": "IF voter(new effective) THEN (IF role = learner THEN follower ELSE role) ELSE learner",
+      "source_evidence": [
+        "new/source/openraft/src/engine/engine_impl.rs:556-588 update_committed_membership: server_state = calc_server_state() before the change, then update_server_state_if_changed(server_state)",
+        "engine_impl.rs:753-760 update_server_state_if_changed; 915-933 calc_server_state (is_member, is_leader = own committed vote, is_becoming_leader = leader data)",
+        "Only caller: core/install_snapshot.rs:266"
+      ],
+      "evidence_runs": {
+        "baseline_seed1": "4/328 UpdateCommittedMembership events unmatched (role learner -> candidate when leader data exists)",
+        "baseline_seed2": "6/354 unmatched",
+        "repaired_seed1": "0 unmatched", "repaired_seed2": "0 unmatched"
+      }
+    },
+    {
+      "id": "D3",
+      "kind": "pre-existing representation gap (unchanged guards of changed actions)",
+      "actions": ["GrantVote guard `currentTerm[voter] < currentTerm[candidate] \\/ (= /\\ voteFor[voter] = candidate)`", "DeliverAppendEntries/RejectAppendConflict guard `m.term >= currentTerm[m.to]`"],
+      "repaired_in_model": false,
+      "reason_not_repaired": "Not caused by the update; a faithful repair needs ordered node ids for Vote and LeaderId (breaks SYMMETRY, the LogId node-id abstraction and the meaning of ElectionSafety). Deferred to the invariant/representation stage.",
+      "source_evidence": [
+        "new/source/openraft/src/vote/vote.rs:8 derives Ord over (term, node_id, committed); engine_impl.rs:864 `if vote >= &self.state.vote`",
+        "test vote_order_allows_second_grant_in_same_term: voter holding (1,1) grants (1,2) -> model under-approximates GrantVote",
+        "test append_from_same_term_lower_node_is_rejected: follower holding uncommitted (1,2) rejects committed leader (1,1) with HigherVote -> model over-approximates DeliverAppendEntries"
+      ]
+    },
+    {
+      "id": "D4",
+      "kind": "pre-existing over/under-approximations, noted, not repaired",
+      "items": [
+        "SendAppendEntries always sends the whole suffix up to lastLog; code batches by max_payload_entries (replication/mod.rs:291). Under-approximation.",
+        "SendAppendEntries prev = Engine progress row (lags the stream cursor, Nil for untracked targets). Over-approximates successful deliveries; some code Conflict outcomes are only reachable through other paths.",
+        "HandleUpdateMatched monotonic guard is on Engine progress (index), code asserts on the stream cursor (core/replication.rs:122). Model admits reordered acks.",
+        "Crash: code restarts a lone voter that has logs as Candidate (core/raft_core.rs:215-235); model says follower. Committed membership is not rebuilt from storage at restart.",
+        "Candidate step-down on a higher vote response (Engine::handle_vote_resp) and leader step-down after committing its own removal (core/admin.rs:300-310) are not in MC Next (HandleVoteResp is trace-only).",
+        "install_snapshot keeps Engine leader data when adopting a higher vote (core/install_snapshot.rs:30-37); not modeled."
+      ]
+    }
+  ],
+  "action_verdicts": {
+    "StartElection": {"status": "faithful", "evidence": "1799+1745 Elect events matched; engine_impl.rs:99-128, raft_state.rs:116-118; guards role in {follower,candidate} (learner loop does not elect; raft_core.rs:607), term bound is MC-only"},
+    "GrantVote": {"status": "faithful for the vote-count change (progress quorum set, leaderState guard, voter leader data cleared); guard D3 pre-existing", "evidence": "handle_vote_resp traced (9745 events); engine_impl.rs:163-226, 854-912; vote requests go to effective voters (raft_core.rs:691-693)"},
+    "LeaderAppendEntries": {"status": "faithful", "evidence": "4694 LeaderAppend events (2094 with membership) matched; comments on update ordering (engine_impl.rs:272-288) and single-entry runtime batches (core/admin.rs:258-265, leader_state.rs:91,151) verified"},
+    "ClientAppend": {"status": "faithful (comment-only change)", "evidence": "leader_state.rs:141-167"},
+    "ProposeMembership": {"status": "faithful (comment-only change)", "evidence": "has_pending_config core/admin.rs:136-140 <=> effectiveMembershipIndex <= committed"},
+    "SendAppendEntries": {"status": "faithful for the change (entries/membership payload captured at send time); D4 approximations pre-existing", "evidence": "replication/mod.rs:264-361"},
+    "DeliverAppendEntries": {"status": "faithful", "evidence": "2024 Success AppendReq cases matched incl. truncation, membership revert, last-two-membership update, promotion only on commit advance; guard D3 pre-existing; HasLogId = raft_state.rs:85-97"},
+    "RejectAppendConflict": {"status": "faithful", "evidence": "976 Conflict AppendReq cases matched; engine_impl.rs:322-331, 428-485"},
+    "HandleUpdateMatched": {"status": "faithful by source inspection (runtime code, not traced); inherits D1 through UpdateProgressF", "evidence": "core/replication.rs:97-141: early return when matched <= committed (line 133) without updating progress; delegates to Engine::update_progress"},
+    "DiscardNegativeAck": {"status": "faithful (frame only)"},
+    "LoseMessage": {"status": "faithful (frame only)"},
+    "Crash": {"status": "faithful for the change (leader data and progress cleared; raft_core.rs:177-235, RaftState.leader None); D4 lone-voter Candidate nuance pre-existing"},
+    "Recover": {"status": "faithful (frame only)"},
+    "Init": {"status": "faithful (leaderState FALSE, RaftState.leader None)"},
+    "UpdateProgress (new, trace-only)": {"status": "faithful except D1", "evidence": "11529 events; mismatches only where code violates the greatest-quorum rule"},
+    "UpdateEffectiveMembership (new, trace-only)": {"status": "faithful", "evidence": "3547 events incl. role rule with leader exception (engine_impl.rs:591-615)"},
+    "HandleVoteResp (new, trace-only)": {"status": "faithful", "evidence": "9745 events"},
+    "FollowerCommitEntries (changed, trace-only)": {"status": "faithful", "evidence": "2929 events; promotion only when commit advances (raft_state.rs:122-136)"},
+    "UpdateCommittedMembership (changed frame, trace-only)": {"status": "repaired (D2)"},
+    "ProgressUpdateValue (changed, trace-only)": {"status": "faithful to intended VecProgress semantics; diverges under D1; covered by Rust differential test, not by TLC replay"},
+    "PromoteCommittedMembership (removed)": {"status": "removal correct: promotion now happens only inside RaftState::update_committed"},
+    "Update.tla EnvUpdate/Discharge": {"status": "not established: Update_discharge.cfg did not finish within 180 s"}
+  },
+  "invariant_issues_for_later": [
+    {"id": "I1", "invariant": "Update!LeaderProgressConfigCurrent", "issue": "Holds only for the MC Next relation. In code, install_snapshot keeps leader data and update_committed_membership changes effective membership without upgrading progress; 83 traced Engine post-states (UpdateCommittedMembership) have leader data with progress quorum set != effective membership."},
+    {"id": "I2", "invariant": "ElectionSafety", "issue": "Holds only under the term-only vote abstraction (D3). Code Vote order permits two leaders per term (its own REQ note acknowledges this)."},
+    {"id": "I3", "invariant": "ElectionSafety, OneOutstandingMembership, CommitWithinLocalLog, CommittedLogAgreement, MembershipOrder (evidence/watch)", "issue": "Stale citations: engine_impl.rs:214 / leader.rs:41 is_granted_by (now is_vote_granted, engine_impl.rs:109,208; leader.rs:50-53); replication.rs:150 and engine_impl.rs:370 (logic moved to raft_state.rs:122-136); watch lists name deleted fast_commit, calc_commit_log_id, get_match_log_ids."},
+    {"id": "I4", "invariant": "CommitWitnessSound_new, CommittedLogAgreement", "issue": "Cannot detect D1 because GreatestQuorumValue idealizes VecProgress; a faithful VecProgress refinement (vector order + sticky committed) would be needed to show the code-level violation."}
+  ],
+  "runs": [
+    {"what": "existing engine unit tests (scratch copy of new/source)", "command": "cd scratch/new-src/openraft && timeout 900 cargo test --offline --lib engine:: -- --test-threads=2", "result": "63 passed", "duration_s": 15},
+    {"what": "conformance tests + case generation, seed 1 (default seed)", "command": "cd scratch/new-src/openraft && MODEL_TRACE_CASES=1500 timeout 900 cargo test --offline --lib model_conformance_test -- --test-threads=2", "result": "7 passed (defect tests assert observed buggy values)", "duration_s": 20},
+    {"what": "case generation, seed 2", "command": "MODEL_TRACE_SEED=987654321 MODEL_TRACE_CASES=1500 MODEL_TRACE_OUT=/home/ubuntu/work/out/traces/seed2 timeout 900 cargo test --offline --lib model_conformance_test::gen -- --test-threads=2", "result": "2 passed", "duration_s": 1},
+    {"what": "TLC replay baseline, engine seed1", "command": "cd out/harness && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -config MTrace_engine.cfg MTrace.tla", "result": "1500 cases / 18306 events; 7 mismatches (3 D1, 4 D2)", "duration_s": 5},
+    {"what": "TLC replay baseline, append seed1", "command": "... -config MTrace_append.cfg MTrace.tla", "result": "1500 cases; 0 mismatches", "duration_s": 2},
+    {"what": "TLC replay baseline, seed2", "command": "... -config MTrace_engine_seed2.cfg / MTrace_append_seed2.cfg", "result": "engine 18364 events: 8 mismatches (2 D1, 6 D2); append 0", "duration_s": 6},
+    {"what": "TLC replay repaired spec, seeds 1 and 2", "command": "cd out/harness/repaired && ... -config MTrace_{engine,append}[_seed2].cfg MTrace.tla", "result": "engine: 3 and 2 mismatches, all D1; append: 0", "duration_s": 13},
+    {"what": "mutation controls (8 mutants of changed rules, seed1 cases)", "command": "cd out/harness/mutants/<M> && ... -config MTrace_{engine,append}.cfg MTrace.tla", "result": {"M1_role_ignores_leader_exception": 582, "M2_upgrade_keeps_removed_rows": 644, "M3_commit_ignores_leader_term": 156, "M4_follower_promote_without_advance": 421, "M5_leader_append_no_pre_membership_progress": 24, "M6_vote_quorum_uses_effective": "3 (= baseline D1 only; equivalent mutant)", "M7_no_truncate_revert": 44, "M8_update_progress_tracks_all": 1019}, "note": "these mutant runs used the seed-1 engine cases before UpdateCommittedMembership events were added, when the baseline count was 3 (all D1); values are total mismatches", "duration_s": 30},
+    {"what": "spec smoke: MC.cfg (baseline / repaired)", "command": "cd new/spec && timeout 180 java ... tlc2.TLC -workers 4 -config MC.cfg MC.tla", "result": "No error; 8115 distinct states (both)", "duration_s": 2},
+    {"what": "spec smoke: MC_reach_u4_upgrade.cfg, MC_reach_u1_append_commit.cfg with Update.tla (baseline / repaired)", "result": "canaries violated as intended (reachability witnesses)", "duration_s": 9},
+    {"what": "spec smoke: Update_focused.cfg, Update_discharge.cfg (baseline / repaired)", "result": "not finished within 180 s cap (killed by timeout); no violation before cutoff", "duration_s": 720}
+  ],
+  "artifacts": {
+    "conformance_test": "new/source/openraft/src/engine/model_conformance_test.rs (added test file; registered only in scratch/new-src via out/harness/scratch_engine_mod_wiring.patch)",
+    "harness": "out/harness/MTrace.tla (+ cfgs, run logs, repaired/, mutants/)",
+    "cases": "out/traces/{engine_cases,append_cases}.json, out/traces/seed2/",
+    "defect_logs": "out/traces/engine_mc_scope_joint_commit.txt, engine_commit_without_quorum.txt, vecprogress_differential.txt",
+    "smoke_logs": "out/logs/"
+  }
+}

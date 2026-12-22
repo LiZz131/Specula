@@ -1,0 +1,460 @@
+{
+ "pilot": "CometBFT ValidateUpdate (ASA-2024-001 fix) old->new spec update test",
+ "verdict": "new/spec faithfully models new/source for every changed action; no source-backed behavioral error found; no repair proposed (out/repaired-spec not created)",
+ "source_delta": [
+  "types/params.go:208-261 ConsensusParams.ValidateUpdate (rows 1-9)",
+  "types/params_test.go (table test)",
+  ".changelog entry"
+ ],
+ "differences": [],
+ "repairs": [],
+ "invariant_issues_for_later": [
+  {
+   "id": "I1",
+   "property": "Update!ContractLegalUpdateAccepted (via ContractLegalAbci)",
+   "issue": "Treats re-sending an unchanged enable height (u = c) as contract-legal even when VE is already enabled (c <= h). New code rejects this at row 6 (types/params.go:244-248), and the new upstream unit test expects the error ('current: 100, 100 -> 100', params_test.go). Every ContractLegalUpdateAccepted counterexample in 6 configs is this class (c=u=1,h=1 or c=u=2,h=2). The model faithfully reproduces the code; decide later whether this is a code hazard (halt on echoed Abci) or the invariant's contract reading is too broad.",
+   "evidence": [
+    "out/smoke/logs_baseline/Update_focused.log",
+    "out/conformance (TestModelConfApplyBlockVEH 'U2 unchanged after enable')"
+   ]
+  },
+  {
+   "id": "I2",
+   "property": "Update.tla header comment (closed-form accept rule)",
+   "issue": "'accepts iff u>=0 /\\ ~VEEnabled(c,h) /\\ ~VEEnabled(u,h)' holds only for c>=0; the code accepts c<0 (e.g. c=-5,u=100,h=3 in params_test.go). Unreachable in the model because installed records have veh>=0 (InstalledParamsBasicValid). Comment, not behavior."
+  },
+  {
+   "id": "I3",
+   "property": "InstalledParamsBasicValid / Init",
+   "issue": "InitChain-returned ConsensusParams are applied with Update and no ValidateBasic/ValidateUpdate (internal/consensus/replay.go:346-349); Init models only genesis (ValidateBasic via types/genesis.go:85). Pre-existing scope gap, unchanged by the update."
+  }
+ ],
+ "action_verdicts": [
+  {
+   "action": "base!Init",
+   "change": "param record [body,veh]; \\E v \\in InitialVEHs",
+   "verdict": "faithful",
+   "evidence": "internal/state/state.go MakeGenesisState -> genDoc.ValidateAndComplete -> ValidateBasic (types/genesis.go:85, params.go:188-190); ASSUME InitialVEHs \\subseteq Nat matches",
+   "note": "InitChain override not modeled (I3)"
+  },
+  {
+   "action": "base!FinalizeBlock(p)",
+   "change": "p \\in UpdateOrNone (descriptor [body, abci|NoAbci] | NoParam)",
+   "guards": {
+    "phase='applying'": "unchanged, faithful",
+    "p \\in UpdateOrNone": "faithful: ConsensusParamUpdates nil | non-nil with Abci nil/present (execution.go:614, params.go:221,314)",
+    "responseHeight=H => p=responseParam": "unchanged; ABCI determinism assumption for real replay; enforced by mock app for mock replay (replay.go:417-433)"
+   },
+   "verdict": "faithful"
+  },
+  {
+   "action": "base!UpdateStateAccepted",
+   "guards": {
+    "phase='responseSaved'": "faithful: SaveFinalizeBlockResponse (execution.go:253-256) precedes updateState (:279)",
+    "UpdateAccepted(activeParam,pendingParam,H)": "faithful: nil -> accept (:614); ValidateBasic(Update) (:616-620); ValidateUpdate(state.ConsensusParams, upd, header.Height) (:622-625)"
+   },
+   "effects": "activeParam'=ApplyParamUpdate (params.go:289-318), lastParamChange'=H+1 (:630), stateHeight'=H (:641): faithful",
+   "verdict": "faithful (6174/6174 real updateState observations)"
+  },
+  {
+   "action": "base!UpdateStateRejected(stage)",
+   "guards": {
+    "updatePresent": "faithful: only non-nil updates are validated (:614)",
+    "stage='basic' iff ~ValidateBasicOK(next)": "faithful: ValidateBasic precedes ValidateUpdate; u<0 always reported as basic (1008 rows, 0 update-stage u<0)",
+    "stage='update' iff basic ok /\\ ~ValidateUpdateOK": "faithful (rows 4,6,8)"
+   },
+   "effects": "input State returned unchanged (:618-625): faithful (all rejections inputPreserved)",
+   "verdict": "faithful; deterministic (max outdegree 1)"
+  },
+  {
+   "action": "helpers ApplyParamUpdate/ValidateBasicOK/ValidateUpdateOK/VEEnabled/UpdateAccepted",
+   "verdict": "faithful; ValidateUpdateOK branch order mirrors params.go:221-260 rows 1-9 exactly; VEEnabled mirrors params.go:75-83 for h>=1"
+  },
+  {
+   "action": "base!Next, MC!MCNext, MC!MCUpdateStateRejected(s)",
+   "verdict": "faithful: quantification over UpdateOrNone and RejectStages only"
+  },
+  {
+   "action": "comment-only: ApplyBlockStart, CommitApp, AbortRejectedApply, BeginHandshake, SelectRealReplay, SelectMockReplay",
+   "verdict": "citations verified against new/source; behavior unchanged and consistent (re-validation on replay confirmed by TestModelConfApplyBlockVEH replay attempt)"
+  },
+  {
+   "action": "Trace!TraceInit/ValidatePostState mapping, FinalizeBlockIfLogged, UpdateStateAcceptedIfLogged, UpdateStateRejectedIfLogged (+ProposedMatchesPending, stage)",
+   "verdict": "structurally consistent with base; NOT executed: no trace harness/instrumentation exists in new/source (instrumentation-spec.md, spec/output/* referenced but absent)"
+  },
+  {
+   "action": "Update.tla (lens)",
+   "verdict": "no new behavior; wrappers only; EnvUpdate discharge passes (Update_discharge.cfg), canary fires"
+  }
+ ],
+ "experiments": [
+  {
+   "name": "updateState exhaustive grid (new)",
+   "command": "cd new/source && MODELCONF_OUT=/home/ubuntu/work/out/conformance/updatestate_new.json timeout 900 go test -p 2 -count=1 -run TestModelConfUpdateState -v ./internal/state/",
+   "duration_s": 26,
+   "result": "6174 rows; accepted 1680, basic 2310, update 2184"
+  },
+  {
+   "name": "updateState exhaustive grid (old, control)",
+   "command": "cd old/source && MODELCONF_OUT=/home/ubuntu/work/out/conformance/updatestate_old.json timeout 900 go test -p 2 -count=1 -run TestModelConfUpdateState -v ./internal/state/",
+   "duration_s": 5,
+   "result": "672 rows differ from new: u=c enabled 168 (old accept->new reject), c=0,u>h 168, c>h,u=0 126, c<0 210 (old reject->new accept)"
+  },
+  {
+   "name": "TLC action-level conformance new model vs new code",
+   "command": "cd out/conformance/run_new && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -config ConfUpdateState.cfg ConfUpdateState.tla",
+   "duration_s": 2,
+   "result": "No error; 6174 initial states, 12348 distinct; no deadlock (every observation enabled exactly one model action)"
+  },
+  {
+   "name": "TLC control new model vs OLD code",
+   "command": "cd out/conformance/run_oldcode_vs_newmodel && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -config ConfUpdateState.cfg ConfUpdateState.tla",
+   "duration_s": 2,
+   "result": "Invariant Conforms violated (harness discriminates)"
+  },
+  {
+   "name": "ApplyBlock end-to-end + real replay",
+   "command": "cd new/source && timeout 900 go test -p 2 -count=1 -run TestModelConfApplyBlockVEH -v ./internal/state/",
+   "duration_s": 2,
+   "result": "PASS 6 cases (rows 5,6x2,7,9, negative/basic)"
+  },
+  {
+   "name": "upstream unit tests",
+   "command": "cd new/source && timeout 600 go test -p 2 -count=1 -run 'TestConsensusParamsUpdate_VoteExtensionsEnableHeight|TestConsensusParamsValidation' ./types/",
+   "duration_s": 2,
+   "result": "ok"
+  }
+ ],
+ "smoke_tlc_runs_baseline_new_spec": {
+  "command_template": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 2 -metadir /tmp/tlcmeta -config <cfg> <module>  (2 runs in parallel; sim: -simulate -depth 100)",
+  "runs": [
+   {
+    "config": "MC_hunt_scenario1_params.cfg",
+    "module": "MC.tla",
+    "exit_code": 0,
+    "duration_s": 1.5,
+    "result": "No error has been found",
+    "states": "2200 states generated, 1728 distinct states found, 0 states left on queue."
+   },
+   {
+    "config": "MC.cfg",
+    "module": "MC.tla",
+    "exit_code": 0,
+    "duration_s": 2.8,
+    "result": "No error has been found",
+    "states": "107820 states generated, 75944 distinct states found, 0 states left on queue."
+   },
+   {
+    "config": "MC_hunt_scenario2_durability.cfg",
+    "module": "MC.tla",
+    "exit_code": 0,
+    "duration_s": 1.6,
+    "result": "No error has been found",
+    "states": "8623 states generated, 6201 distinct states found, 0 states left on queue."
+   },
+   {
+    "config": "MC_reach_accepted.cfg",
+    "module": "MC.tla",
+    "exit_code": 12,
+    "duration_s": 1.3,
+    "result": "Error: Invariant NeverReachedAcceptedUpdate is violated.",
+    "states": "84 states generated, 84 distinct states found, 36 states left on queue."
+   },
+   {
+    "config": "MC_hunt_scenario3_recovery.cfg",
+    "module": "MC.tla",
+    "exit_code": 0,
+    "duration_s": 1.6,
+    "result": "No error has been found",
+    "states": "20213 states generated, 14570 distinct states found, 0 states left on queue."
+   },
+   {
+    "config": "MC_reach_app_replay.cfg",
+    "module": "MC.tla",
+    "exit_code": 12,
+    "duration_s": 1.4,
+    "result": "Error: Invariant NeverReachedAppOnlyReplay is violated.",
+    "states": "419 states generated, 377 distinct states found, 110 states left on queue."
+   },
+   {
+    "config": "MC_reach_crash.cfg",
+    "module": "MC.tla",
+    "exit_code": 12,
+    "duration_s": 1.4,
+    "result": "Error: Invariant NeverReachedCrash is violated.",
+    "states": "5 states generated, 5 distinct states found, 1 states left on queue."
+   },
+   {
+    "config": "MC_reach_handshake_complete.cfg",
+    "module": "MC.tla",
+    "exit_code": 12,
+    "duration_s": 1.4,
+    "result": "Error: Invariant NeverReachedHandshakeComplete is violated.",
+    "states": "79 states generated, 72 distinct states found, 29 states left on queue."
+   },
+   {
+    "config": "MC_reach_mock_replay.cfg",
+    "module": "MC.tla",
+    "exit_code": 12,
+    "duration_s": 1.4,
+    "result": "Error: Invariant NeverReachedMockReplay is violated.",
+    "states": "234 states generated, 205 distinct states found, 32 states left on queue."
+   },
+   {
+    "config": "MC_reach_real_replay.cfg",
+    "module": "MC.tla",
+    "exit_code": 12,
+    "duration_s": 1.3,
+    "result": "Error: Invariant NeverReachedRealReplay is violated.",
+    "states": "60 states generated, 54 distinct states found, 23 states left on queue."
+   },
+   {
+    "config": "MC_reach_rejected.cfg",
+    "module": "MC.tla",
+    "exit_code": 12,
+    "duration_s": 1.4,
+    "result": "Error: Invariant NeverReachedRejectedUpdate is violated.",
+    "states": "79 states generated, 79 distinct states found, 36 states left on queue."
+   },
+   {
+    "config": "Update_discharge_canary.cfg",
+    "module": "Update.tla",
+    "exit_code": 13,
+    "duration_s": 1.6,
+    "result": "Error: Action property DischargeCanaryOmittedNeverFires is violated.",
+    "states": "751 states generated, 647 distinct states found, 260 states left on queue."
+   },
+   {
+    "config": "Update_focused.cfg",
+    "module": "Update.tla",
+    "exit_code": 12,
+    "duration_s": 1.3,
+    "result": "Error: Invariant ContractLegalUpdateAccepted is violated.",
+    "states": "188 states generated, 152 distinct states found, 69 states left on queue."
+   },
+   {
+    "config": "Update_discharge.cfg",
+    "module": "Update.tla",
+    "exit_code": 0,
+    "duration_s": 3.3,
+    "result": "No error has been found",
+    "states": "107820 states generated, 75944 distinct states found, 0 states left on queue."
+   },
+   {
+    "config": "Update_full.cfg",
+    "module": "Update.tla",
+    "exit_code": 12,
+    "duration_s": 1.8,
+    "result": "Error: Invariant ContractLegalUpdateAccepted is violated.",
+    "states": "216 states generated, 180 distinct states found, 82 states left on queue."
+   },
+   {
+    "config": "Update_focused_safety.cfg",
+    "module": "Update.tla",
+    "exit_code": 0,
+    "duration_s": 2.7,
+    "result": "No error has been found",
+    "states": "46146 states generated, 32634 distinct states found, 0 states left on queue."
+   },
+   {
+    "config": "Update_hunt_U1_enable_from_zero.cfg",
+    "module": "Update.tla",
+    "exit_code": 12,
+    "duration_s": 2.1,
+    "result": "Error: Invariant ContractLegalUpdateAccepted is violated.",
+    "states": "913 states generated, 788 distinct states found, 197 states left on queue."
+   },
+   {
+    "config": "Update_full_safety.cfg",
+    "module": "Update.tla",
+    "exit_code": 0,
+    "duration_s": 3.8,
+    "result": "No error has been found",
+    "states": "107820 states generated, 75944 distinct states found, 0 states left on queue."
+   },
+   {
+    "config": "Update_hunt_U1_enable_from_zero_safety.cfg",
+    "module": "Update.tla",
+    "exit_code": 0,
+    "duration_s": 1.9,
+    "result": "No error has been found",
+    "states": "6877 states generated, 5498 distinct states found, 0 states left on queue."
+   },
+   {
+    "config": "Update_hunt_U2_unchanged_after_enable.cfg",
+    "module": "Update.tla",
+    "exit_code": 12,
+    "duration_s": 1.6,
+    "result": "Error: Invariant ContractLegalUpdateAccepted is violated.",
+    "states": "100 states generated, 90 distinct states found, 38 states left on queue."
+   },
+   {
+    "config": "Update_hunt_U2_unchanged_after_enable_safety.cfg",
+    "module": "Update.tla",
+    "exit_code": 0,
+    "duration_s": 1.5,
+    "result": "No error has been found",
+    "states": "2949 states generated, 2373 distinct states found, 0 states left on queue."
+   },
+   {
+    "config": "Update_hunt_U3_ve_safety.cfg",
+    "module": "Update.tla",
+    "exit_code": 0,
+    "duration_s": 1.6,
+    "result": "No error has been found",
+    "states": "9556 states generated, 7625 distinct states found, 0 states left on queue."
+   },
+   {
+    "config": "Update_hunt_U4_recovery.cfg",
+    "module": "Update.tla",
+    "exit_code": 12,
+    "duration_s": 1.4,
+    "result": "Error: Invariant ContractLegalUpdateAccepted is violated.",
+    "states": "205 states generated, 189 distinct states found, 81 states left on queue."
+   },
+   {
+    "config": "Update_hunt_U4_recovery_safety.cfg",
+    "module": "Update.tla",
+    "exit_code": 0,
+    "duration_s": 2.0,
+    "result": "No error has been found",
+    "states": "45761 states generated, 29037 distinct states found, 0 states left on queue."
+   },
+   {
+    "config": "Update_open.cfg",
+    "module": "Update.tla",
+    "exit_code": 12,
+    "duration_s": 1.4,
+    "result": "Error: Invariant ContractLegalUpdateAccepted is violated.",
+    "states": "184 states generated, 148 distinct states found, 67 states left on queue."
+   },
+   {
+    "config": "Update_hunt_U5_deep_safety.cfg",
+    "module": "Update.tla",
+    "exit_code": 0,
+    "duration_s": 5.7,
+    "result": "No error has been found",
+    "states": "Progress(33) at 2026-12-21 19:39:06: 256,110 states generated (256,110 s/min), 187,029 distinct states found (187,029 ds/min), 21,615 states left on queue."
+   },
+   {
+    "config": "Update_reach_CancelFutureAccepted.cfg",
+    "module": "Update.tla",
+    "exit_code": 12,
+    "duration_s": 1.3,
+    "result": "Error: Invariant NeverCancelFutureAccepted is violated.",
+    "states": "242 states generated, 224 distinct states found, 92 states left on queue."
+   },
+   {
+    "config": "Update_reach_DisableAfterEnableRejected.cfg",
+    "module": "Update.tla",
+    "exit_code": 12,
+    "duration_s": 1.2,
+    "result": "Error: Invariant NeverDisableAfterEnableRejected is violated.",
+    "states": "271 states generated, 253 distinct states found, 96 states left on queue."
+   },
+   {
+    "config": "Update_reach_EnableFromZeroAccepted.cfg",
+    "module": "Update.tla",
+    "exit_code": 12,
+    "duration_s": 1.2,
+    "result": "Error: Invariant NeverEnableFromZeroAccepted is violated.",
+    "states": "115 states generated, 100 distinct states found, 38 states left on queue."
+   },
+   {
+    "config": "Update_open_safety.cfg",
+    "module": "Update.tla",
+    "exit_code": 0,
+    "duration_s": 6.6,
+    "result": "No error has been found",
+    "states": "Progress(21) at 2026-12-21 19:39:09: 497,365 states generated (497,365 s/min), 171,792 distinct states found (171,792 ds/min), 30,690 states left on queue."
+   },
+   {
+    "config": "Update_reach_LegalUpdateRejectedOnReplay.cfg",
+    "module": "Update.tla",
+    "exit_code": 12,
+    "duration_s": 1.3,
+    "result": "Error: Invariant NeverLegalUpdateRejectedOnReplay is violated.",
+    "states": "779 states generated, 688 distinct states found, 139 states left on queue."
+   },
+   {
+    "config": "Update_reach_MockReplayRevalidatedVE.cfg",
+    "module": "Update.tla",
+    "exit_code": 12,
+    "duration_s": 1.5,
+    "result": "Error: Invariant NeverMockReplayRevalidatedVE is violated.",
+    "states": "1343 states generated, 1129 distinct states found, 227 states left on queue."
+   },
+   {
+    "config": "Update_reach_ModifyAfterEnableRejected.cfg",
+    "module": "Update.tla",
+    "exit_code": 12,
+    "duration_s": 1.4,
+    "result": "Error: Invariant NeverModifyAfterEnableRejected is violated.",
+    "states": "115 states generated, 100 distinct states found, 38 states left on queue."
+   },
+   {
+    "config": "Update_reach_ModifyFutureAccepted.cfg",
+    "module": "Update.tla",
+    "exit_code": 12,
+    "duration_s": 1.5,
+    "result": "Error: Invariant NeverModifyFutureAccepted is violated.",
+    "states": "291 states generated, 273 distinct states found, 92 states left on queue."
+   },
+   {
+    "config": "Update_reach_PastHeightRejected.cfg",
+    "module": "Update.tla",
+    "exit_code": 12,
+    "duration_s": 1.5,
+    "result": "Error: Invariant NeverPastHeightRejected is violated.",
+    "states": "243 states generated, 225 distinct states found, 92 states left on queue."
+   },
+   {
+    "config": "Update_reach_RealReplayRejected.cfg",
+    "module": "Update.tla",
+    "exit_code": 12,
+    "duration_s": 1.3,
+    "result": "Error: Invariant NeverRealReplayRejected is violated.",
+    "states": "425 states generated, 392 distinct states found, 110 states left on queue."
+   },
+   {
+    "config": "Update_reach_UnchangedAfterEnableRejected.cfg",
+    "module": "Update.tla",
+    "exit_code": 12,
+    "duration_s": 1.3,
+    "result": "Error: Invariant NeverUnchangedAfterEnableRejected is violated.",
+    "states": "186 states generated, 169 distinct states found, 65 states left on queue."
+   },
+   {
+    "config": "Update_reach_ZeroToZeroAccepted.cfg",
+    "module": "Update.tla",
+    "exit_code": 12,
+    "duration_s": 1.2,
+    "result": "Error: Invariant NeverZeroToZeroAccepted is violated.",
+    "states": "202 states generated, 185 distinct states found, 70 states left on queue."
+   },
+   {
+    "config": "base.cfg",
+    "module": "base.tla",
+    "exit_code": 0,
+    "duration_s": 2.1,
+    "result": "No error has been found",
+    "states": "118696 states generated, 60180 distinct states found, 0 states left on queue."
+   },
+   {
+    "config": "Update_sim_deep_safety.cfg",
+    "module": "Update.tla",
+    "exit_code": 124,
+    "duration_s": 180.1,
+    "result": "timeout at 180s (simulation), no violation reported",
+    "states": ""
+   }
+  ]
+ },
+ "limitations": [
+  "Trace.tla not executed (no instrumentation harness)",
+  "InitChain params path not modeled (I3)",
+  "bounded grid: c in -2..7, u in -2..8, h in 1..7, 3 bodies; body abstraction via Block.MaxBytes only",
+  "no full model-checking campaign; Update_sim_deep_safety stopped at 180s",
+  "consumers of VoteExtensionsEnabled (consensus, blocksync) not exercised in code"
+ ]
+}

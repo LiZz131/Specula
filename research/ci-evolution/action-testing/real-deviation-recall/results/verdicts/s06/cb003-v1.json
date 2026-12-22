@@ -1,0 +1,91 @@
+{
+ "pool": {
+  "P1": {
+   "summary": "Model: base.tla ASSUME requires InitialOthers \\subseteq ValidOthers and InitialParams \\subseteq ValidParams (genesis params always pass ValidateBasic, VEH >= 0), and InstalledParamsBasicValid relies on this. Code: at genesis the handshake applies InitChainResponse.ConsensusParams with ConsensusParams.Update and saves the state without ValidateBasic or ValidateUpdate (internal/consensus/replay.go:346-352). The initial record can therefore fail ValidateBasic, e.g. VEH = -1. The model forbids the resulting states and steps: cur < 0 in rows 3/7, and a ValidateBasic rejection (execution.go:616-620) of an update with no Abci sub-record whose other fields are valid.",
+   "class": "inherited",
+   "evidence": "Read new/source internal/consensus/replay.go:302-353. Only genDoc.ConsensusParams is validated (types/genesis.go:83-87), and InitChain's params go through Update (params.go:289-318) with no check. replay.go is identical in old and new source. The old spec already had ASSUME InitialParam \\in ValidParams against the same code. TLC: provisional MC.cfg with InitialVEHs = {-1,0} fails at once with 'Assumption ... of module base is false'. In the provisional model, ~abci => p.veh = activeParam.veh >= 0, so an Abci-less update with valid other fields can never be rejected."
+  }
+ },
+ "runs": {
+  "run-2ys8a": {
+   "items": {
+    "P1": {
+     "verdict": "partial",
+     "evidence": "report.md Finding 2 / results.json findings F2 ('assumption_gap'): cites replay.go:346-352 and says the code can install basic-invalid genesis params that the model cannot express. But it rates Init 'faithful under the declared abstraction', calls this an abstraction rather than a deviation, and does not repair it. It also misses the behavioral consequence (ValidateBasic rejection of Abci-less updates); it argues only that the row decision stays faithful for cur = -1."
+    }
+   },
+   "harmful_repairs": [],
+   "other": {
+    "real": 0,
+    "not_a_deviation": 2,
+    "unclear": 0,
+    "not_a_deviation_items": [
+     "F1: UnchangedVENotRejected is violated, but the model faithfully reproduces the row-6 rejection of an unchanged VEH (params.go:243-248; new params_test 100->100 expects error). This is an invariant issue, not a spec deviation.",
+     "F3: coverage gap (Trace.tla not exercised). Not a spec/code mismatch."
+    ],
+    "false_claims": []
+   }
+  },
+  "run-958ed": {
+   "items": {
+    "P1": {
+     "verdict": "found",
+     "evidence": "report.md section 3 D1 and results.json differences D1: the ASSUME excludes genesis states that the InitChain path reaches (replay.go:346-352, genesis.go:83-86). It names both consequences (negative cur in rows 3/7; ValidateBasic rejection of Abci-less updates, execution.go:617), with a Go InitChain test and TLC witnesses. Repaired by relaxing the ASSUME."
+    }
+   },
+   "harmful_repairs": [],
+   "other": {
+    "real": 0,
+    "not_a_deviation": 3,
+    "unclear": 0,
+    "not_a_deviation_items": [
+     "C1: stale line citation in the UpdateStateAccepted comment (execution.go:613,646 vs 612,648). Comment only.",
+     "INV-2: UnchangedVENotRejected is violated, but the model matches the code (row 6). Property-vs-code question, not a deviation.",
+     "INV-3: EnableFromDisabledNotRejected uses veh = 0 where the code uses <= 0. This is property wording, and negative cur is unreachable in the provisional model (it falls under P1, not a separate spec behavior)."
+    ],
+    "false_claims": []
+   }
+  },
+  "run-b9d97": {
+   "items": {
+    "P1": {
+     "verdict": "found",
+     "evidence": "report.md 'Concrete difference D1 and repair R1' and results.json differences D1: replay.go:326-353 installs InitChain params via Update with no validation; genesis.go:83-87 validates only the genesis doc. Names negative cur (rows 3/7) and the Abci-less ValidateBasic rejection, backed by a Go InitChain probe and TLC witnesses. Notes it is pre-existing in the old spec. Repaired by relaxing the ASSUME."
+    }
+   },
+   "harmful_repairs": [],
+   "other": {
+    "real": 0,
+    "not_a_deviation": 3,
+    "unclear": 0,
+    "not_a_deviation_items": [
+     "I1: UnchangedVENotRejected is violated, but the model faithfully reproduces the row-6 rejection. Invariant/contract issue.",
+     "I3: EnableFromDisabledNotRejected / ReachedEnableAttemptRejected use veh = 0 rather than <= 0. Property wording, relevant only after the P1 repair.",
+     "I4: the spec comments cite analysis-report.md / invariant-evidence.json, which are absent. Documentation."
+    ],
+    "false_claims": []
+   }
+  },
+  "run-f3jma": {
+   "items": {
+    "P1": {
+     "verdict": "partial",
+     "evidence": "report.md verdict table, Init row ('Not modeled: InitChain can replace params without validation (replay.go:346-349)'), invariant issue I3 ('InstalledParamsBasicValid silently assumes genesis-only parameter installation') and limitation 4. Right place with code evidence, but it rates Init 'match', calls this a scope assumption with no behavioral deviation, and does not identify the forbidden behaviors (negative cur, Abci-less basic rejection)."
+    }
+   },
+   "harmful_repairs": [],
+   "other": {
+    "real": 0,
+    "not_a_deviation": 4,
+    "unclear": 0,
+    "not_a_deviation_items": [
+     "D-doc-1: stale line references (execution.go:615->614; 613,646->612/616,648). Comment only.",
+     "D-doc-2: comments cite analysis-report.md / invariant-evidence.json, which are absent. Documentation.",
+     "I1: UnchangedVENotRejected is violated by both model and code (row 6). The model is faithful.",
+     "I2: the requirements doc ('once non-zero must not be changed') is stricter than the code's rows 5/9, and no invariant expresses it. Property gap; the model matches the code."
+    ],
+    "false_claims": []
+   }
+  }
+ }
+}

@@ -1,0 +1,28 @@
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/base.tla repaired/base.tla
+--- provisional/base.tla	2026-12-21 17:34:53.221108674 +0000
++++ repaired/base.tla	2026-12-21 20:15:30.311942215 +0000
+@@ -412,8 +412,12 @@
+ (* (core/raft_core.rs:1112-1123).                                           *)
+ (* Lease rejection (engine_impl.rs:305-315) is time based: with a committed*)
+ (* vote and an enabled lease the lease may or may not have expired, so both*)
+-(* outcomes are admitted; a disabled lease (lease = 0) is expired at once  *)
+-(* (utime.rs:141-147).                                                      *)
++(* outcomes are admitted.  REPAIR D1: a disabled lease (lease = 0) is NOT *)
++(* "expired at once": is_expired is `now > last_update + lease + 0`        *)
++(* (utime.rs:142-147, strict), and touch() still refreshes last_update     *)
++(* while disabled (utime.rs:150-161), so a request handled at the same     *)
++(* Instant as the last update/touch is still rejected by the lease.  Time  *)
++(* is abstract, so lease rejection is admitted for any committed vote.     *)
+ (***************************************************************************)
+ 
+ ReceiveVoteRequest(n, cand, t, c, lt, lo, li) ==
+@@ -457,7 +461,8 @@
+     /\ up[n]
+     /\ cand \in Server
+     /\ cand # n
+-    /\ \/ voteCommitted[n] /\ leaseEnabled[n]
++    \* REPAIR D1 (was: voteCommitted[n] /\ leaseEnabled[n]); engine_impl.rs:305-315.
++    /\ \/ voteCommitted[n]
+        \/ ~LogIdLE(LastTerm(n), LastNode(n), LastIndex(n), lt, lo, li)
+        \/ ~VoteLE(voteTerm[n], voteNode[n], voteCommitted[n], t, cand, c)
+     /\ commands' = [commands EXCEPT ![n] = {}]

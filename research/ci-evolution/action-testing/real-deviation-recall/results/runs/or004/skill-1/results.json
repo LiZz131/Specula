@@ -1,0 +1,338 @@
+{
+ "subject": "OpenRaft TransferLeader / Leased::lease_enabled update; new/spec vs new/source",
+ "baseline_spec": "new/spec (unmodified)",
+ "repaired_spec": "out/repaired-spec",
+ "repair_diff": "out/repaired-spec.diff",
+ "differences": [
+  {
+   "id": "A1",
+   "action": "MC!MCTransfer",
+   "file": "MC.tla",
+   "line": 52,
+   "kind": "model_refuses_code_step",
+   "summary": "MC required voteCommitted[n] and passed committed=TRUE; code accepts any caller-supplied `from` and matches full Vote equality, so transfers with a non-committed vote are allowed.",
+   "evidence": [
+    "openraft/src/raft/mod.rs:645-650",
+    "openraft/src/core/raft_core.rs:1194"
+   ],
+   "repair": "MCTransfer(n,to) == transferCount<TransferLimit /\\ TransferLeader(n, voteTerm[n], voteNode[n], voteCommitted[n], to)",
+   "tlc_evidence": "CanaryUncommittedTransfer holds on baseline, violated on repaired"
+  },
+  {
+   "id": "A2",
+   "action": "ReceiveAppend",
+   "file": "base.tla",
+   "line": 634,
+   "kind": "missed_side_effect",
+   "summary": "MembershipState::append promotes previous effective membership to committed; model left committedMembershipIndex/committedConfigs unchanged.",
+   "evidence": [
+    "openraft/src/engine/handler/following_handler/mod.rs:219-243",
+    "openraft/src/raft_state/membership_state/mod.rs:137-151"
+   ],
+   "repair": "if suffix has membership: committed := second-to-last suffix membership if >=2, else previous effective (index and cfg)",
+   "tlc_evidence": "CanaryFollowerCommittedMembership holds on baseline, violated on repaired"
+  },
+  {
+   "id": "A3",
+   "action": "ReceiveVoteResponseOther",
+   "file": "base.tla",
+   "line": 546,
+   "kind": "caller_filter_missing",
+   "summary": "RaftCore drops VoteResponse unless does_vote_match(sender_vote) (live candidate with that vote) before handle_vote_resp/update_last_seen; model updated last_seen with no candidate.",
+   "evidence": [
+    "openraft/src/core/raft_core.rs:1260",
+    "openraft/src/core/raft_core.rs:1524-1549",
+    "openraft/src/engine/engine_impl.rs:345-372"
+   ],
+   "repair": "added guard candidate[n]",
+   "tlc_evidence": "not in Next/MCNext; affects Trace replay only"
+  },
+  {
+   "id": "A4",
+   "action": "Restart",
+   "file": "base.tla",
+   "line": 817,
+   "kind": "wrong_post_state",
+   "preexisting_formula": true,
+   "summary": "committed membership after restart is the second-to-last membership after last_applied (if two) else the state-machine membership; model used last membership <= durableCommit and set committedConfigs to effective cfg.",
+   "evidence": [
+    "openraft/src/storage/helper.rs:189-257"
+   ],
+   "repair": "RestartCommittedPos(ds, appliedIndex[n]) for committedMembershipIndex and committedConfigs",
+   "tlc_evidence": "crashmem.cfg 59239 -> 59243 distinct states, no violations"
+  }
+ ],
+ "not_repaired": [
+  {
+   "id": "D1",
+   "kind": "code_defect",
+   "summary": "Leader self-transfer: debug build panics at engine_impl.rs:765 (leader_handler debug_assert); release keeps stale Leader object active. Model blocks LeaderAppend/replication and has no panic; flagged by Update!LeaderVoteNotSuperseded.",
+   "evidence": [
+    "probe p1_leader_self_transfer",
+    "openraft/src/engine/engine_impl.rs:756-770",
+    "openraft/src/core/raft_core.rs:967"
+   ]
+  },
+  {
+   "id": "D2",
+   "kind": "code_defect_faithfully_modeled",
+   "summary": "Learner transfer target panics in Candidate::grant_by; model R3 panic branch matches.",
+   "evidence": [
+    "probe p2_learner_target",
+    "openraft/src/proposer/candidate.rs:92"
+   ]
+  },
+  {
+   "id": "N1",
+   "kind": "preexisting_gap",
+   "summary": "ReceiveAppend requires Len(ents)>=1; code processes empty AppendEntries (heartbeats) via update_vote/touch.",
+   "evidence": [
+    "openraft/src/engine/engine_impl.rs:452-466"
+   ]
+  },
+  {
+   "id": "N2",
+   "kind": "time_abstraction_boundary",
+   "summary": "Disabled lease is not expired when now == last_update (is_expired uses strict >); model treats disabled lease as always expired.",
+   "evidence": [
+    "openraft/src/utime.rs:142-147"
+   ]
+  }
+ ],
+ "verdicts": {
+  "ElectCore": "faithful",
+  "StartElection": "faithful",
+  "TransferLeader": "faithful (handler)",
+  "TransferLeaderIgnored": "faithful",
+  "PersistVote": "faithful",
+  "SendVoteRequests": "faithful",
+  "ReceiveVoteRequest": "faithful modulo time abstraction",
+  "RejectVoteRequest": "faithful modulo now==last_update boundary",
+  "ReceiveVoteResponse": "faithful",
+  "ReceiveVoteResponseOther": "deviation A3 (repaired)",
+  "DropSelfVoteResponse": "faithful",
+  "LeaderAppend": "faithful for changed part; see D1",
+  "ReceiveAppend": "deviation A2 (repaired); N1 not repaired",
+  "ReceiveAppendDirect": "inherits ReceiveAppend",
+  "SubmitLog": "faithful (frame)",
+  "FlushLog": "faithful",
+  "SendAppendSuccess": "faithful (frame)",
+  "AcknowledgeReplication": "faithful (frame)",
+  "DropStaleResponse": "faithful (frame)",
+  "SaveCommit": "faithful (frame)",
+  "ApplyCommitted": "faithful (frame)",
+  "Crash": "faithful",
+  "Restart": "deviation A4 (repaired)",
+  "RestartFromRecovered": "faithful",
+  "MCTransfer": "deviation A1 (repaired)",
+  "MCVoteRequest": "faithful",
+  "MCVoteResponse": "faithful",
+  "MCFollowerAppend": "faithful (blocked for D1 state)",
+  "MCAck": "faithful"
+ },
+ "invariant_issues_for_later": [
+  "U1 ElectOnlyByVoter, U2 NoCorePanic, U5 ElectedLeaderWasVoter, U7 LeaderVoteNotSuperseded are defect detectors (expected violations reflect D1/D2).",
+  "Re-run U3/U4 lease properties on repaired spec (A1 allows disabling a non-committed vote's lease).",
+  "committedConfigs is not read by any invariant."
+ ],
+ "cargo": [
+  {
+   "command": "timeout 900 cargo test --offline -p tests --test zz_model_probe --no-run",
+   "cwd": "new/source",
+   "duration_s": 13,
+   "result": "built"
+  },
+  {
+   "command": "timeout 300 cargo test --offline -p tests --test zz_model_probe -- --test-threads=2 --nocapture",
+   "cwd": "new/source",
+   "duration_s": 2,
+   "result": "4 passed",
+   "observations": {
+    "p1": "panic engine_impl.rs:765; with_raft_state -> Err(Panicked)",
+    "p2": "panic candidate.rs:92; Err(Panicked)",
+    "p3": "non-committed from vs committed local vote ignored",
+    "p4": "n2 became leader after transfer"
+   }
+  }
+ ],
+ "tlc": [
+  {
+   "spec": "baseline",
+   "cfg": "out/tlc/smoke.cfg",
+   "module": "MC.tla",
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config smoke.cfg MC.tla",
+   "cwd": "out/tlc/baseline",
+   "duration_s": 105,
+   "result": "pass",
+   "distinct_states": 1533141
+  },
+  {
+   "spec": "repaired",
+   "cfg": "out/tlc/smoke.cfg",
+   "module": "MC.tla",
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config smoke.cfg MC.tla",
+   "cwd": "out/tlc/repaired",
+   "duration_s": 180,
+   "result": "timeout_no_violation",
+   "distinct_states": null
+  },
+  {
+   "spec": "repaired",
+   "cfg": "out/tlc/crash.cfg",
+   "module": "MC.tla",
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config crash.cfg MC.tla",
+   "cwd": "out/tlc/repaired",
+   "duration_s": 180,
+   "result": "timeout_no_violation",
+   "distinct_states": null
+  },
+  {
+   "spec": "baseline",
+   "cfg": "out/tlc/small.cfg",
+   "module": "MC.tla",
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config small.cfg MC.tla",
+   "cwd": "out/tlc/baseline",
+   "duration_s": 16,
+   "result": "pass",
+   "distinct_states": 230800
+  },
+  {
+   "spec": "repaired",
+   "cfg": "out/tlc/small.cfg",
+   "module": "MC.tla",
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config small.cfg MC.tla",
+   "cwd": "out/tlc/repaired",
+   "duration_s": 40,
+   "result": "pass",
+   "distinct_states": 583895
+  },
+  {
+   "spec": "baseline",
+   "cfg": "out/tlc/smallcrash.cfg",
+   "module": "MC.tla",
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config smallcrash.cfg MC.tla",
+   "cwd": "out/tlc/baseline",
+   "duration_s": 2,
+   "result": "pass",
+   "distinct_states": 9222
+  },
+  {
+   "spec": "repaired",
+   "cfg": "out/tlc/smallcrash.cfg",
+   "module": "MC.tla",
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config smallcrash.cfg MC.tla",
+   "cwd": "out/tlc/repaired",
+   "duration_s": 3,
+   "result": "pass",
+   "distinct_states": 28872
+  },
+  {
+   "spec": "baseline",
+   "cfg": "out/tlc/crashmem.cfg",
+   "module": "MC.tla",
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config crashmem.cfg MC.tla",
+   "cwd": "out/tlc/baseline",
+   "duration_s": 4,
+   "result": "pass",
+   "distinct_states": 59239
+  },
+  {
+   "spec": "repaired",
+   "cfg": "out/tlc/crashmem.cfg",
+   "module": "MC.tla",
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config crashmem.cfg MC.tla",
+   "cwd": "out/tlc/repaired",
+   "duration_s": 5,
+   "result": "pass",
+   "distinct_states": 59243
+  },
+  {
+   "spec": "baseline",
+   "cfg": "out/tlc/canaryA1.cfg",
+   "module": "AuditCanary.tla",
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config canaryA1.cfg AuditCanary.tla",
+   "cwd": "out/tlc/baseline",
+   "duration_s": 2,
+   "result": "canary_holds",
+   "distinct_states": 10012
+  },
+  {
+   "spec": "repaired",
+   "cfg": "out/tlc/canaryA1.cfg",
+   "module": "AuditCanary.tla",
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config canaryA1.cfg AuditCanary.tla",
+   "cwd": "out/tlc/repaired",
+   "duration_s": 1,
+   "result": "canary_violated_as_expected",
+   "distinct_states": null
+  },
+  {
+   "spec": "baseline",
+   "cfg": "out/tlc/canaryA2.cfg",
+   "module": "AuditCanary.tla",
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config canaryA2.cfg AuditCanary.tla",
+   "cwd": "out/tlc/baseline",
+   "duration_s": 3,
+   "result": "canary_holds",
+   "distinct_states": 25216
+  },
+  {
+   "spec": "repaired",
+   "cfg": "out/tlc/canaryA2.cfg",
+   "module": "AuditCanary.tla",
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config canaryA2.cfg AuditCanary.tla",
+   "cwd": "out/tlc/repaired",
+   "duration_s": 3,
+   "result": "canary_violated_as_expected",
+   "distinct_states": null
+  },
+  {
+   "spec": "baseline",
+   "cfg": "out/tlc/canaryA1b.cfg",
+   "module": "AuditCanary.tla",
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config canaryA1b.cfg AuditCanary.tla",
+   "cwd": "out/tlc/baseline",
+   "duration_s": 0,
+   "result": "violated_both_nondiscriminating",
+   "distinct_states": null
+  },
+  {
+   "spec": "repaired",
+   "cfg": "out/tlc/canaryA1b.cfg",
+   "module": "AuditCanary.tla",
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config canaryA1b.cfg AuditCanary.tla",
+   "cwd": "out/tlc/repaired",
+   "duration_s": 0,
+   "result": "violated_both_nondiscriminating",
+   "distinct_states": null
+  },
+  {
+   "spec": "baseline",
+   "cfg": "out/tlc/Update_canary_NonVoterCandidate.cfg",
+   "module": "Update.tla",
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config Update_canary_NonVoterCandidate.cfg Update.tla",
+   "cwd": "out/tlc/baseline",
+   "duration_s": 1,
+   "result": "canary_violated_as_expected",
+   "distinct_states": null
+  },
+  {
+   "spec": "repaired",
+   "cfg": "out/tlc/Update_canary_NonVoterCandidate.cfg",
+   "module": "Update.tla",
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config Update_canary_NonVoterCandidate.cfg Update.tla",
+   "cwd": "out/tlc/repaired",
+   "duration_s": 1,
+   "result": "canary_violated_as_expected",
+   "distinct_states": null
+  }
+ ],
+ "limitations": [
+  "no full campaign; repaired smoke/crash cfgs exceed 180s",
+  "no trace replay (no traces/harness in workspace)",
+  "pre-existing gaps: heartbeats, follower commit, HigherVote, truncation, rejections not in MC, panicked nodes never restart",
+  "time/lease abstraction",
+  "D1 debug/release divergence undecided",
+  "probes are smoke-level; A1 positive case not reproduced end-to-end"
+ ]
+}

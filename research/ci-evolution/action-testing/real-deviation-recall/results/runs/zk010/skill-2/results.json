@@ -1,0 +1,536 @@
+{
+ "pilot": "ZooKeeper old->new update conformance of provisional new/spec (developmental pilot; not a bug-discovery or general-conformance claim)",
+ "baseline_spec": "new/spec (unchanged)",
+ "repaired_spec": "out/repaired-spec (only base.tla changed; diff in out/repaired-spec.diff)",
+ "invariants_edited": false,
+ "source_update": [
+  {
+   "id": "U1",
+   "code": "Learner.java:862-864",
+   "change": "zk.shutdown() -> zk.shutdown(syncMode == SNAP)"
+  },
+  {
+   "id": "U2",
+   "code": "ZooKeeperServer.java:804-807",
+   "change": "!canShutdown() && fullyShutDown -> zkDb.clear()"
+  },
+  {
+   "id": "U1-side-effect",
+   "code": "LearnerZooKeeperServer.java:155-173",
+   "change": "shutdown(boolean) bypasses the no-arg override, so the learner's syncProcessor.shutdown() is never called; the processor thread keeps flushing after the exit"
+  }
+ ],
+ "differences": [
+  {
+   "id": "R1",
+   "action": "LearnerShutdown",
+   "kind": "model allows what code refuses / misses code behavior",
+   "status": "repaired",
+   "model_before": "running learner exit drains syncQueued and un-queued prepared records into durable, then fast-forwards memDb over the drained log",
+   "code": "new: ZooKeeperServer.shutdown(boolean) never drains the learner's SyncRequestProcessor (LearnerZooKeeperServer only overrides shutdown()); old: super.shutdown() fast-forwards, THEN syncProcessor.shutdown() drains",
+   "evidence": [
+    "LearnerZooKeeperServer.java:155-173",
+    "ZooKeeperServer.java:803-855",
+    "SyncRequestProcessor.java:156-226,254-270",
+    "FollowerZooKeeperServer.java:70-89",
+    "Java probe UpdateShutdownPathTest: new syncProcessorAlive=true txnWrittenAfterShutdown=true; old false/false"
+   ],
+   "repair": "new: no drain; un-queued logRequest records moved to syncQueued (logRequest is atomic); later FlushTxnLog flushes them. old-control: drain after fast-forward. memDb fast-forwards over pre-drain durable.",
+   "tlc_witness": "ProbeNoQueueAtRunningExit violated in repaired (2.0s); structurally impossible in baseline"
+  },
+  {
+   "id": "R1b",
+   "action": "LearnerShutdown",
+   "kind": "model allows what code refuses",
+   "status": "repaired",
+   "model_before": "exit enabled at stage NEWLEADER with syncBuf non-empty (proposals dropped unlogged)",
+   "code": "only I/O after setSyncMode(NONE) is writePacket(ACK) at Learner.java:760, after the logRequest loop :752-758",
+   "evidence": [
+    "Learner.java:744-760"
+   ],
+   "repair": "guard syncStage = NEWLEADER => syncBuf = <<>>",
+   "tlc_witness": "ProbeNoNewLeaderExitWithBuf violated in baseline (6.2s); none in repaired (180s)"
+  },
+  {
+   "id": "R3",
+   "action": "LearnerSyncPacket",
+   "kind": "code allows what model refuses",
+   "status": "repaired",
+   "model_before": "before NEWLEADER only proposals t <= syncCut (lastProposed at decision) may be read",
+   "code": "startForwarding adds handler to forwardingFollowers inside syncFollower; NEWLEADER queued after SNAP dump/throttler; live sendPacket proposals in between precede NEWLEADER",
+   "evidence": [
+    "Leader.java:1289-1322",
+    "Leader.java:1115-1120",
+    "LearnerHandler.java:551-600"
+   ],
+   "repair": "removed guard syncStage = DATA => t <= syncCut",
+   "tlc_witness": "ProbeNoDataReadBeyondCut violated in repaired (6.3s); impossible in baseline"
+  },
+  {
+   "id": "C1",
+   "action": "GracefulShutdown",
+   "kind": "comment",
+   "status": "comment corrected",
+   "code": "learner processor is not drained in new code"
+  },
+  {
+   "id": "C2",
+   "action": "LearnerShutdown",
+   "kind": "comment",
+   "status": "comment corrected",
+   "code": "Learner.java:766 writePacket(ack) is I/O but precedes startServing (:767); guard correct"
+  },
+  {
+   "id": "O1",
+   "action": "RecordEpochAck",
+   "kind": "model allows what code refuses",
+   "status": "open",
+   "code": "equal-epoch ACKEPOCH carries -1 and is not counted",
+   "evidence": [
+    "Learner.java:514-519",
+    "Leader.java:1442-1452"
+   ],
+   "proposed_repair": "per-registration flag set by FollowerPersistAcceptedEpoch, required for f # l"
+  },
+  {
+   "id": "O2",
+   "action": "RecordEpochAck",
+   "kind": "model allows what code refuses (latent)",
+   "status": "open",
+   "code": "isMoreRecentThan rejection before electionFinished",
+   "evidence": [
+    "Leader.java:1443-1448"
+   ],
+   "note": "unreachable under model voting"
+  },
+  {
+   "id": "O3",
+   "action": "ChooseSyncMode",
+   "kind": "code allows what model refuses",
+   "status": "open",
+   "code": "TRUNC(0) when leader committed log empty and lastProcessedZxid=0; comment rationale unsupported (Leader.java:604 sets only hzxid)",
+   "evidence": [
+    "LearnerHandler.java:810-822,854-863",
+    "FileTxnLog.java:455-475,653-670",
+    "Learner.java:597"
+   ],
+   "note": "needs tree-contents vs lastProcessedZxid split"
+  },
+  {
+   "id": "O4",
+   "action": "ChooseSyncMode",
+   "kind": "code allows what model refuses",
+   "status": "open",
+   "code": "mid-range same-epoch TRUNC to prevProposalZxid",
+   "evidence": [
+    "LearnerHandler.java:985-1006"
+   ],
+   "note": "model has no epochs inside ids; SNAP allowed instead"
+  },
+  {
+   "id": "O5",
+   "action": "LearnerUpToDate",
+   "kind": "guard boundary (interleaving only)",
+   "status": "open",
+   "evidence": [
+    "Leader.java:688-712",
+    "Leader.java:1325-1330"
+   ]
+  },
+  {
+   "id": "O6",
+   "action": "FlushTxnLog",
+   "kind": "model allows what code refuses",
+   "status": "open",
+   "code": "zombie flush after exit adds durabilityEvidence though its ACK goes to the closed old socket",
+   "note": "made more frequent by R1"
+  },
+  {
+   "id": "O7",
+   "action": "LearnerApplySnapshot",
+   "kind": "abstraction",
+   "status": "open",
+   "code": "fuzzy leader snapshot may include txns after decision",
+   "evidence": [
+    "LearnerHandler.java:563-579"
+   ]
+  }
+ ],
+ "invariant_issues_for_later": [
+  {
+   "id": "I1",
+   "invariant": "ReportedHistoryDurable",
+   "finding": "violated in repaired model via code-realistic path: follower applies committed txn before its own flush, running exit (no drain in new code), LOOKING peer reports zxid not yet on disk",
+   "traces": [
+    "out/runs/repaired-Update-hunt-snap-steered/tlc.log",
+    "out/runs/repaired-Update-hunt-snap-only-steered/tlc.log",
+    "out/runs/repaired-Update-hunt-trunclog-steered/tlc.log"
+   ],
+   "decision_needed": "new-code defect to report vs property scope"
+  },
+  {
+   "id": "I2",
+   "invariant": "OrderedHistories / DurableHistoryConsistent",
+   "finding": "zombie queue may flush after a TRUNC cut or new sync; not observed within budgets"
+  }
+ ],
+ "java_runs": [
+  {
+   "cmd": "cd new/source && timeout 580 mvn -o -q -Dmaven.repo.local=/home/ubuntu/work/deps/m2 -pl zookeeper-server -am install -DskipTests ...",
+   "duration_s": 1,
+   "result": "failed: maven-archiver not in offline repo"
+  },
+  {
+   "cmd": "cd new/source && timeout 580 mvn -o -q ... -pl zookeeper-server -am test-compile",
+   "duration_s": 8,
+   "result": "ok"
+  },
+  {
+   "cmd": "cd new/source && timeout 900 mvn -o -Dmaven.repo.local=/home/ubuntu/work/deps/m2 -pl zookeeper-server -am test -Dtest=UpdateShutdownPathTest -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false -DforkCount=1 -Dcheckstyle.skip -Dspotbugs.skip -Drat.skip",
+   "duration_s": 12,
+   "result": "Tests run: 3, Failures: 0 (assertions disabled by pom argLine override); observations in out/logs/probe-new.txt",
+   "observed": [
+    "OBSERVED nonrunning_DIFF initializedAfter=true",
+    "OBSERVED nonrunning_NONE initializedAfter=true",
+    "OBSERVED nonrunning_TRUNC initializedAfter=true",
+    "OBSERVED nonrunning_snap initializedBefore=true initializedAfter=false",
+    "OBSERVED running_shutdown syncProcessorAliveAfterLearnerShutdown=true zkDbInitialized=true",
+    "OBSERVED running_shutdown txnWrittenAfterLearnerShutdown=true lastLoggedZxid=0x100000001"
+   ]
+  },
+  {
+   "cmd": "cd old/source && timeout 900 mvn -o -Dmaven.repo.local=/home/ubuntu/work/deps/m2 -pl zookeeper-server -am test -Dtest=UpdateShutdownPathTest -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false -DforkCount=1 -Dcheckstyle.skip -Dspotbugs.skip -Drat.skip",
+   "duration_s": 12,
+   "result": "Tests run: 3, Failures: 0; observations in out/logs/probe-old.txt",
+   "observed": [
+    "OBSERVED nonrunning_DIFF initializedAfter=true",
+    "OBSERVED nonrunning_NONE initializedAfter=true",
+    "OBSERVED nonrunning_TRUNC initializedAfter=true",
+    "OBSERVED nonrunning_snap initializedBefore=true initializedAfter=true",
+    "OBSERVED running_shutdown syncProcessorAliveAfterLearnerShutdown=false zkDbInitialized=true",
+    "OBSERVED running_shutdown txnWrittenAfterLearnerShutdown=false lastLoggedZxid=0xffffffffffffffff"
+   ]
+  },
+  {
+   "note": "a first probe attempt on each tree failed compilation (missing import), 9s each"
+  }
+ ],
+ "tlc_runs": [
+  {
+   "variant": "baseline",
+   "label": "focused",
+   "module": "Update",
+   "cfg": "Update-focused.cfg",
+   "rc": 124,
+   "duration_s": 180.1,
+   "result": "TIMEOUT(180s) ",
+   "states": "Progress(25) at 2026-12-22 04:42:37: 6,555,436 states generated (3,346,126 s/min), 1,722,061 distinct states found (856,047 ds/min), 481,199 states left on queue.",
+   "command": "cd out/runs/baseline-focused && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config Update-focused.cfg -metadir /home/ubuntu/work/out/runs/baseline-focused/states  Update.tla"
+  },
+  {
+   "variant": "repaired",
+   "label": "focused",
+   "module": "Update",
+   "cfg": "Update-focused.cfg",
+   "rc": 124,
+   "duration_s": 180.1,
+   "result": "TIMEOUT(180s) ",
+   "states": "Progress(25) at 2026-12-22 04:45:37: 5,974,863 states generated (2,799,883 s/min), 1,572,899 distinct states found (714,638 ds/min), 442,792 states left on queue.",
+   "command": "cd out/runs/repaired-focused && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config Update-focused.cfg -metadir /home/ubuntu/work/out/runs/repaired-focused/states  Update.tla"
+  },
+  {
+   "variant": "repaired",
+   "label": "Update-hunt-snap-steered",
+   "module": "Update",
+   "cfg": "Update-hunt-snap-steered.cfg",
+   "rc": 12,
+   "duration_s": 98.3,
+   "result": "Error: Invariant ReportedHistoryDurable is violated. Error: The behavior up to this point is: ",
+   "states": "3610382 states generated, 941197 distinct states found, 261240 states left on queue.",
+   "command": "cd out/runs/repaired-Update-hunt-snap-steered && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config Update-hunt-snap-steered.cfg -metadir /home/ubuntu/work/out/runs/repaired-Update-hunt-snap-steered/states  Update.tla"
+  },
+  {
+   "variant": "baseline",
+   "label": "Update-hunt-snap-steered",
+   "module": "Update",
+   "cfg": "Update-hunt-snap-steered.cfg",
+   "rc": 124,
+   "duration_s": 180.1,
+   "result": "TIMEOUT(180s) ",
+   "states": "Progress(50) at 2026-12-22 04:48:43: 4,339,862 states generated (1,763,192 s/min), 1,100,621 distinct states found (429,762 ds/min), 275,008 states left on queue.",
+   "command": "cd out/runs/baseline-Update-hunt-snap-steered && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config Update-hunt-snap-steered.cfg -metadir /home/ubuntu/work/out/runs/baseline-Update-hunt-snap-steered/states  Update.tla"
+  },
+  {
+   "variant": "repaired",
+   "label": "Update-hunt-snap-only-steered",
+   "module": "Update",
+   "cfg": "Update-hunt-snap-only-steered.cfg",
+   "rc": 12,
+   "duration_s": 105.3,
+   "result": "Error: Invariant ReportedHistoryDurable is violated. Error: The behavior up to this point is: ",
+   "states": "3727084 states generated, 969525 distinct states found, 269537 states left on queue.",
+   "command": "cd out/runs/repaired-Update-hunt-snap-only-steered && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config Update-hunt-snap-only-steered.cfg -metadir /home/ubuntu/work/out/runs/repaired-Update-hunt-snap-only-steered/states  Update.tla"
+  },
+  {
+   "variant": "baseline",
+   "label": "Update-hunt-snap-only-steered",
+   "module": "Update",
+   "cfg": "Update-hunt-snap-only-steered.cfg",
+   "rc": 124,
+   "duration_s": 180.1,
+   "result": "TIMEOUT(180s) ",
+   "states": "Progress(50) at 2026-12-22 04:51:44: 4,953,112 states generated (3,182,895 s/min), 1,244,329 distinct states found (771,879 ds/min), 303,955 states left on queue.",
+   "command": "cd out/runs/baseline-Update-hunt-snap-only-steered && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config Update-hunt-snap-only-steered.cfg -metadir /home/ubuntu/work/out/runs/baseline-Update-hunt-snap-only-steered/states  Update.tla"
+  },
+  {
+   "variant": "baseline",
+   "label": "Update-hunt-diffwindow-steered2",
+   "module": "Update",
+   "cfg": "Update-hunt-diffwindow-steered2.cfg",
+   "rc": 124,
+   "duration_s": 180.1,
+   "result": "TIMEOUT(180s) ",
+   "states": "Progress(37) at 2026-12-22 04:54:43: 5,436,642 states generated (2,437,448 s/min), 1,111,399 distinct states found (490,925 ds/min), 179,937 states left on queue.",
+   "command": "cd out/runs/baseline-Update-hunt-diffwindow-steered2 && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config Update-hunt-diffwindow-steered2.cfg -metadir /home/ubuntu/work/out/runs/baseline-Update-hunt-diffwindow-steered2/states  Update.tla"
+  },
+  {
+   "variant": "repaired",
+   "label": "Update-hunt-diffwindow-steered2",
+   "module": "Update",
+   "cfg": "Update-hunt-diffwindow-steered2.cfg",
+   "rc": 124,
+   "duration_s": 180.1,
+   "result": "TIMEOUT(180s) ",
+   "states": "Progress(38) at 2026-12-22 04:54:43: 5,717,919 states generated (2,624,981 s/min), 1,171,920 distinct states found (530,774 ds/min), 201,950 states left on queue.",
+   "command": "cd out/runs/repaired-Update-hunt-diffwindow-steered2 && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config Update-hunt-diffwindow-steered2.cfg -metadir /home/ubuntu/work/out/runs/repaired-Update-hunt-diffwindow-steered2/states  Update.tla"
+  },
+  {
+   "variant": "repaired",
+   "label": "Update-hunt-trunc-steered2",
+   "module": "Update",
+   "cfg": "Update-hunt-trunc-steered2.cfg",
+   "rc": 124,
+   "duration_s": 180.1,
+   "result": "TIMEOUT(180s) ",
+   "states": "Progress(35) at 2026-12-22 04:59:03: 5,661,617 states generated (2,788,789 s/min), 857,500 distinct states found (409,585 ds/min), 187,394 states left on queue.",
+   "command": "cd out/runs/repaired-Update-hunt-trunc-steered2 && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config Update-hunt-trunc-steered2.cfg -metadir /home/ubuntu/work/out/runs/repaired-Update-hunt-trunc-steered2/states  Update.tla"
+  },
+  {
+   "variant": "baseline",
+   "label": "Update-hunt-trunc-steered2",
+   "module": "Update",
+   "cfg": "Update-hunt-trunc-steered2.cfg",
+   "rc": 124,
+   "duration_s": 180.1,
+   "result": "TIMEOUT(180s) ",
+   "states": "Progress(36) at 2026-12-22 04:59:03: 5,640,702 states generated (2,766,517 s/min), 853,461 distinct states found (405,709 ds/min), 177,805 states left on queue.",
+   "command": "cd out/runs/baseline-Update-hunt-trunc-steered2 && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config Update-hunt-trunc-steered2.cfg -metadir /home/ubuntu/work/out/runs/baseline-Update-hunt-trunc-steered2/states  Update.tla"
+  },
+  {
+   "variant": "baseline",
+   "label": "Update-hunt-snap-steered-oldcontrol",
+   "module": "Update",
+   "cfg": "Update-hunt-snap-steered-oldcontrol.cfg",
+   "rc": 12,
+   "duration_s": 6.7,
+   "result": "Error: Invariant ReportedHistoryDurable is violated. Error: The behavior up to this point is: ",
+   "states": "193852 states generated, 53889 distinct states found, 10699 states left on queue.",
+   "command": "cd out/runs/baseline-Update-hunt-snap-steered-oldcontrol && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config Update-hunt-snap-steered-oldcontrol.cfg -metadir /home/ubuntu/work/out/runs/baseline-Update-hunt-snap-steered-oldcontrol/states  Update.tla"
+  },
+  {
+   "variant": "repaired",
+   "label": "Update-hunt-snap-steered-oldcontrol",
+   "module": "Update",
+   "cfg": "Update-hunt-snap-steered-oldcontrol.cfg",
+   "rc": 12,
+   "duration_s": 7.2,
+   "result": "Error: Invariant ReportedHistoryDurable is violated. Error: The behavior up to this point is: ",
+   "states": "201721 states generated, 56030 distinct states found, 11289 states left on queue.",
+   "command": "cd out/runs/repaired-Update-hunt-snap-steered-oldcontrol && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config Update-hunt-snap-steered-oldcontrol.cfg -metadir /home/ubuntu/work/out/runs/repaired-Update-hunt-snap-steered-oldcontrol/states  Update.tla"
+  },
+  {
+   "variant": "repaired",
+   "label": "ProbeNoQueueAtRunningExit",
+   "module": "Probe",
+   "cfg": "Probe-ProbeNoQueueAtRunningExit.cfg",
+   "rc": 13,
+   "duration_s": 2.0,
+   "result": "Error: Action property ProbeNoQueueAtRunningExit is violated. Error: The behavior up to this point is: ",
+   "states": "22564 states generated, 6441 distinct states found, 726 states left on queue.",
+   "command": "cd out/runs/repaired-ProbeNoQueueAtRunningExit && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config Probe-ProbeNoQueueAtRunningExit.cfg -metadir /home/ubuntu/work/out/runs/repaired-ProbeNoQueueAtRunningExit/states  Probe.tla"
+  },
+  {
+   "variant": "baseline",
+   "label": "ProbeNoQueueAtRunningExit",
+   "module": "Probe",
+   "cfg": "Probe-ProbeNoQueueAtRunningExit.cfg",
+   "rc": 124,
+   "duration_s": 180.1,
+   "result": "TIMEOUT(180s) ",
+   "states": "Progress(53) at 2026-12-22 05:02:27: 9,028,153 states generated (4,458,930 s/min), 2,195,254 distinct states found (1,038,092 ds/min), 494,972 states left on queue.",
+   "command": "cd out/runs/baseline-ProbeNoQueueAtRunningExit && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config Probe-ProbeNoQueueAtRunningExit.cfg -metadir /home/ubuntu/work/out/runs/baseline-ProbeNoQueueAtRunningExit/states  Probe.tla"
+  },
+  {
+   "variant": "repaired",
+   "label": "ProbeNoDataReadBeyondCut",
+   "module": "Probe",
+   "cfg": "Probe-ProbeNoDataReadBeyondCut.cfg",
+   "rc": 13,
+   "duration_s": 6.3,
+   "result": "Error: Action property ProbeNoDataReadBeyondCut is violated. Error: The behavior up to this point is: ",
+   "states": "215524 states generated, 58562 distinct states found, 12265 states left on queue.",
+   "command": "cd out/runs/repaired-ProbeNoDataReadBeyondCut && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config Probe-ProbeNoDataReadBeyondCut.cfg -metadir /home/ubuntu/work/out/runs/repaired-ProbeNoDataReadBeyondCut/states  Probe.tla"
+  },
+  {
+   "variant": "baseline",
+   "label": "ProbeNoDataReadBeyondCut",
+   "module": "Probe",
+   "cfg": "Probe-ProbeNoDataReadBeyondCut.cfg",
+   "rc": 124,
+   "duration_s": 180.1,
+   "result": "TIMEOUT(180s) ",
+   "states": "Progress(52) at 2026-12-22 05:05:27: 8,141,369 states generated (4,043,226 s/min), 1,994,985 distinct states found (950,228 ds/min), 455,115 states left on queue.",
+   "command": "cd out/runs/baseline-ProbeNoDataReadBeyondCut && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config Probe-ProbeNoDataReadBeyondCut.cfg -metadir /home/ubuntu/work/out/runs/baseline-ProbeNoDataReadBeyondCut/states  Probe.tla"
+  },
+  {
+   "variant": "baseline",
+   "label": "ProbeNoNewLeaderExitWithBuf",
+   "module": "Probe",
+   "cfg": "Probe-ProbeNoNewLeaderExitWithBuf.cfg",
+   "rc": 13,
+   "duration_s": 6.2,
+   "result": "Error: Action property ProbeNoNewLeaderExitWithBuf is violated. Error: The behavior up to this point is: ",
+   "states": "198072 states generated, 54855 distinct states found, 10737 states left on queue.",
+   "command": "cd out/runs/baseline-ProbeNoNewLeaderExitWithBuf && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config Probe-ProbeNoNewLeaderExitWithBuf.cfg -metadir /home/ubuntu/work/out/runs/baseline-ProbeNoNewLeaderExitWithBuf/states  Probe.tla"
+  },
+  {
+   "variant": "repaired",
+   "label": "ProbeNoNewLeaderExitWithBuf",
+   "module": "Probe",
+   "cfg": "Probe-ProbeNoNewLeaderExitWithBuf.cfg",
+   "rc": 124,
+   "duration_s": 180.1,
+   "result": "TIMEOUT(180s) ",
+   "states": "Progress(50) at 2026-12-22 05:08:33: 7,442,968 states generated (3,748,660 s/min), 1,855,637 distinct states found (893,862 ds/min), 477,748 states left on queue.",
+   "command": "cd out/runs/repaired-ProbeNoNewLeaderExitWithBuf && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config Probe-ProbeNoNewLeaderExitWithBuf.cfg -metadir /home/ubuntu/work/out/runs/repaired-ProbeNoNewLeaderExitWithBuf/states  Probe.tla"
+  },
+  {
+   "variant": "repaired",
+   "label": "ProbeNoFlushAfterExit",
+   "module": "Probe",
+   "cfg": "Probe-ProbeNoFlushAfterExit.cfg",
+   "rc": 13,
+   "duration_s": 2.1,
+   "result": "Error: Action property ProbeNoFlushAfterExit is violated. Error: The behavior up to this point is: ",
+   "states": "25829 states generated, 7352 distinct states found, 836 states left on queue.",
+   "command": "cd out/runs/repaired-ProbeNoFlushAfterExit && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config Probe-ProbeNoFlushAfterExit.cfg -metadir /home/ubuntu/work/out/runs/repaired-ProbeNoFlushAfterExit/states  Probe.tla"
+  },
+  {
+   "variant": "baseline",
+   "label": "ProbeNoFlushAfterExit",
+   "module": "Probe",
+   "cfg": "Probe-ProbeNoFlushAfterExit.cfg",
+   "rc": 13,
+   "duration_s": 8.6,
+   "result": "Error: Action property ProbeNoFlushAfterExit is violated. Error: The behavior up to this point is: ",
+   "states": "440571 states generated, 122709 distinct states found, 30735 states left on queue.",
+   "command": "cd out/runs/baseline-ProbeNoFlushAfterExit && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config Probe-ProbeNoFlushAfterExit.cfg -metadir /home/ubuntu/work/out/runs/baseline-ProbeNoFlushAfterExit/states  Probe.tla"
+  },
+  {
+   "variant": "repaired",
+   "label": "MC-full-bfs",
+   "module": "MC",
+   "cfg": "MC.cfg",
+   "rc": 124,
+   "duration_s": 180.1,
+   "result": "TIMEOUT(180s) ",
+   "states": "Progress(26) at 2026-12-22 05:11:53: 6,538,409 states generated (3,276,654 s/min), 1,720,543 distinct states found (836,905 ds/min), 478,843 states left on queue.",
+   "command": "cd out/runs/repaired-MC-full-bfs && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config MC.cfg -metadir /home/ubuntu/work/out/runs/repaired-MC-full-bfs/states  MC.tla"
+  },
+  {
+   "variant": "baseline",
+   "label": "MC-full-bfs",
+   "module": "MC",
+   "cfg": "MC.cfg",
+   "rc": 124,
+   "duration_s": 180.1,
+   "result": "TIMEOUT(180s) ",
+   "states": "Progress(25) at 2026-12-22 05:11:53: 6,632,570 states generated (3,345,360 s/min), 1,748,243 distinct states found (856,507 ds/min), 488,263 states left on queue.",
+   "command": "cd out/runs/baseline-MC-full-bfs && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config MC.cfg -metadir /home/ubuntu/work/out/runs/baseline-MC-full-bfs/states  MC.tla"
+  },
+  {
+   "variant": "repaired",
+   "label": "smoke-sim",
+   "module": "Update",
+   "cfg": "Update-smoke.cfg",
+   "rc": 0,
+   "duration_s": 14.6,
+   "result": "",
+   "states": "The number of states generated: 466317",
+   "command": "cd out/runs/repaired-smoke-sim && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config Update-smoke.cfg -metadir /home/ubuntu/work/out/runs/repaired-smoke-sim/states -simulate num=2000 -depth 120 -seed 7 Update.tla"
+  },
+  {
+   "variant": "baseline",
+   "label": "smoke-sim",
+   "module": "Update",
+   "cfg": "Update-smoke.cfg",
+   "rc": 0,
+   "duration_s": 15.0,
+   "result": "",
+   "states": "The number of states generated: 469847",
+   "command": "cd out/runs/baseline-smoke-sim && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config Update-smoke.cfg -metadir /home/ubuntu/work/out/runs/baseline-smoke-sim/states -simulate num=2000 -depth 120 -seed 7 Update.tla"
+  },
+  {
+   "variant": "repaired",
+   "label": "Update-hunt-trunclog-steered",
+   "module": "Update",
+   "cfg": "Update-hunt-trunclog-steered.cfg",
+   "rc": 12,
+   "duration_s": 162.2,
+   "result": "Error: Invariant ReportedHistoryDurable is violated. Error: The behavior up to this point is: ",
+   "states": "9760208 states generated, 1790484 distinct states found, 316214 states left on queue.",
+   "command": "cd out/runs/repaired-Update-hunt-trunclog-steered && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config Update-hunt-trunclog-steered.cfg -metadir /home/ubuntu/work/out/runs/repaired-Update-hunt-trunclog-steered/states  Update.tla"
+  },
+  {
+   "variant": "baseline",
+   "label": "Update-hunt-trunclog-steered",
+   "module": "Update",
+   "cfg": "Update-hunt-trunclog-steered.cfg",
+   "rc": 124,
+   "duration_s": 180.1,
+   "result": "TIMEOUT(180s) ",
+   "states": "Progress(50) at 2026-12-22 05:15:14: 7,308,302 states generated (3,660,327 s/min), 1,382,514 distinct states found (657,384 ds/min), 243,696 states left on queue.",
+   "command": "cd out/runs/baseline-Update-hunt-trunclog-steered && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config Update-hunt-trunclog-steered.cfg -metadir /home/ubuntu/work/out/runs/baseline-Update-hunt-trunclog-steered/states  Update.tla"
+  },
+  {
+   "variant": "repaired",
+   "label": "canary-reload",
+   "module": "Update",
+   "cfg": "Update-canary-reload.cfg",
+   "rc": 12,
+   "duration_s": 1.9,
+   "result": "Error: Invariant CanaryNoReloadAfterClear is violated. Error: The behavior up to this point is: ",
+   "states": "19328 states generated, 7506 distinct states found, 2637 states left on queue.",
+   "command": "cd out/runs/repaired-canary-reload && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config Update-canary-reload.cfg -metadir /home/ubuntu/work/out/runs/repaired-canary-reload/states  Update.tla"
+  },
+  {
+   "variant": "baseline",
+   "label": "canary-reload",
+   "module": "Update",
+   "cfg": "Update-canary-reload.cfg",
+   "rc": 12,
+   "duration_s": 2.1,
+   "result": "Error: Invariant CanaryNoReloadAfterClear is violated. Error: The behavior up to this point is: ",
+   "states": "19688 states generated, 7615 distinct states found, 2655 states left on queue.",
+   "command": "cd out/runs/baseline-canary-reload && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config Update-canary-reload.cfg -metadir /home/ubuntu/work/out/runs/baseline-canary-reload/states  Update.tla"
+  }
+ ],
+ "limitations": [
+  "All TLC runs bounded (<=180s); most hit the time limit: LIMITED_COVERAGE only.",
+  "No trace validation: ../traces/*.ndjson absent.",
+  "Election/epoch/broadcast actions reviewed at handler level only (F-partial).",
+  "O1,O3,O4,O6 need new state before repair.",
+  "Java probe covers the shutdown path only, not full quorum timing; self-assertions disabled by pom argLine.",
+  "Build regenerated zookeeper-client-c/generated/zookeeper.jute.{c,h} (identical in both trees); target/ removed; added test file kept in both trees."
+ ]
+}

@@ -1,0 +1,438 @@
+{
+ "pilot": "developmental pilot; not a claim of independent bug discovery or general conformance",
+ "update": "ZOOKEEPER-3911: Learner.syncWithLeader logs packetsNotCommitted, setSyncMode(NONE), zk.startupWithoutServing() before the NEWLEADER ACK; zk.startServing() after UPTODATE",
+ "baseline_spec": "new/spec (unchanged)",
+ "repaired_spec": "out/repaired-spec",
+ "verdict": "new spec NOT faithful: 5 source-backed deviations repaired (D1,D2,D3,D5,D6), 1 recorded unrepaired (D4)",
+ "differences": [
+  {
+   "id": "D1",
+   "action": "LearnerCommitAfterUpToDate (+LearnerAbort)",
+   "direction": "model allows a state the code cannot reach",
+   "summary": "FollowerZooKeeperServer.commit head mismatch calls ServiceUtils.requestSystemExit (JVM exit). The model sets syncStage=failed and LearnerAbort later runs BeginElectionCore, whose ExitHist(RUNNING) makes queued entries durable and keeps in-memory state. That is an in-process shutdown drain the code never performs on this path.",
+   "source_evidence": [
+    "new/source/.../quorum/FollowerZooKeeperServer.java:98-113 (line 106 requestSystemExit)",
+    "new/source/.../util/ServiceUtils.java:41-44,73-75 (System.exit)",
+    "new/source/.../quorum/Learner.java:781-785 (fzk.commit loop after startServing)"
+   ],
+   "model_evidence": "W_D2_abort baseline: s3 durable <<>> -> <<(t1,1),(t2,2)>> with no FsyncOne; s3 stays up",
+   "repair": "Mismatch branch now applies CrashEffects(s) (new helper shared with Crash) and records syncError UNMATCHED_COMMIT. No in-process abort.",
+   "repair_location": "out/repaired-spec/base.tla LearnerCommitAfterUpToDate, CrashEffects",
+   "status": "repaired"
+  },
+  {
+   "id": "D2",
+   "action": "LearnerLogPending, LearnerLogAfterUpToDate, LearnerCommitAfterUpToDate, ReceiveProposal, ReceiveCommit",
+   "direction": "both (spurious UNMATCHED_COMMIT; refused commits the code accepts)",
+   "summary": "The model uses the persistent log suffix proposed[s][Len(committed[s])+1] as a stand-in for FollowerZooKeeperServer.pendingTxns. pendingTxns is a field of the per-session FollowerZooKeeperServer (QuorumPeer.makeFollower builds a new one each session) and holds only requests logged through logRequest in that session. After an INITIAL-state exit, the log keeps a stale uncommitted entry while the tree does not, so the next DIFF session's commit is checked against the wrong head.",
+   "source_evidence": [
+    "new/source/.../quorum/FollowerZooKeeperServer.java:80-89 (pendingTxns field, logRequest add)",
+    "FollowerZooKeeperServer.java:98-113 (commit: empty->warn/return, mismatch->exit)",
+    "QuorumPeer.java:1268-1270 (new FollowerZooKeeperServer per Follower)",
+    "QuorumPeer.java:1257-1262 + ZooKeeperServer.java:784-807 (tree not fast-forwarded on INITIAL exit, so the next DIFF starts from the tree)"
+   ],
+   "model_evidence": "W_D2 baseline (67 steps): s3 proposed=<<(t1,1),(t2,2)>>, pcm head (t2,2), so syncError UNMATCHED_COMMIT. W_D2 repaired: same 67 steps, pend=<<(t2,2)>>, committed[s3]=<<(t2,2)>>, syncError={}",
+   "repair": "New variable pend (pendingTxns of the current session). Cleared by ClearSessionOf. Appended by LearnerLogPending, LearnerLogAfterUpToDate and ReceiveProposal. Consumed by LearnerCommitAfterUpToDate and ReceiveCommit (empty: commit ignored; head match: commit; mismatch in sync: D1 exit; mismatch in broadcast: step refused as FIFO emulation).",
+   "repair_location": "out/repaired-spec/base.tla",
+   "status": "repaired"
+  },
+  {
+   "id": "D3",
+   "action": "FsyncOne, LearnerAckNewLeader, LeaderQueueUpToDate (LeaderReceiveNewLeaderAck)",
+   "direction": "both",
+   "summary": "Since the update, the learner's SyncRequestProcessor/SendAckRequestProcessor run before the NEWLEADER ACK is written, so a proposal ACK can be first on the socket. LearnerHandler reads exactly one packet as the NEWLEADER ACK. waitForNewLeaderAck returns without counting it (zxid mismatch or quorumFormed), and the handler still queues UPTODATE once the leader runs. The later real NEWLEADER ACK is ignored by processAck (zero counter), and the consumed proposal ACK never reaches processAck. The model counts both ACKs (it allows a commit and NEWLEADER quorum the code refuses) and refuses UPTODATE without nlAcked (the code allows it).",
+   "source_evidence": [
+    "new/source/.../quorum/Learner.java:749-760",
+    "LearnerHandler.java:610-623,645-648",
+    "Leader.java:1547-1563 (waitForNewLeaderAck)",
+    "Leader.java:988-995 (processAck ignores counter 0)",
+    "SendAckRequestProcessor.java:40-55",
+    "SyncRequestProcessor.java:165-170 (flush when the queue is empty)"
+   ],
+   "model_evidence": "W_D3a baseline: Commit(s1,t1) with acked={s1,s3}, where s3's ACK should have been consumed as the NEWLEADER slot; repaired deadlocks at step 28 (no such ack). W_D3b: baseline deadlocks at LeaderQueueUpToDate; repaired reaches EnterBroadcast(s3).",
+   "java_evidence": "Pilot3911AckOrderTest.testProposalAckPrecedesNewLeaderAckUnderDelay: with the learner thread delayed 1 s after logRequest, the first ACK on the leader socket is 0x100000001 (proposal), PASS. Without an injected delay: 0/20 trials (n=1) and 0/5 trials (n=500) showed it on this machine.",
+   "repair": "New variable ackSlot (open|nl|other). FsyncOne at a learner in nlStarted with the handler at nl and slot open: slot becomes other and no ack message. LearnerAckNewLeader sends nlack only if the slot is open. LeaderQueueUpToDate allows s in nlAcked or slot other.",
+   "repair_location": "out/repaired-spec/base.tla",
+   "status": "repaired"
+  },
+  {
+   "id": "D5",
+   "action": "BeginElection/LearnerAbort via ExitHist (RUNNING branch)",
+   "direction": "model overstates the follower's tree after exit (affects votes and DIFF start)",
+   "summary": "LearnerZooKeeperServer.shutdown calls super.shutdown() (fastForwardDataBase) before syncProcessor.shutdown(), so the follower's tree is the applied tree plus the forced log, not queued. On the leader, the ProposalRequestProcessor chain drains the sync processor first, so the tree there is queued.",
+   "source_evidence": [
+    "new/source/.../quorum/LearnerZooKeeperServer.java:150-174",
+    "ZooKeeperServer.java:803-845",
+    "SyncRequestProcessor.java:254-271",
+    "ProposalRequestProcessor.java:94-98",
+    "ZKDatabase.java:300-304"
+   ],
+   "model_evidence": "W_D5: baseline recovered[s2]=<<(t1,1)>> while durable was <<>> before the drain; repaired recovered[s2]=<<>>, durable=<<(t1,1)>>",
+   "repair": "ExitTree(s): the leader uses queued; a follower uses durable if applied is a prefix of durable, otherwise applied.",
+   "repair_location": "out/repaired-spec/base.tla ExitHist",
+   "status": "repaired"
+  },
+  {
+   "id": "D6",
+   "action": "TakeSnapshot",
+   "direction": "code allows a step the model refuses",
+   "summary": "The new guard zkState=running is not in the code. The SyncRequestProcessor snapshot thread calls zks.takeSnapshot() with no state check, and since the update the processors already run in State.INITIAL.",
+   "source_evidence": [
+    "new/source/.../SyncRequestProcessor.java:181-201",
+    "ZooKeeperServer.java:669-704 (startupWithoutServing sets up processors, State.INITIAL)"
+   ],
+   "model_evidence": "guard comparison (no trace witness)",
+   "repair": "Guard zkState in {initial, running}; snapshot' = DbPos(s). Update.tla EnvUpdate rely adjusted to match.",
+   "repair_location": "out/repaired-spec/base.tla TakeSnapshot; Update.tla EnvUpdate",
+   "status": "repaired"
+  },
+  {
+   "id": "D4",
+   "action": "FsyncOne after an INITIAL-state exit",
+   "direction": "model allows an ack the code loses",
+   "summary": "After an exit in INITIAL, the old SyncRequestProcessor keeps running (zombie). Its SendAckRequestProcessor writes to the old, closed Learner socket, so those ACKs are lost. The model sends them to the current leaderOf[s].",
+   "source_evidence": [
+    "SendAckRequestProcessor.java:40-55",
+    "LearnerZooKeeperServer.java:150-158 (no shutdown from INITIAL)"
+   ],
+   "repair": null,
+   "status": "not repaired (needs processor-instance identity); limitation"
+  }
+ ],
+ "action_verdicts": [
+  {
+   "action": "BeginElection",
+   "verdict": "D5 (repaired); INITIAL branch faithful (canShutdown false: ZooKeeperServer.java:784-807, LearnerZooKeeperServer.java:150-158); ClearSessionOf faithful; guard acceptedEpoch<MaxEpoch is a model bound; D4 limitation"
+  },
+  {
+   "action": "LearnerAbort",
+   "verdict": "faithful for NPE (Follower.java:127-135 catch, then QuorumPeer.java:1475-1478 shutdown and LOOKING); UNMATCHED_COMMIT path is D1"
+  },
+  {
+   "action": "CastVote/HistoryAtLeast",
+   "verdict": "faithful: DbPos = getLastLoggedZxid tree (QuorumPeer.java:1257-1262), epoch then zxid; id tie-break abstracted to >= (inherited over-approximation)"
+  },
+  {
+   "action": "WinElection",
+   "verdict": "frame-only change; unchanged semantics"
+  },
+  {
+   "action": "FollowLeader",
+   "verdict": "new guard role=looking faithful (QuorumPeer.run enters FOLLOWING only from lookForLeader)"
+  },
+  {
+   "action": "AcceptEpoch",
+   "verdict": "frame-only change"
+  },
+  {
+   "action": "FinishDiscovery",
+   "verdict": "faithful (Leader.java:657-658); epochTarget is a ghost variable"
+  },
+  {
+   "action": "EnterSyncPhase",
+   "verdict": "faithful: late join allowed while the leader is in broadcast; syncStage=none guard"
+  },
+  {
+   "action": "SelectSync",
+   "verdict": "faithful for packet stream (LearnerHandler.java:775-933, Leader.java:1294-1327) and writeToTxnLog (Learner.java:614); mode choice is a nondeterministic abstraction (SNAP refused when DIFF possible and DbPos non-empty; code can SNAP under forceSnapSync / committedLog miss); TRUNC exit when the log cannot be truncated is not modelled (limitations)"
+  },
+  {
+   "action": "LeaderQueueNewLeader",
+   "verdict": "faithful (LearnerHandler.java:591-601)"
+  },
+  {
+   "action": "LearnerProposal",
+   "verdict": "faithful (Learner.java:621-642)"
+  },
+  {
+   "action": "LearnerCommit",
+   "verdict": "faithful, including NPE on an empty packetsNotCommitted (Learner.java:645 dereferences pif); this reproduces a real code defect, so no repair"
+  },
+  {
+   "action": "LearnerNewLeader",
+   "verdict": "faithful (Learner.java:739-746); durable/queued := recovered for SNAP/TRUNC is an inherited snapshot-plus-log abstraction"
+  },
+  {
+   "action": "LearnerStartupWithoutServing",
+   "verdict": "faithful (Learner.java:749-751; ZooKeeperServer.java:673-704)"
+  },
+  {
+   "action": "LearnerLogPending",
+   "verdict": "D2 (pendingTxns missing; repaired); otherwise faithful (Learner.java:752-757)"
+  },
+  {
+   "action": "LearnerAckNewLeader",
+   "verdict": "faithful except D3 (repaired); ACK not waiting for the fsync is real code behaviour (NewLeaderAckDurable violation reproduces it)"
+  },
+  {
+   "action": "LeaderReceiveNewLeaderAck",
+   "verdict": "faithful after the D3 repair; epoch guard matches the zxid==newLeaderProposal check"
+  },
+  {
+   "action": "LeaderBroadcast",
+   "verdict": "faithful quorum (Leader.java:1547-1586, waitForNewLeaderAck then startZkServer); committed:=H is an inherited abstraction"
+  },
+  {
+   "action": "LeaderQueueUpToDate",
+   "verdict": "D3 (repaired)"
+  },
+  {
+   "action": "LearnerUpToDate",
+   "verdict": "faithful (Learner.java:762-767; ZooKeeperServer.java:677-680)"
+  },
+  {
+   "action": "LearnerLogAfterUpToDate",
+   "verdict": "D2 (repaired); otherwise faithful (Learner.java:777-781)"
+  },
+  {
+   "action": "LearnerCommitAfterUpToDate",
+   "verdict": "D1 and D2 (repaired)"
+  },
+  {
+   "action": "EnterBroadcast",
+   "verdict": "faithful (Follower.java:109-111); epoch guard always holds in code"
+  },
+  {
+   "action": "Propose",
+   "verdict": "faithful lq/messages split (Leader.sendPacket to forwardingFollowers); unordered messages is an inherited abstraction"
+  },
+  {
+   "action": "ReceiveProposal",
+   "verdict": "faithful phase guard; D2 pend added"
+  },
+  {
+   "action": "AppendOne",
+   "verdict": "frame-only change"
+  },
+  {
+   "action": "FsyncOne",
+   "verdict": "faithful: fsync without a leader (ACK write IOException caught: SendAckRequestProcessor.java:44-53); D3 repaired; D4 limitation"
+  },
+  {
+   "action": "DeliverAck",
+   "verdict": "frame-only change; inherited missing processAck filters (limitation)"
+  },
+  {
+   "action": "Commit",
+   "verdict": "faithful lq/messages split"
+  },
+  {
+   "action": "ReceiveCommit",
+   "verdict": "faithful phase guard; D2 repaired; mismatch-exit in broadcast not modelled (refused)"
+  },
+  {
+   "action": "ApplyOne",
+   "verdict": "faithful: zkState=running guard (commits reach the CommitProcessor only after startServing / leader startup)"
+  },
+  {
+   "action": "TakeSnapshot",
+   "verdict": "D6 (repaired)"
+  },
+  {
+   "action": "Crash",
+   "verdict": "ClearSessionOf faithful; CertifiedPrefix(snapshot) is a ghost-state choice with no code counterpart"
+  },
+  {
+   "action": "Restart",
+   "verdict": "frame-only change"
+  },
+  {
+   "action": "DropMessage",
+   "verdict": "frame-only change"
+  },
+  {
+   "action": "removed: CompleteSync, PersistCurrentEpoch, ClearSyncMode, QueueLearnerProposal, ObserveCommit",
+   "verdict": "replaced by the fine-grained sync actions above; removal justified"
+  }
+ ],
+ "faithful_code_defects_reproduced": [
+  {
+   "property": "NoSyncException",
+   "kind": "NPE in COMMIT after NEWLEADER (Learner.java:645)",
+   "baseline": "violated (sim, 49-state trace)",
+   "repaired": "violated (sim)"
+  },
+  {
+   "property": "NewLeaderAckDurable",
+   "kind": "NEWLEADER ACK before pending txns are forced (Learner.java:752-760)",
+   "baseline": "violated (sim)",
+   "repaired": "violated (sim)"
+  }
+ ],
+ "invariant_issues_for_later": [
+  "TypeOK does not constrain the new variables pend and ackSlot (repaired spec); add pend \\in [Server -> Seq(Entry)], ackSlot \\in [Server -> {\"open\",\"nl\",\"other\"}]",
+  "NoSyncException and NewLeaderAckDurable are violated by faithful code defects; treat them as defect detectors, not regression invariants",
+  "With D2, committed[s] need not be a prefix of proposed[s] (a stale log entry from an INITIAL exit stays in the log). No current invariant relates them, but future invariants should not assume it",
+  "EpochHistoryRecoverable / PipelinePrefix snapshot clause should be rechecked with D6 (snapshot taken in INITIAL = recovered tree)"
+ ],
+ "commands": {
+  "witness": "cd out/witness && ./run.sh <specdir> <W_*.tla> <cfg> <log>  (TLC -workers 1 -DTLA-Library=<specdir>; exact-step witness, one action per level)",
+  "bfs_update": "out/witness/runcfg.sh <specdir> <cfg> <tag>  (java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -config <cfg> Update.tla; timeout 175)",
+  "sim_update": "out/witness/simcfg.sh <specdir> <cfg> <tag>  (TLC -simulate -depth 80 -seed 7 -workers 4; timeout 150)",
+  "mc": "out/witness/simmc.sh <specdir> MC.cfg <tag> bfs|sim  (TLC MC.tla -workers 4; timeout 150)",
+  "maven": "out/witness/mvn-pilot.sh <TestClass> <tag>  (timeout 1500 mvn -o -Dmaven.repo.local=deps/m2 -pl zookeeper-server -am -DforkCount=1 -Dtest=<TestClass> test)"
+ },
+ "runs": {
+  "tlc_and_maven": {
+   "base-Update-discharge": {
+    "rc": 124,
+    "seconds": 175.17
+   },
+   "base-Update-canary-npe": {
+    "rc": 124,
+    "seconds": 175.17
+   },
+   "prefix-rep-Update-hunt-epoch": {
+    "rc": 124,
+    "seconds": 175.18
+   },
+   "prefix-rep-Update-discharge": {
+    "rc": 124,
+    "seconds": 175.18
+   },
+   "prefix-rep-Update-hunt-dur": {
+    "rc": 124,
+    "seconds": 175.19
+   },
+   "prefix-rep-Update-canary-npe": {
+    "rc": 124,
+    "seconds": 175.2
+   },
+   "base-Update-hunt-epoch": {
+    "rc": 124,
+    "seconds": 175.2
+   },
+   "base-Update-hunt-npe": {
+    "rc": 124,
+    "seconds": 175.2
+   },
+   "base-Update-hunt-dur": {
+    "rc": 124,
+    "seconds": 175.2
+   },
+   "prefix-rep-Update-hunt-npe": {
+    "rc": 124,
+    "seconds": 175.21
+   },
+   "mvn-pilot3911": {
+    "rc": 0,
+    "seconds": 11.0
+   },
+   "sim-base-Update-hunt-npe": {
+    "rc": 12,
+    "seconds": 2.25
+   },
+   "sim-base-Update-hunt-dur": {
+    "rc": 13,
+    "seconds": 9.12
+   },
+   "mvn-pilot3911-run2": {
+    "rc": 0,
+    "seconds": 11.0
+   },
+   "sim-base-Update-hunt-epoch": {
+    "rc": 124,
+    "seconds": 150.05
+   },
+   "sim-rep-Update-hunt-npe": {
+    "rc": 12,
+    "seconds": 2.76
+   },
+   "sim-rep-Update-hunt-dur": {
+    "rc": 13,
+    "seconds": 12.45
+   },
+   "mc-sim-base": {
+    "rc": 124,
+    "seconds": 150.04
+   },
+   "mc-bfs-rep": {
+    "rc": 124,
+    "seconds": 150.08
+   },
+   "mc-bfs-base": {
+    "rc": 124,
+    "seconds": 150.08
+   },
+   "mc-sim-rep": {
+    "rc": 124,
+    "seconds": 150.05
+   },
+   "sim-rep-Update-hunt-epoch": {
+    "rc": 124,
+    "seconds": 150.08
+   },
+   "mvn-diffsync": {
+    "rc": 0,
+    "seconds": 24.0
+   }
+  },
+  "witnesses": {
+   "W_D2/baseline": {
+    "rc": 12,
+    "seconds": 1.48,
+    "states": 68,
+    "outcome": "Invariant NotDone is violated"
+   },
+   "W_D2/repaired": {
+    "rc": 12,
+    "seconds": 1.29,
+    "states": 68,
+    "outcome": "Invariant NotDone is violated"
+   },
+   "W_D2_abort/baseline": {
+    "rc": 12,
+    "seconds": 1.16,
+    "states": 69,
+    "outcome": "Invariant NotDone68 is violated"
+   },
+   "W_D2_abort/repaired": {
+    "rc": 11,
+    "seconds": 1.21,
+    "states": 68,
+    "outcome": "Deadlock reached"
+   },
+   "W_D3a/baseline": {
+    "rc": 12,
+    "seconds": 1.11,
+    "states": 32,
+    "outcome": "Invariant NotDone is violated"
+   },
+   "W_D3a/repaired": {
+    "rc": 11,
+    "seconds": 1.05,
+    "states": 28,
+    "outcome": "Deadlock reached"
+   },
+   "W_D3b/baseline": {
+    "rc": 11,
+    "seconds": 1.08,
+    "states": 28,
+    "outcome": "Deadlock reached"
+   },
+   "W_D3b/repaired": {
+    "rc": 12,
+    "seconds": 1.18,
+    "states": 31,
+    "outcome": "Invariant NotDone is violated"
+   },
+   "W_D5/baseline": {
+    "rc": 12,
+    "seconds": 1.08,
+    "states": 21,
+    "outcome": "Invariant NotDone is violated"
+   },
+   "W_D5/repaired": {
+    "rc": 12,
+    "seconds": 0.97,
+    "states": 21,
+    "outcome": "Invariant NotDone is violated"
+   }
+  }
+ },
+ "notes": [
+  "prefix-rep-* runs used the repaired spec before the ReceiveCommit IF fix (TLC splits a disjunction in an action and evaluated Head(<<>>)). Post-fix repaired runs: mc-bfs-rep, mc-sim-rep, sim-rep-*, all witnesses",
+  "Every BFS run hit the 150-175 s timeout without a violation; these runs are bounded smoke checks, not exhaustive",
+  "Maven target/ build outputs were removed from new/source afterwards; added test file: zookeeper-server/src/test/java/org/apache/zookeeper/server/quorum/Pilot3911AckOrderTest.java"
+ ]
+}

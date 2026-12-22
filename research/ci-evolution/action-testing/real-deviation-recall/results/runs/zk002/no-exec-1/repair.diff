@@ -1,0 +1,398 @@
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/base.tla repaired/base.tla
+--- provisional/base.tla	2026-12-21 05:30:29.000000000 +0000
++++ repaired/base.tla	2026-12-21 18:06:40.764211134 +0000
+@@ -23,6 +23,15 @@
+ (*               durable = fsynced transaction-log history.               *)
+ (*   snapshot  - newest persisted snapshot history.                        *)
+ (*   Persisted(s) - what FileTxnSnapLog.restore rebuilds.                  *)
++(*                                                                         *)
++(* PROPOSED REPAIRS (out/report.md; baseline preserved in new/spec):       *)
++(*   R1 ReceiveSyncCommit guard + ReceiveSyncCommitNoPacket: COMMIT read    *)
++(*      while packetsNotCommitted is empty (cleared at L:757) throws at     *)
++(*      L:645-646 and ends the FOLLOWING session.                           *)
++(*   R2 preemptAck + FsyncOne/SendNewLeaderAck: a SyncThread ACK written    *)
++(*      before the NEWLEADER ACK is consumed by LH:613-623 as the NEWLEADER *)
++(*      ACK (rejected by Ldr:1551-1563); the NEWLEADER ACK is not counted.  *)
++(*   Both reproduce code defects; invariants are unchanged.                 *)
+ (***************************************************************************)
+ EXTENDS Naturals, Integers, Sequences, FiniteSets, TLC
+ 
+@@ -69,13 +78,18 @@
+           pending,      \* FZK:80 pendingTxns of the current FollowerZooKeeperServer
+           nlAckSent,    \* learner processed NEWLEADER and wrote its ACK (L:760)
+           nlAcks,       \* leader newLeaderProposal ack set (Ldr:1546-1586)
+-          zkState       \* ZooKeeperServer state of the current role session
++          zkState,      \* ZooKeeperServer state of the current role session
++          \* REPAIR R2 (see out/report.md): txn whose SendAckRequestProcessor ACK
++          \* was written to the leader stream before the NEWLEADER ACK in the
++          \* current sync session (Nil if none).  LH:613-623 reads that ACK as
++          \* the NEWLEADER ACK; Ldr:1555-1563 rejects its zxid.
++          preemptAck
+ 
+ electionVars == <<role, phase, leaderOf, acceptedEpoch, currentEpoch,
+                   votes, leadersByEpoch, epochSet>>
+ histVars == <<proposed, queued, appended, durable, committed, applied, snapshot>>
+ syncVars == <<syncMode, syncSource, syncJustified, syncBuf, syncCommits,
+-              syncStarted, pending, nlAckSent, nlAcks>>
++              syncStarted, pending, nlAckSent, nlAcks, preemptAck>>
+ 
+ allVars == <<up, role, phase, leaderOf,
+              acceptedEpoch, currentEpoch,
+@@ -86,7 +100,7 @@
+              syncMode, syncSource, syncJustified,
+              usedTxn, rollbackAuthorized,
+              epochSet, syncBuf, syncCommits, syncStarted, pending, nlAckSent,
+-             nlAcks, zkState>>
++             nlAcks, zkState, preemptAck>>
+ 
+ -----------------------------------------------------------------------------
+ (* Helpers *)
+@@ -216,6 +230,7 @@
+     /\ nlAckSent = [s \in Server |-> FALSE]
+     /\ nlAcks = [s \in Server |-> {}]
+     /\ zkState = [s \in Server |-> "NONE"]
++    /\ preemptAck = [s \in Server |-> Nil]
+ 
+ -----------------------------------------------------------------------------
+ (***************************************************************************)
+@@ -268,6 +283,7 @@
+     /\ nlAckSent' = [nlAckSent EXCEPT ![s] = FALSE]
+     /\ nlAcks' = [nlAcks EXCEPT ![s] = {}]
+     /\ zkState' = [zkState EXCEPT ![s] = "NONE"]
++    /\ preemptAck' = [preemptAck EXCEPT ![s] = Nil]
+     /\ messages' = DropTo(s)
+     /\ UNCHANGED <<up, acceptedEpoch, currentEpoch, leadersByEpoch,
+                     proposed, queued, committed, snapshot, acked,
+@@ -342,7 +358,7 @@
+                     leadersByEpoch, proposed, queued, appended, durable,
+                     committed, applied, acked, commitCertified, messages,
+                     syncMode, syncSource, syncJustified, syncBuf, syncCommits,
+-                    nlAckSent, usedTxn, epochSet, zkState, syncStarted, pending>>
++                    nlAckSent, usedTxn, epochSet, zkState, syncStarted, pending, preemptAck>>
+     /\ NoRollback
+ 
+ (* F:86 followLeader(): setZabState(DISCOVERY).                              *)
+@@ -422,7 +438,7 @@
+     /\ UNCHANGED <<up, role, leaderOf, acceptedEpoch, currentEpoch, votes,
+                     leadersByEpoch, histVars, acked, commitCertified,
+                     messages, syncMode, syncSource, syncJustified, syncBuf,
+-                    syncCommits, nlAckSent, usedTxn, epochSet, zkState, syncStarted, pending>>
++                    syncCommits, nlAckSent, usedTxn, epochSet, zkState, syncStarted, pending, preemptAck>>
+     /\ NoRollback
+ 
+ -----------------------------------------------------------------------------
+@@ -441,7 +457,7 @@
+     /\ UNCHANGED <<up, role, leaderOf, acceptedEpoch, currentEpoch, votes,
+                     leadersByEpoch, histVars, acked, commitCertified,
+                     messages, syncMode, syncJustified, syncBuf, syncCommits,
+-                    nlAckSent, nlAcks, usedTxn, epochSet, zkState, syncStarted, pending>>
++                    nlAckSent, nlAcks, usedTxn, epochSet, zkState, syncStarted, pending, preemptAck>>
+     /\ NoRollback
+ 
+ SyncPre(s) ==
+@@ -473,7 +489,7 @@
+     /\ UNCHANGED <<up, electionVars, proposed, queued, appended, durable,
+                     applied, snapshot, acked, commitCertified, messages,
+                     syncSource, syncJustified, nlAckSent, nlAcks, usedTxn,
+-                    zkState, pending>>
++                    zkState, pending, preemptAck>>
+     /\ rollbackAuthorized' = [x \in Server |-> x = s]
+ 
+ (* LH:845-853 TRUNC (learner ahead of maxCommittedLog); L:587-597           *)
+@@ -498,7 +514,7 @@
+     /\ syncCommits' = [syncCommits EXCEPT ![s] = <<>>]
+     /\ UNCHANGED <<up, electionVars, acked, commitCertified, messages,
+                     syncSource, syncJustified, nlAckSent, nlAcks, usedTxn,
+-                    zkState, pending>>
++                    zkState, pending, preemptAck>>
+     /\ rollbackAuthorized' = [x \in Server |-> x = s]
+ 
+ (* LH:557-583 SNAP; L:565-586 deserializeSnapshot replaces the data tree.    *)
+@@ -521,7 +537,7 @@
+     /\ syncCommits' = [syncCommits EXCEPT ![s] = <<>>]
+     /\ UNCHANGED <<up, electionVars, proposed, queued, appended, durable,
+                     snapshot, acked, commitCertified, messages, syncSource,
+-                    syncJustified, nlAckSent, nlAcks, usedTxn, zkState, pending>>
++                    syncJustified, nlAckSent, nlAcks, usedTxn, zkState, pending, preemptAck>>
+     /\ rollbackAuthorized' = [x \in Server |-> x = s]
+ 
+ (* NEWLEADER and UPTODATE are read by the same learner thread; no packet is  *)
+@@ -549,13 +565,10 @@
+     /\ messages' = messages \ {m}
+     /\ UNCHANGED <<up, electionVars, histVars, acked, commitCertified,
+                     syncMode, syncSource, syncJustified, syncCommits,
+-                    nlAckSent, nlAcks, usedTxn, zkState, syncStarted, pending>>
++                    nlAckSent, nlAcks, usedTxn, zkState, syncStarted, pending, preemptAck>>
+     /\ NoRollback
+ 
+-(* L:643-669 COMMIT during synchronization: applied in memory while         *)
+-(* writeToTxnLog is FALSE (SNAP/TRUNC before NEWLEADER), else recorded in    *)
+-(* packetsCommitted.                                                         *)
+-ReceiveSyncCommit(m) ==
++SyncCommitPre(m) ==
+     LET s == m.to
+         l == m.from
+         e == EntryFor(m.id, m.epoch) IN
+@@ -566,6 +579,17 @@
+     /\ \A k \in 1..Len(committed[l]) :
+           (committed[l][k] = e) =>
+               \A j \in 1..(k - 1) : CommitKnown(s, committed[l][j])
++
++(* L:643-669 COMMIT during synchronization: applied in memory while         *)
++(* writeToTxnLog is FALSE (SNAP/TRUNC before NEWLEADER), else recorded in    *)
++(* packetsCommitted.                                                         *)
++ReceiveSyncCommit(m) ==
++    LET s == m.to
++        l == m.from
++        e == EntryFor(m.id, m.epoch) IN
++    /\ SyncCommitPre(m)
++    \* REPAIR R1: L:645-646 dereferences packetsNotCommitted.peekFirst().
++    /\ syncBuf[s] /= <<>>
+     /\ IF syncMode[s] \in {"SNAP", "TRUNC"} /\ ~syncJustified[s]
+        THEN /\ syncBuf[s] /= <<>> /\ Head(syncBuf[s]) = e
+             /\ applied' = [applied EXCEPT ![s] = Append(@, e)]
+@@ -577,9 +601,24 @@
+     /\ messages' = messages \ {m}
+     /\ UNCHANGED <<up, electionVars, proposed, queued, appended, durable,
+                     snapshot, acked, commitCertified, syncMode, syncSource,
+-                    syncJustified, nlAckSent, nlAcks, usedTxn, zkState, syncStarted, pending>>
++                    syncJustified, nlAckSent, nlAcks, usedTxn, zkState, syncStarted, pending, preemptAck>>
+     /\ NoRollback
+ 
++(* REPAIR R1 (update-introduced code path): L:757 now clears                 *)
++(* packetsNotCommitted at NEWLEADER, but the COMMIT case still evaluates     *)
++(* packetsNotCommitted.peekFirst().hdr (L:645-646).  A COMMIT read while the *)
++(* deque is empty -- e.g. for an outstanding proposal queued by              *)
++(* Ldr.startForwarding (Ldr:1294-1326) before NEWLEADER and committed after  *)
++(* it -- throws a NullPointerException out of syncWithLeader; Follower       *)
++(* catches it (F:128-133) and QuorumPeer ends the FOLLOWING session          *)
++(* (QP:1468-1495), i.e. exactly the BeginElection step (an INITIAL server is *)
++(* not shut down, LZK:155-159).  This reproduces a code defect; it is not a  *)
++(* fix.                                                                      *)
++ReceiveSyncCommitNoPacket(m) ==
++    /\ SyncCommitPre(m)
++    /\ syncBuf[m.to] = <<>>
++    /\ BeginElection(m.to)
++
+ (* NEWLEADER, part 1 (L:726-746): SNAP/TRUNC take a snapshot of the data     *)
+ (* tree (L:739-741), then setCurrentEpoch(newEpoch) persists the epoch file  *)
+ (* (L:743, QP:2160-2164), then writeToTxnLog = TRUE.                         *)
+@@ -607,7 +646,7 @@
+                     leadersByEpoch, committed, applied, acked,
+                     commitCertified, messages, syncMode, syncSource,
+                     syncBuf, syncCommits, nlAckSent, nlAcks, usedTxn,
+-                    epochSet, zkState, syncStarted, pending>>
++                    epochSet, zkState, syncStarted, pending, preemptAck>>
+ 
+ (* UPDATE-MAP                                                                *)
+ (* code: L:750 setSyncMode(NONE) moved from after the loop into NEWLEADER     *)
+@@ -620,7 +659,7 @@
+     /\ syncMode' = [syncMode EXCEPT ![s] = "NONE"]
+     /\ UNCHANGED <<up, electionVars, histVars, acked, commitCertified,
+                     messages, syncSource, syncJustified, syncBuf, syncCommits,
+-                    nlAckSent, nlAcks, usedTxn, zkState, syncStarted, pending>>
++                    nlAckSent, nlAcks, usedTxn, zkState, syncStarted, pending, preemptAck>>
+     /\ NoRollback
+ 
+ (* UPDATE-MAP                                                                *)
+@@ -660,7 +699,7 @@
+     /\ UNCHANGED <<up, electionVars, appended, durable, committed, applied,
+                     snapshot, acked, commitCertified, messages, syncMode,
+                     syncSource, syncJustified, syncCommits, nlAckSent, nlAcks,
+-                    usedTxn, zkState, syncStarted>>
++                    usedTxn, zkState, syncStarted, preemptAck>>
+     /\ NoRollback
+ 
+ (* L:760 writePacket(ACK newLeaderZxid, true) after packetsNotCommitted was   *)
+@@ -676,12 +715,17 @@
+     /\ syncBuf[s] = <<>>
+     /\ l \in Server
+     /\ nlAckSent' = [nlAckSent EXCEPT ![s] = TRUE]
+-    /\ messages' = messages \cup
+-          {[kind |-> "nlack", from |-> s, to |-> l, id |-> Nil,
+-            epoch |-> acceptedEpoch[s]]}
++    \* REPAIR R2: if a proposal ACK already occupied LH's first read, this
++    \* NEWLEADER ACK reaches LH's main loop and Ldr.processAck, which ignores
++    \* zxids with counter 0 (Ldr:988-995): it is never counted.
++    /\ messages' = IF preemptAck[s] = Nil
++                   THEN messages \cup
++                          {[kind |-> "nlack", from |-> s, to |-> l, id |-> Nil,
++                            epoch |-> acceptedEpoch[s]]}
++                   ELSE messages
+     /\ UNCHANGED <<up, electionVars, histVars, acked, commitCertified,
+                     syncMode, syncSource, syncJustified, syncBuf, syncCommits,
+-                    nlAcks, usedTxn, zkState, syncStarted, pending>>
++                    nlAcks, usedTxn, zkState, syncStarted, pending, preemptAck>>
+     /\ NoRollback
+ 
+ (* LH:613-624 first packet after NEWLEADER; Ldr:1546-1586 addAck while the   *)
+@@ -698,7 +742,7 @@
+     /\ messages' = messages \ {m}
+     /\ UNCHANGED <<up, electionVars, histVars, acked, commitCertified,
+                     syncMode, syncSource, syncJustified, syncBuf, syncCommits,
+-                    nlAckSent, usedTxn, zkState, syncStarted, pending>>
++                    nlAckSent, usedTxn, zkState, syncStarted, pending, preemptAck>>
+     /\ NoRollback
+ 
+ (* LH:635-643 the leader sends UPTODATE after waitForStartup; L:711-725      *)
+@@ -736,7 +780,7 @@
+     /\ UNCHANGED <<up, electionVars, proposed, queued, appended, durable,
+                     applied, snapshot, acked, commitCertified, messages,
+                     syncMode, syncSource, syncJustified, syncBuf, nlAckSent,
+-                    nlAcks, usedTxn, zkState, syncStarted>>
++                    nlAcks, usedTxn, zkState, syncStarted, preemptAck>>
+     /\ NoRollback
+ 
+ (* F:110 setZabState(BROADCAST) after syncWithLeader returns.                *)
+@@ -819,7 +863,7 @@
+     /\ UNCHANGED <<up, electionVars, appended, durable, committed, applied,
+                     snapshot, acked, commitCertified, syncMode, syncSource,
+                     syncJustified, syncBuf, syncCommits, syncStarted, nlAckSent,
+-                    nlAcks, usedTxn, zkState>>
++                    nlAcks, usedTxn, zkState, preemptAck>>
+     /\ NoRollback
+ 
+ (* SRP:181-183 ZKDatabase.append (buffered FileTxnLog stream).               *)
+@@ -834,6 +878,20 @@
+ 
+ (* SRP:227-249 flush: ZKDatabase.commit (fsync) then the ACK processor       *)
+ (* (leader AckRequestProcessor / learner SendAckRequestProcessor).           *)
++(* REPAIR R2: the learner's SyncThread exists from L:751 on, so the ACK for  *)
++(* a record logged at L:755 can be written (SendAckRequestProcessor,        *)
++(* writePacket on the shared leader stream) before the learner thread       *)
++(* writes the NEWLEADER ACK at L:760.  LearnerHandler is then blocked on    *)
++(* its first post-NEWLEADER read (LH:613-623): it takes that proposal ACK   *)
++(* as the NEWLEADER ACK and calls waitForNewLeaderAck(sid, proposalZxid),   *)
++(* which returns early (quorumFormed) or rejects the zxid (Ldr:1551-1563);  *)
++(* either way the proposal ACK is never passed to processAck.  The first    *)
++(* such ACK is therefore consumed here and remembered in preemptAck.        *)
++PreemptsNewLeaderAck(s, e) ==
++    /\ role[s] = "following" /\ leaderOf[s] \in Server /\ phase[s] = "sync"
++    /\ InNewLeaderWindow(s) /\ zkState[s] = "INITIAL"
++    /\ e \in Range(pending[s])
++    /\ preemptAck[s] = Nil
+ FsyncOne(s) ==
+     /\ up[s]
+     /\ Len(durable[s]) < Len(appended[s])
+@@ -842,6 +900,11 @@
+        /\ IF role[s] = "leading"
+           THEN /\ acked' = [acked EXCEPT ![e.id] = @ \cup {s}]
+                /\ messages' = messages
++               /\ UNCHANGED preemptAck
++          ELSE IF PreemptsNewLeaderAck(s, e)
++          THEN /\ acked' = acked
++               /\ messages' = messages
++               /\ preemptAck' = [preemptAck EXCEPT ![s] = e]
+           ELSE /\ acked' = acked
+                /\ messages' =
+                     IF role[s] = "following" /\ leaderOf[s] \in Server
+@@ -849,9 +912,11 @@
+                            {[kind |-> "ack", from |-> s, to |-> leaderOf[s],
+                              id |-> e.id, epoch |-> e.epoch]}
+                     ELSE messages
++               /\ UNCHANGED preemptAck
+     /\ UNCHANGED <<up, electionVars, proposed, queued, appended, committed,
+-                    applied, snapshot, commitCertified, syncVars, usedTxn,
+-                    zkState>>
++                    applied, snapshot, commitCertified, syncMode, syncSource,
++                    syncJustified, syncBuf, syncCommits, syncStarted, pending,
++                    nlAckSent, nlAcks, usedTxn, zkState>>
+     /\ NoRollback
+ 
+ (* LH:654-662 ACK in the handler loop -> Ldr:975-1030 processAck: counted    *)
+@@ -902,7 +967,7 @@
+     /\ UNCHANGED <<up, electionVars, proposed, queued, appended, durable,
+                     applied, snapshot, acked, commitCertified, syncMode,
+                     syncSource, syncJustified, syncBuf, syncCommits, syncStarted,
+-                    nlAckSent, nlAcks, usedTxn, zkState>>
++                    nlAckSent, nlAcks, usedTxn, zkState, preemptAck>>
+     /\ NoRollback
+ 
+ (* CommitProcessor -> FinalRequestProcessor -> ZKS:1761-1790 processTxn.      *)
+@@ -959,6 +1024,7 @@
+     /\ nlAckSent' = [nlAckSent EXCEPT ![s] = FALSE]
+     /\ nlAcks' = [nlAcks EXCEPT ![s] = {}]
+     /\ zkState' = [zkState EXCEPT ![s] = "NONE"]
++    /\ preemptAck' = [preemptAck EXCEPT ![s] = Nil]
+     /\ messages' = DropTo(s)
+     /\ rollbackAuthorized' = [x \in Server |-> x = s]
+     /\ UNCHANGED <<acceptedEpoch, currentEpoch, leadersByEpoch, durable,
+@@ -1009,6 +1075,7 @@
+     \/ \E s \in Server : SyncSnap(s)
+     \/ \E m \in messages : ReceiveSyncProposal(m)
+     \/ \E m \in messages : ReceiveSyncCommit(m)
++    \/ \E m \in messages : ReceiveSyncCommitNoPacket(m)
+     \/ \E s \in Server : PersistCurrentEpoch(s)
+     \/ \E s \in Server : ClearSyncMode(s)
+     \/ \E s \in Server : StartupWithoutServing(s)
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/MC.tla repaired/MC.tla
+--- provisional/MC.tla	2026-12-21 05:30:29.000000000 +0000
++++ repaired/MC.tla	2026-12-21 17:43:12.738732513 +0000
+@@ -38,6 +38,7 @@
+ MCSyncSnap(s) == SyncSnap(s) /\ UNCHANGED counters
+ MCReceiveSyncProposal(m) == ReceiveSyncProposal(m) /\ UNCHANGED counters
+ MCReceiveSyncCommit(m) == ReceiveSyncCommit(m) /\ UNCHANGED counters
++MCReceiveSyncCommitNoPacket(m) == ReceiveSyncCommitNoPacket(m) /\ UNCHANGED counters
+ MCPersistCurrentEpoch(s) == PersistCurrentEpoch(s) /\ UNCHANGED counters
+ MCClearSyncMode(s) == ClearSyncMode(s) /\ UNCHANGED counters
+ MCStartupWithoutServing(s) == StartupWithoutServing(s) /\ UNCHANGED counters
+@@ -92,6 +93,7 @@
+     \/ \E s \in Server : MCSyncSnap(s)
+     \/ \E m \in messages : MCReceiveSyncProposal(m)
+     \/ \E m \in messages : MCReceiveSyncCommit(m)
++    \/ \E m \in messages : MCReceiveSyncCommitNoPacket(m)
+     \/ \E s \in Server : MCPersistCurrentEpoch(s)
+     \/ \E s \in Server : MCClearSyncMode(s)
+     \/ \E s \in Server : MCStartupWithoutServing(s)
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/Trace.tla repaired/Trace.tla
+--- provisional/Trace.tla	2026-12-21 05:30:29.000000000 +0000
++++ repaired/Trace.tla	2026-12-21 17:43:12.740732556 +0000
+@@ -411,6 +411,7 @@
+          /\ nlAckSent = [s \in Server |-> FALSE]
+          /\ nlAcks = [s \in Server |-> {}]
+          /\ zkState = [s \in Server |-> IF s = ld THEN "RUNNING" ELSE "NONE"]
++         /\ preemptAck = [s \in Server |-> Nil]
+ 
+ TraceSpec == TraceInit /\ [][TraceNext]_traceVars /\ WF_traceVars(TraceNext)
+ 
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/Update.tla repaired/Update.tla
+--- provisional/Update.tla	2026-12-21 05:30:29.000000000 +0000
++++ repaired/Update.tla	2026-12-21 18:06:40.801211927 +0000
+@@ -23,6 +23,10 @@
+ (*   ZKS:784 canShutdown with the new INITIAL learner state (unchanged code,  *)
+ (*              newly reachable after logging) -> base!BeginElection        *)
+ (*                                                -> InteractionActions      *)
++(*   REPAIR R1: L:757 clear() + L:645-646 peekFirst().hdr                     *)
++(*              -> base!ReceiveSyncCommitNoPacket -> AffectedActions        *)
++(*   REPAIR R2: L:751-760 SyncThread ACK may precede the NEWLEADER ACK         *)
++(*              -> base!FsyncOne / base!SendNewLeaderAck (preemptAck)      *)
+ (*   Variables zkState/syncBuf/syncCommits/nlAckSent/nlAcks/epochSet are     *)
+ (*   reference state introduced to express the changed ordering; their      *)
+ (*   effect is observed through CommittedPersistedOnQuorum and              *)
+@@ -39,6 +43,10 @@
+     \/ \E s \in Server : MCLogSyncProposal(s)
+     \/ \E s \in Server : MCSendNewLeaderAck(s)
+     \/ \E s \in Server : MCStartServing(s)
++    \* REPAIR R1: new failure path created by L:757 packetsNotCommitted.clear()
++    \/ \E m \in messages : MCReceiveSyncCommitNoPacket(m)
++    \* REPAIR R2: FsyncOne (an InteractionAction) now models the SyncThread
++    \* ACK that can precede the NEWLEADER ACK (L:751-760, LH:613-623).
+ 
+ (* Interaction actions kept concrete: producers of the sync buffer, the     *)
+ (* persistence consumer (SyncRequestProcessor), the NEWLEADER-quorum        *)
+@@ -212,6 +220,7 @@
+     /\ nlAckSent = [s \in Server |-> FALSE]
+     /\ nlAcks = [s \in Server |-> {}]
+     /\ zkState = [s \in Server |-> "NONE"]
++    /\ preemptAck = [s \in Server |-> Nil]
+     /\ counters = [crash |-> 0, drop |-> 0, snapshot |-> 0]
+ 
+ (* FocusInit2: the final state of the TLC counterexample to               *)
+@@ -258,6 +267,7 @@
+     /\ nlAcks = [s \in Server |-> IF s = a THEN {a, b} ELSE {}]
+     /\ zkState = [s \in Server |-> IF s = a THEN "RUNNING"
+                                    ELSE IF s = b THEN "INITIAL" ELSE "NONE"]
++    /\ preemptAck = [s \in Server |-> Nil]
+     /\ counters = [crash |-> 0, drop |-> 0, snapshot |-> 0]
+ 
+ (* Hunt-only search restriction (never part of a specification): exclude  *)

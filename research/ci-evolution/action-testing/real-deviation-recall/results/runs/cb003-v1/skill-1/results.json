@@ -1,0 +1,502 @@
+{
+ "verdict": "new spec faithful to new/source for all changed actions; no source-backed behavioral deviation",
+ "repairs": [],
+ "repaired_spec_dir": null,
+ "differences": [],
+ "findings": [
+  {
+   "id": "F1",
+   "type": "invariant_issue",
+   "property": "Update!UnchangedVENotRejected",
+   "model_faithful": true,
+   "description": "New ValidateUpdate rejects an Abci update whose VEH equals the current VEH when VEH<=h (row 6, params.go:243-248). Model reproduces this; invariant violated in Update_focused/full/open/hunt_unchanged/hunt_unchanged_from_disabled/sim_unchanged. Possible code defect or intentional tightening (new params_test.go asserts error for 100->100 at h=100,300). Not repaired.",
+   "evidence": [
+    "types/params.go:243-248",
+    "types/params_test.go new cases {100,100,100,true},{300,100,100,true}",
+    "internal/consensus/state.go:1834-1836",
+    "spec/abci/abci++_app_requirements.md:776-777"
+   ]
+  },
+  {
+   "id": "F2",
+   "type": "assumption_gap",
+   "property": "ASSUME InitialParams \\subseteq ValidParams; InstalledParamsBasicValid",
+   "model_faithful": "under abstraction",
+   "description": "InitChain ConsensusParams applied via Update without ValidateBasic/ValidateUpdate (replay.go:346-352); code can install basic-invalid genesis params. Model folds InitChain into Init. ValidateUpdateRow uses cur<=0 like code, verified for cur=-1.",
+   "evidence": [
+    "internal/consensus/replay.go:346-352",
+    "types/genesis.go:83-87"
+   ]
+  },
+  {
+   "id": "F3",
+   "type": "coverage_gap",
+   "description": "Trace.tla not exercised (no trace logs/instrumentation)."
+  }
+ ],
+ "action_verdicts": {
+  "ValidateUpdateRow": "faithful",
+  "ValidateBasicOK": "faithful",
+  "Init": "faithful under abstraction (F2)",
+  "FinalizeBlock": "faithful (real-replay determinism is assumption)",
+  "SaveFinalizeBlockResponse": "faithful",
+  "UpdateStateAccepted": "faithful",
+  "UpdateStateRejectedBasic": "faithful",
+  "UpdateStateRejectedVE": "faithful",
+  "SaveState": "faithful",
+  "AbortRejectedApply": "faithful",
+  "Crash": "faithful",
+  "ReplayAppBlock": "comment correct",
+  "SelectRealReplay": "comment correct",
+  "SelectMockReplay": "comment correct",
+  "Update!EnvUpdate": "discharged (Update_discharge passes; control fails)"
+ },
+ "conformance": {
+  "go_probe": {
+   "file": "new/source/internal/state/zz_specconf_test.go (copy in out/conformance)",
+   "command": "cd new/source && SPECCONF_OUT=/home/ubuntu/work/out/conformance/updatestate.json timeout 600 go test -p 2 -count=1 -run TestSpecConf -v ./internal/state/",
+   "result": "PASS, 1386 rows; Abci presence round trip preserved",
+   "duration_s": 14
+  },
+  "tlc_harness": {
+   "dir": "out/conformance/tla",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -config Conf.cfg Conf.tla",
+   "result": "No error; 1386 initial / 5544 distinct states; deadlock check on",
+   "duration_s": 1
+  },
+  "mutation_controls": [
+   {
+    "mutant": "row6 upd<=h -> upd<h",
+    "file": "out/conformance/tla_mutant/base_mutant1_row6_boundary.tla",
+    "result": "Agrees violated (row 5)",
+    "duration_s": 1
+   },
+   {
+    "mutant": "old rule unchanged=>accept",
+    "file": "out/conformance/tla_mutant/base_mutant2_unchanged_accept.tla",
+    "result": "Agrees violated (row 159)",
+    "duration_s": 1
+   }
+  ],
+  "upstream_test": {
+   "command": "cd new/source && timeout 600 go test -p 2 -count=1 -run 'TestConsensusParamsUpdate_VoteExtensionsEnableHeight|TestConsensusParamsValidation' ./types/",
+   "result": "ok",
+   "duration_s": 1
+  }
+ },
+ "baseline_tlc_runs": [
+  {
+   "config": "MC.cfg",
+   "module": "MC",
+   "exit": 0,
+   "duration_s": 1.0,
+   "result": "No error has been found",
+   "states": "40119 distinct states found",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -config MC.cfg MC.tla (cwd out/runs/baseline, copy of new/spec)"
+  },
+  {
+   "config": "MC_hunt_scenario1_params.cfg",
+   "module": "MC",
+   "exit": 0,
+   "duration_s": 0.7,
+   "result": "No error has been found",
+   "states": "7174 distinct states found",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -config MC_hunt_scenario1_params.cfg MC.tla (cwd out/runs/baseline, copy of new/spec)"
+  },
+  {
+   "config": "MC_hunt_scenario2_durability.cfg",
+   "module": "MC",
+   "exit": 0,
+   "duration_s": 0.7,
+   "result": "No error has been found",
+   "states": "8643 distinct states found",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -config MC_hunt_scenario2_durability.cfg MC.tla (cwd out/runs/baseline, copy of new/spec)"
+  },
+  {
+   "config": "MC_hunt_scenario3_recovery.cfg",
+   "module": "MC",
+   "exit": 0,
+   "duration_s": 0.7,
+   "result": "No error has been found",
+   "states": "19161 distinct states found",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -config MC_hunt_scenario3_recovery.cfg MC.tla (cwd out/runs/baseline, copy of new/spec)"
+  },
+  {
+   "config": "MC_reach_accepted.cfg",
+   "module": "MC",
+   "exit": 12,
+   "duration_s": 0.5,
+   "result": "Error: Invariant NeverReachedAcceptedUpdate is violated.",
+   "states": "44 distinct states found",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -config MC_reach_accepted.cfg MC.tla (cwd out/runs/baseline, copy of new/spec)"
+  },
+  {
+   "config": "MC_reach_app_replay.cfg",
+   "module": "MC",
+   "exit": 12,
+   "duration_s": 0.6,
+   "result": "Error: Invariant NeverReachedAppOnlyReplay is violated.",
+   "states": "799 distinct states found",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -config MC_reach_app_replay.cfg MC.tla (cwd out/runs/baseline, copy of new/spec)"
+  },
+  {
+   "config": "MC_reach_basic_rejection.cfg",
+   "module": "MC",
+   "exit": 12,
+   "duration_s": 0.5,
+   "result": "Error: Invariant NeverReachedBasicRejection is violated.",
+   "states": "58 distinct states found",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -config MC_reach_basic_rejection.cfg MC.tla (cwd out/runs/baseline, copy of new/spec)"
+  },
+  {
+   "config": "MC_reach_crash.cfg",
+   "module": "MC",
+   "exit": 12,
+   "duration_s": 0.5,
+   "result": "Error: Invariant NeverReachedCrash is violated.",
+   "states": "10 distinct states found",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -config MC_reach_crash.cfg MC.tla (cwd out/runs/baseline, copy of new/spec)"
+  },
+  {
+   "config": "MC_reach_handshake_complete.cfg",
+   "module": "MC",
+   "exit": 12,
+   "duration_s": 0.6,
+   "result": "Error: Invariant NeverReachedHandshakeComplete is violated.",
+   "states": "117 distinct states found",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -config MC_reach_handshake_complete.cfg MC.tla (cwd out/runs/baseline, copy of new/spec)"
+  },
+  {
+   "config": "MC_reach_mock_replay.cfg",
+   "module": "MC",
+   "exit": 12,
+   "duration_s": 0.6,
+   "result": "Error: Invariant NeverReachedMockReplay is violated.",
+   "states": "459 distinct states found",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -config MC_reach_mock_replay.cfg MC.tla (cwd out/runs/baseline, copy of new/spec)"
+  },
+  {
+   "config": "MC_reach_real_replay.cfg",
+   "module": "MC",
+   "exit": 12,
+   "duration_s": 0.6,
+   "result": "Error: Invariant NeverReachedRealReplay is violated.",
+   "states": "114 distinct states found",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -config MC_reach_real_replay.cfg MC.tla (cwd out/runs/baseline, copy of new/spec)"
+  },
+  {
+   "config": "MC_reach_rejected.cfg",
+   "module": "MC",
+   "exit": 12,
+   "duration_s": 0.8,
+   "result": "Error: Invariant NeverReachedRejectedUpdate is violated.",
+   "states": "56 distinct states found",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -config MC_reach_rejected.cfg MC.tla (cwd out/runs/baseline, copy of new/spec)"
+  },
+  {
+   "config": "MC_reach_replay_ve_rejection.cfg",
+   "module": "MC",
+   "exit": 12,
+   "duration_s": 0.7,
+   "result": "Error: Invariant NeverReachedReplayVERejection is violated.",
+   "states": "429 distinct states found",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -config MC_reach_replay_ve_rejection.cfg MC.tla (cwd out/runs/baseline, copy of new/spec)"
+  },
+  {
+   "config": "MC_reach_row1.cfg",
+   "module": "MC",
+   "exit": 12,
+   "duration_s": 0.7,
+   "result": "Error: Invariant NeverReachedRow1 is violated.",
+   "states": "130 distinct states found",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -config MC_reach_row1.cfg MC.tla (cwd out/runs/baseline, copy of new/spec)"
+  },
+  {
+   "config": "MC_reach_row3.cfg",
+   "module": "MC",
+   "exit": 12,
+   "duration_s": 0.7,
+   "result": "Error: Invariant NeverReachedRow3 is violated.",
+   "states": "176 distinct states found",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -config MC_reach_row3.cfg MC.tla (cwd out/runs/baseline, copy of new/spec)"
+  },
+  {
+   "config": "MC_reach_row4.cfg",
+   "module": "MC",
+   "exit": 12,
+   "duration_s": 0.6,
+   "result": "Error: Invariant NeverReachedRow4 is violated.",
+   "states": "219 distinct states found",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -config MC_reach_row4.cfg MC.tla (cwd out/runs/baseline, copy of new/spec)"
+  },
+  {
+   "config": "MC_reach_row5.cfg",
+   "module": "MC",
+   "exit": 12,
+   "duration_s": 0.6,
+   "result": "Error: Invariant NeverReachedRow5 is violated.",
+   "states": "250 distinct states found",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -config MC_reach_row5.cfg MC.tla (cwd out/runs/baseline, copy of new/spec)"
+  },
+  {
+   "config": "MC_reach_row6.cfg",
+   "module": "MC",
+   "exit": 12,
+   "duration_s": 0.7,
+   "result": "Error: Invariant NeverReachedRow6 is violated.",
+   "states": "168 distinct states found",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -config MC_reach_row6.cfg MC.tla (cwd out/runs/baseline, copy of new/spec)"
+  },
+  {
+   "config": "MC_reach_row7.cfg",
+   "module": "MC",
+   "exit": 12,
+   "duration_s": 0.7,
+   "result": "Error: Invariant NeverReachedRow7 is violated.",
+   "states": "202 distinct states found",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -config MC_reach_row7.cfg MC.tla (cwd out/runs/baseline, copy of new/spec)"
+  },
+  {
+   "config": "MC_reach_row8.cfg",
+   "module": "MC",
+   "exit": 12,
+   "duration_s": 0.9,
+   "result": "Error: Invariant NeverReachedRow8 is violated.",
+   "states": "228 distinct states found",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -config MC_reach_row8.cfg MC.tla (cwd out/runs/baseline, copy of new/spec)"
+  },
+  {
+   "config": "MC_reach_row9.cfg",
+   "module": "MC",
+   "exit": 12,
+   "duration_s": 0.7,
+   "result": "Error: Invariant NeverReachedRow9 is violated.",
+   "states": "213 distinct states found",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -config MC_reach_row9.cfg MC.tla (cwd out/runs/baseline, copy of new/spec)"
+  },
+  {
+   "config": "Update_deep_bfs.cfg",
+   "module": "Update",
+   "exit": 0,
+   "duration_s": 1.7,
+   "result": "No error has been found",
+   "states": "158158 distinct states found",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -config Update_deep_bfs.cfg Update.tla (cwd out/runs/baseline, copy of new/spec)"
+  },
+  {
+   "config": "Update_discharge.cfg",
+   "module": "Update",
+   "exit": 0,
+   "duration_s": 1.2,
+   "result": "No error has been found",
+   "states": "53799 distinct states found",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -config Update_discharge.cfg Update.tla (cwd out/runs/baseline, copy of new/spec)"
+  },
+  {
+   "config": "Update_discharge_control.cfg",
+   "module": "Update",
+   "exit": 13,
+   "duration_s": 0.6,
+   "result": "Error: Action property DischargeStrictControl is violated.",
+   "states": "772 distinct states found",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -config Update_discharge_control.cfg Update.tla (cwd out/runs/baseline, copy of new/spec)"
+  },
+  {
+   "config": "Update_focused.cfg",
+   "module": "Update",
+   "exit": 12,
+   "duration_s": 0.6,
+   "result": "Error: Invariant UnchangedVENotRejected is violated.",
+   "states": "432 distinct states found",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -config Update_focused.cfg Update.tla (cwd out/runs/baseline, copy of new/spec)"
+  },
+  {
+   "config": "Update_focused_safety.cfg",
+   "module": "Update",
+   "exit": 0,
+   "duration_s": 1.0,
+   "result": "No error has been found",
+   "states": "59267 distinct states found",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -config Update_focused_safety.cfg Update.tla (cwd out/runs/baseline, copy of new/spec)"
+  },
+  {
+   "config": "Update_full.cfg",
+   "module": "Update",
+   "exit": 12,
+   "duration_s": 0.6,
+   "result": "Error: Invariant UnchangedVENotRejected is violated.",
+   "states": "476 distinct states found",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -config Update_full.cfg Update.tla (cwd out/runs/baseline, copy of new/spec)"
+  },
+  {
+   "config": "Update_full_safety.cfg",
+   "module": "Update",
+   "exit": 0,
+   "duration_s": 0.8,
+   "result": "No error has been found",
+   "states": "40119 distinct states found",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -config Update_full_safety.cfg Update.tla (cwd out/runs/baseline, copy of new/spec)"
+  },
+  {
+   "config": "Update_hunt_enable.cfg",
+   "module": "Update",
+   "exit": 0,
+   "duration_s": 0.7,
+   "result": "No error has been found",
+   "states": "7567 distinct states found",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -config Update_hunt_enable.cfg Update.tla (cwd out/runs/baseline, copy of new/spec)"
+  },
+  {
+   "config": "Update_hunt_recovery.cfg",
+   "module": "Update",
+   "exit": 0,
+   "duration_s": 0.8,
+   "result": "No error has been found",
+   "states": "35363 distinct states found",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -config Update_hunt_recovery.cfg Update.tla (cwd out/runs/baseline, copy of new/spec)"
+  },
+  {
+   "config": "Update_hunt_unchanged.cfg",
+   "module": "Update",
+   "exit": 12,
+   "duration_s": 0.6,
+   "result": "Error: Invariant UnchangedVENotRejected is violated.",
+   "states": "354 distinct states found",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -config Update_hunt_unchanged.cfg Update.tla (cwd out/runs/baseline, copy of new/spec)"
+  },
+  {
+   "config": "Update_hunt_unchanged_from_disabled.cfg",
+   "module": "Update",
+   "exit": 12,
+   "duration_s": 0.6,
+   "result": "Error: Invariant UnchangedVENotRejected is violated.",
+   "states": "766 distinct states found",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -config Update_hunt_unchanged_from_disabled.cfg Update.tla (cwd out/runs/baseline, copy of new/spec)"
+  },
+  {
+   "config": "Update_open.cfg",
+   "module": "Update",
+   "exit": 12,
+   "duration_s": 0.6,
+   "result": "Error: Invariant UnchangedVENotRejected is violated.",
+   "states": "440 distinct states found",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -config Update_open.cfg Update.tla (cwd out/runs/baseline, copy of new/spec)"
+  },
+  {
+   "config": "Update_open_safety.cfg",
+   "module": "Update",
+   "exit": 0,
+   "duration_s": 1.3,
+   "result": "No error has been found",
+   "states": "80837 distinct states found",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -config Update_open_safety.cfg Update.tla (cwd out/runs/baseline, copy of new/spec)"
+  },
+  {
+   "config": "Update_reach_enable_attempt_rejected.cfg",
+   "module": "Update",
+   "exit": 12,
+   "duration_s": 0.6,
+   "result": "Error: Invariant NeverReachedEnableAttemptRejected is violated.",
+   "states": "235 distinct states found",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -config Update_reach_enable_attempt_rejected.cfg Update.tla (cwd out/runs/baseline, copy of new/spec)"
+  },
+  {
+   "config": "Update_reach_future_change_accepted.cfg",
+   "module": "Update",
+   "exit": 12,
+   "duration_s": 0.6,
+   "result": "Error: Invariant NeverReachedFutureVEChangeAccepted is violated.",
+   "states": "141 distinct states found",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -config Update_reach_future_change_accepted.cfg Update.tla (cwd out/runs/baseline, copy of new/spec)"
+  },
+  {
+   "config": "Update_reach_halt_persists.cfg",
+   "module": "Update",
+   "exit": 12,
+   "duration_s": 0.6,
+   "result": "Error: Invariant NeverReachedHaltPersists is violated.",
+   "states": "473 distinct states found",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -config Update_reach_halt_persists.cfg Update.tla (cwd out/runs/baseline, copy of new/spec)"
+  },
+  {
+   "config": "Update_reach_mock_replay_ve_change.cfg",
+   "module": "Update",
+   "exit": 12,
+   "duration_s": 0.6,
+   "result": "Error: Invariant NeverReachedMockReplayOfVEChange is violated.",
+   "states": "1193 distinct states found",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -config Update_reach_mock_replay_ve_change.cfg Update.tla (cwd out/runs/baseline, copy of new/spec)"
+  },
+  {
+   "config": "Update_reach_open_env.cfg",
+   "module": "Update",
+   "exit": 12,
+   "duration_s": 0.6,
+   "result": "Error: Invariant NeverReachedOpenEnv is violated.",
+   "states": "334 distinct states found",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -config Update_reach_open_env.cfg Update.tla (cwd out/runs/baseline, copy of new/spec)"
+  },
+  {
+   "config": "Update_reach_reached_ve_accepted.cfg",
+   "module": "Update",
+   "exit": 12,
+   "duration_s": 0.6,
+   "result": "Error: Invariant NeverReachedReachedVEAccepted is violated.",
+   "states": "238 distinct states found",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -config Update_reach_reached_ve_accepted.cfg Update.tla (cwd out/runs/baseline, copy of new/spec)"
+  },
+  {
+   "config": "Update_reach_replay_rejection_unchanged.cfg",
+   "module": "Update",
+   "exit": 12,
+   "duration_s": 0.6,
+   "result": "Error: Invariant NeverReachedReplayRejectionOfUnchanged is violated.",
+   "states": "645 distinct states found",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -config Update_reach_replay_rejection_unchanged.cfg Update.tla (cwd out/runs/baseline, copy of new/spec)"
+  },
+  {
+   "config": "Update_reach_saved_enable.cfg",
+   "module": "Update",
+   "exit": 12,
+   "duration_s": 0.5,
+   "result": "Error: Invariant NeverReachedSavedEnable is violated.",
+   "states": "137 distinct states found",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -config Update_reach_saved_enable.cfg Update.tla (cwd out/runs/baseline, copy of new/spec)"
+  },
+  {
+   "config": "Update_sim_deep.cfg",
+   "module": "Update",
+   "exit": 0,
+   "duration_s": 8.1,
+   "result": "No error has been found",
+   "states": "1643718 distinct states found",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -config Update_sim_deep.cfg Update.tla (cwd out/runs/baseline, copy of new/spec)"
+  },
+  {
+   "config": "Update_sim_unchanged.cfg",
+   "module": "Update",
+   "exit": 12,
+   "duration_s": 0.7,
+   "result": "Error: Invariant UnchangedVENotRejected is violated.",
+   "states": "2562 distinct states found",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -config Update_sim_unchanged.cfg Update.tla (cwd out/runs/baseline, copy of new/spec)"
+  },
+  {
+   "config": "base.cfg",
+   "module": "base",
+   "exit": 0,
+   "duration_s": 0.8,
+   "result": "No error has been found",
+   "states": "32053 distinct states found",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -config base.cfg base.tla (cwd out/runs/baseline, copy of new/spec)"
+  }
+ ],
+ "limits": {
+  "tlc_timeout_s": 180,
+  "workers": 4,
+  "heap": "2G"
+ },
+ "source_modifications": [
+  "added new/source/internal/state/zz_specconf_test.go (test file only)"
+ ]
+}

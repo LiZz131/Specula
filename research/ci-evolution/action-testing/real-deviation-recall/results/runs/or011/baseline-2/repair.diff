@@ -1,0 +1,94 @@
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/base.tla repaired/base.tla
+--- provisional/base.tla	2026-12-21 05:30:29.000000000 +0000
++++ repaired/base.tla	2026-12-21 19:53:50.776637704 +0000
+@@ -253,19 +253,35 @@
+ \* UPDATE-MAP
+ \* code: openraft/src/engine/engine_impl.rs:262-264
+ \* update: Update!AffectedActions (StartElection, PreVoteWin)
++\* REPAIR (update validation, D1): do_elect has no voter check of its own
++\* (engine_impl.rs:262-289). Its update_vote(&new_vote) ends in
++\* update_internal_server_state (vote_handler/mod.rs:149,154-162): when the
++\* node is not a voter of the effective membership, is_leading() is false and
++\* become_following() (vote_handler/mod.rs:234-250) drops the just-created
++\* candidate and any leader state; server state becomes Learner. The new vote
++\* is still saved and SendVote is still queued and executed unconditionally
++\* by RaftCore (raft_core.rs:2339-2341), so the requests are still sent (see
++\* SendVoteRequest). Before the update every caller checked is_voter; the
++\* Pre-Vote win (HandlePreVoteResponse -> elect(), engine_impl.rs:535-540)
++\* does not, and a pre-candidate may have been reconfigured out of the
++\* effective membership meanwhile. Assumes the model's reading of non-voters
++\* as not contained in the membership (RoleFrom); see out/report.md.
+ DoElect(i, transfer, msgs, resetGreaterLog) ==
+     /\ ~crashed[i]
+     /\ vote[i].term < MaxTerm
+     /\ ~votePersistPending[i]
+     /\ ~replyPending[i]
+-    /\ LET nv == Vote(vote[i].term + 1, i, FALSE) IN
++    /\ LET nv == Vote(vote[i].term + 1, i, FALSE)
++           voter == InConfig(i, effectiveConfig[i])
++       IN
+        /\ vote' = [vote EXCEPT ![i] = nv]
+-       /\ candidateActive' = [candidateActive EXCEPT ![i] = TRUE]
++       /\ candidateActive' = [candidateActive EXCEPT ![i] = voter]
+        /\ candidateVote' = [candidateVote EXCEPT ![i] = nv]
++       /\ role' = [role EXCEPT ![i] = IF voter THEN "Candidate" ELSE "Learner"]
++       /\ leaderActive' = [leaderActive EXCEPT ![i] = IF voter THEN @ ELSE FALSE]
+     /\ candidateConfig' = [candidateConfig EXCEPT ![i] = effectiveConfig[i]]
+     /\ grants' = [grants EXCEPT ![i] = {}]
+     /\ sentVoteReq' = [sentVoteReq EXCEPT ![i] = {}]
+-    /\ role' = [role EXCEPT ![i] = "Candidate"]
+     /\ votePersistPending' = [votePersistPending EXCEPT ![i] = TRUE]
+     /\ sendVotePending' = [sendVotePending EXCEPT ![i] = TRUE]
+     /\ leaseValid' = [leaseValid EXCEPT ![i] = FALSE]
+@@ -275,7 +291,8 @@
+     /\ seenGreaterLog' = IF resetGreaterLog
+                          THEN [seenGreaterLog EXCEPT ![i] = FALSE]
+                          ELSE seenGreaterLog
+-    /\ UNCHANGED <<durableVote, replyPending, replyMessage, leaderVars,
++    /\ UNCHANGED <<durableVote, replyPending, replyMessage, leaderVote,
++                    leaderCertified, leaderConfig, leaderGrants,
+                     logVars, configVars, crashed,
+                     preCandidateVote, preCandidateConfig, preGrants>>
+ 
+@@ -298,6 +315,12 @@
+  * the same run_engine_commands drain, so the requests are dispatched      *
+  * with the pre_elect step. Per-RPC delay, reordering, timeout and         *
+  * Unreachable are represented by the message set and DropMessage.        *
++ *                                                                         *
++ * ASSUMPTION (made explicit in update validation): the network implements *
++ * RaftNetworkV2::pre_vote by forwarding to Raft::pre_vote on the target.  *
++ * The default trait impl (network/v2/network.rs, vote_trait.rs) instead   *
++ * synthesizes Ok(granted) locally without contacting the target; that     *
++ * configuration is not modeled.                                           *
+  *************************************************************************)
+ \* UPDATE-MAP
+ \* code: openraft/src/engine/engine_impl.rs:298-322
+@@ -401,9 +424,14 @@
+  * its frozen copy. Those are equal at election start.                       *
+  * openraft/src/core/raft_core.rs:1385-1478,2339-2341                       *
+  *************************************************************************)
++\* REPAIR (update validation, D1): Command::SendVote is executed by RaftCore
++\* without consulting engine.candidate (raft_core.rs:2339-2341,1385-1478), so
++\* the requests of a do_elect whose candidate was dropped at once by
++\* become_following (non-voter, see DoElect) are still sent. For a voter the
++\* guard is unchanged (candidateActive), so pre-existing behavior is kept.
+ SendVoteRequest(i, j) ==
+     /\ ~crashed[i]
+-    /\ candidateActive[i]
++    /\ candidateActive[i] \/ ~InConfig(i, effectiveConfig[i])
+     /\ sendVotePending[i]
+     /\ candidateVote[i] = vote[i]
+     /\ VoteLE(candidateVote[i], durableVote[i])
+@@ -609,6 +637,12 @@
+                             logVars, configVars, preCandidateActive,
+                             preCandidateVote, preCandidateConfig>>
+ 
++\* NOT MODELED (code-defect candidate D2, out/report.md): Candidate::grant_by
++\* (proposer/candidate.rs:106-107) panics with "target not in quorum set" when
++\* the granter is outside the frozen voter set. RaftCore's filter compares only
++\* leader ids (raft_core.rs:2066-2090), and a restarted round reuses the same
++\* probe vote, so a delayed grant from a node removed between the two rounds
++\* reaches grant_by. The model just adds it to preGrants (IsQuorum ignores it).
+ DeliverPreVoteResponse(m) ==
+     /\ m \in messages
+     /\ HandlePreVoteResponse(m.dest, m, TRUE)

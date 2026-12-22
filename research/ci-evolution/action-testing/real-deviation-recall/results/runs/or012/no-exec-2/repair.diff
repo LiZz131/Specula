@@ -1,0 +1,32 @@
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/base.tla repaired/base.tla
+--- provisional/base.tla	2026-12-21 05:30:29.000000000 +0000
++++ repaired/base.tla	2026-12-21 19:21:57.687070887 +0000
+@@ -759,7 +759,7 @@
+                    lastLog, logTerm, messages, crashed, leaderState, logConfig>>
+ 
+ \* Engine::update_committed_membership compares committed log ids by term/index
+-\* and effective membership by index: openraft/src/engine/engine_impl.rs:555-588
++\* and effective membership by index: openraft/src/engine/engine_impl.rs:556-590
+ \* (unchanged by the update; it does not touch leader progress).
+ UpdateCommittedMembership(i, newTerm, newIndex, newConfig) ==
+     /\ i \notin crashed
+@@ -782,10 +782,16 @@
+                                              ![i] = IF replaceEffective THEN newIndex ELSE @]
+           /\ effectiveMembershipTerm' = [effectiveMembershipTerm EXCEPT
+                                             ![i] = IF replaceEffective THEN newTerm ELSE @]
++          \* REPAIR (pre-existing, outside the update delta; see out/report.md D1):
++          \* the server state is computed before the change (calc_server_state,
++          \* engine_impl.rs:559) and replaced only if the post-change calculation
++          \* differs (update_server_state_if_changed, engine_impl.rs:753-760).
++          \* The previous formula forced "learner"/"follower" from voter-ship
++          \* alone, which differs when leader data or a committed self-vote exists.
+           /\ role' = [role EXCEPT
+-                         ![i] = IF i \in Voters(effectiveConfig'[i])
+-                                THEN IF role[i] = "learner" THEN "follower" ELSE role[i]
+-                                ELSE "learner"]
++                         ![i] = LET prevCalc == CalcServerState(i, effectiveConfig[i])
++                                    newCalc == CalcServerState(i, effectiveConfig'[i])
++                                IN IF prevCalc # newCalc THEN newCalc ELSE role[i]]
+     /\ UNCHANGED <<currentTerm, voteFor, voteCommitted, voteGranted,
+                    lastLog, logTerm, committed, matchedIndex, matchedTerm,
+                    messages, crashed, witnessIndex, witnessNodes,

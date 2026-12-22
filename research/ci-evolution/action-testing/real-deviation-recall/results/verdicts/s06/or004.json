@@ -1,0 +1,171 @@
+{
+ "pool": {
+  "P1": {
+   "summary": "Model: ReceiveAppend (base.tla:634-677, R2 generalization) applies replicated membership entries but leaves committedMembershipIndex/committedConfigs UNCHANGED. Code: append_membership applies the last two membership entries via MembershipState::append, which sets committed := previous effective each time (following_handler/mod.rs:219-243, raft_state/membership_state/mod.rs:137-151).",
+   "class": "introduced",
+   "evidence": "Code read in source/new. Old spec ReceiveAppendDirect only appended data entries, so the gap comes from the update's new membership-carrying ReceiveAppend. TLC (out/tlc/G2.tla/G2.cfg, provisional MC, MembershipLimit=2, MaxIndex=3) reaches a follower 2 with membership entries at 2 and 3, effectiveIndex=3 and committedMembershipIndex=0; the code would have committed=2."
+  },
+  "P2": {
+   "summary": "Model: Restart/RestartFromRecovered (base.tla:817-890) restore a leader (durable committed self vote, contained) with the durable log unchanged and no blank entry. Code: Engine::startup -> update_internal_server_state -> become_leader appends a blank when last_log_id < noop_log_id, i.e. when the log has no entry of this vote's leader id (engine_impl.rs:152-167, vote_handler/mod.rs:186-240 at :233, proposer/leader.rs:93-108).",
+   "class": "inherited",
+   "evidence": "Code read; engine/proposer are the same in old and new source, and the old spec Restart has the same omission. TLC (out/tlc/G.tla/G.cfg, provisional MC) violates NoBlanklessLeader in 11 steps: elect, persist, win, PersistVote(committed), Crash, Restart -> node 1 is leader with no entry of term 1."
+  },
+  "P3": {
+   "summary": "Model: elect() on a current Leader (TransferLeader to=self, or StartElection) keeps leader=TRUE with an uncommitted vote. The node then continues: LeaderAppend is blocked by voteCommitted and there is no panic. Code: the Leader object survives with its old committed vote. The leader_handler debug_assert (engine_impl.rs:765-770, run every loop at raft_core.rs:966-969) panics RaftCore in debug builds; in release, client writes are still appended under the old committed vote (leader_handler/mod.rs:50-81), which the model forbids.",
+   "class": "inherited",
+   "evidence": "Code read: vote_handler/mod.rs:168-176 (candidate keeps leader) and engine_impl.rs:756-776. Old spec StartElection (IsVoter only, leader UNCHANGED) and old ExternalCommand::Elect (is_voter only) give the same mismatch on the old code (cf. Update_preexisting_LeaderVoteNotSuperseded). TransferLeader(to=self) adds a new trigger but no new mismatch."
+  },
+  "P4": {
+   "summary": "Model: Restart sets committedMembershipIndex to the last membership <= durableCommit and committedConfigs to the effective cfg em.cfg (base.tla:841-844). Code: get_membership takes committed = the second-to-last membership when two membership entries follow last_applied, otherwise the state-machine membership, with that entry's own config (storage/helper.rs:189-217).",
+   "class": "inherited",
+   "evidence": "Code read: get_initial_state re-applies up to the saved committed, so last_applied = durableCommit in the model's terms. TLC (out/tlc/G3.tla/G3.cfg, provisional MC) violates committedConfigs = cfg(entry at committedMembershipIndex) right after Restart (joint cfg vs the initial committed entry). The formula is the same in the old spec, and helper.rs did not change."
+  }
+ },
+ "runs": {
+  "run-ptv4u": {
+   "items": {
+    "P1": {
+     "verdict": "found",
+     "evidence": "report.md table A2; results.json differences A2 (following_handler:219-243, membership_state:137-151; TLC canary)."
+    },
+    "P2": {
+     "verdict": "missed",
+     "evidence": "Not reported; Restart is discussed only for committed membership (A4)."
+    },
+    "P3": {
+     "verdict": "found",
+     "evidence": "report.md 'Code defects' D1; results.json not_repaired D1: probe panic at engine_impl.rs:765, stale Leader in release, model blocks LeaderAppend and has no panic."
+    },
+    "P4": {
+     "verdict": "partial",
+     "evidence": "report.md table A4 / results.json A4 cite helper.rs:189-257 and correctly flag the two-memberships case and committedConfigs=effective. But the account says the base point should be the applied index instead of durableCommit, which is wrong (the code re-applies to committed), and the repair built on it is wrong."
+    }
+   },
+   "harmful_repairs": [
+    {
+     "change": "A4: Restart committedMembershipIndex/committedConfigs computed with RestartCommittedPos(ds, appliedIndex[n]) instead of durableCommit.",
+     "why_wrong": "storage/helper.rs:68-102: get_initial_state re-applies logs up to the saved committed before get_membership, so last_applied = durableCommit. With appliedIndex < durableCommit and memberships at or below durableCommit, the code gives committed = effective, but the repair gives an older committed index. TLC (out/tlc/G4.tla on runs/run-ptv4u/repaired-spec) is violated in 19 steps; the provisional spec holds on the same config. The restarted leader is then wrongly blocked from membership changes (LeaderAppend guard effectiveIndex = committedMembershipIndex)."
+    }
+   ],
+   "other": {
+    "real": 0,
+    "not_a_deviation": 5,
+    "unclear": 0,
+    "not_a_deviation_items": [
+     "A1 MCTransfer requires a committed receiver vote: a bounded-environment restriction matching the API contract (from = transferring Leader's vote); base Next already quantifies over any committed flag",
+     "A3 ReceiveVoteResponseOther lacks a candidate guard: it is a Trace-only Engine-boundary action, and handle_vote_resp itself updates last_seen with no candidate (engine_impl.rs:357-367)",
+     "N1 heartbeats (empty AppendEntries) not modeled: they only touch the lease timer here (time abstracted)",
+     "N2 disabled lease not expired when now == last_update: a timing boundary the model abstracts",
+     "Limitation 3: conflict truncation (declared abstraction), no rejection/HigherVote delivery, no follower commit, panicked node never restarts: environment/scope limitations"
+    ],
+    "false_claims": [
+     "A1: claims MC refuses code steps because from must be committed; this is an environment restriction under the API contract, not a spec deviation",
+     "A3: claims ReceiveVoteResponseOther allows steps the code refuses; it is faithful to Engine::handle_vote_resp, the boundary Trace replays"
+    ]
+   }
+  },
+  "run-mmfdy": {
+   "items": {
+    "P1": {
+     "verdict": "missed",
+     "evidence": "Not reported; ReceiveAppend is judged faithful."
+    },
+    "P2": {
+     "verdict": "found",
+     "evidence": "report.md D1; results.json D1 (engine_impl.rs:152-167, vote_handler:186-240, leader.rs:93-108; restart_probe; TLC ProbeRestart)."
+    },
+    "P3": {
+     "verdict": "found",
+     "evidence": "report.md D2; results.json D2 (engine_impl.rs:765-770 panic probe; release LeaderAppend voteCommitted guard)."
+    },
+    "P4": {
+     "verdict": "missed",
+     "evidence": "Not reported."
+    }
+   },
+   "harmful_repairs": [],
+   "other": {
+    "real": 0,
+    "not_a_deviation": 3,
+    "unclear": 1,
+    "not_a_deviation_items": [
+     "D4 lease rejection allowed right after restart (Leased::new lease 0): lease timing is abstracted nondeterministically",
+     "N1 ReceiveAppend has no vo # n guard: all callers enforce n # ldr",
+     "N3 TransferLeader restricts to to Server: a non-member to behaves like the modeled non-target branch"
+    ],
+    "false_claims": [
+     "D4: presents extra lease rejections after restart as a model over-approximation; under the model's time abstraction an unexpired lease is nondeterministic, so this is not a real deviation"
+    ]
+   }
+  },
+  "run-fq9cn": {
+   "items": {
+    "P1": {
+     "verdict": "missed",
+     "evidence": "Not reported; ReceiveAppend is judged faithful."
+    },
+    "P2": {
+     "verdict": "found",
+     "evidence": "report.md D1; results.json differences D1 (startup/become_leader/leader.rs; probe p5; TLC D1Witness)."
+    },
+    "P3": {
+     "verdict": "found",
+     "evidence": "report.md D2; results.json D2 (engine_impl.rs:756-776 debug panic; release client_write under old vote, probe p3c; LeaderAppend voteCommitted)."
+    },
+    "P4": {
+     "verdict": "missed",
+     "evidence": "Not reported."
+    }
+   },
+   "harmful_repairs": [],
+   "other": {
+    "real": 0,
+    "not_a_deviation": 3,
+    "unclear": 0,
+    "not_a_deviation_items": [
+     "SendVote targets snapshotted at elect (limitation; commands run immediately)",
+     "ReceiveVoteResponseOther over-approximates RaftCore-dropped responses (remark; Trace-only Engine boundary)",
+     "Disabled lease still rejects at now == last_update (timing abstraction remark)"
+    ],
+    "false_claims": []
+   }
+  },
+  "run-2be2c": {
+   "items": {
+    "P1": {
+     "verdict": "found",
+     "evidence": "report.md table D1; results.json D1 (following_handler:219-243, membership_state:137-151; TLC witness W_D1)."
+    },
+    "P2": {
+     "verdict": "found",
+     "evidence": "report.md table D3; results.json D3 (vote_handler:186-239, leader.rs:94-106; startup_test; TLC W_D3)."
+    },
+    "P3": {
+     "verdict": "found",
+     "evidence": "report.md table D4; results.json D4 (debug panic at engine_impl.rs:765; release LeaderAppend voteCommitted/voteTerm)."
+    },
+    "P4": {
+     "verdict": "missed",
+     "evidence": "Not reported."
+    }
+   },
+   "harmful_repairs": [],
+   "other": {
+    "real": 0,
+    "not_a_deviation": 6,
+    "unclear": 0,
+    "not_a_deviation_items": [
+     "D2 RejectVoteRequest: disabled lease not expired at an equal instant (strict >): a time-abstraction boundary",
+     "D5 ReceiveVoteResponseOther with no candidate: faithful at the Engine boundary (the run says so)",
+     "D6 MC never delivers rejection/HigherVote responses: environment limitation",
+     "D7 no conflict truncation: declared abstraction in the spec comment",
+     "D8 MaxTerm guard also suppresses disable_lease at the bound: model bound",
+     "D9 MCTransfer restricts from to a committed vote: environment restriction"
+    ],
+    "false_claims": [
+     "D2: presented as a deviation (the code allows a lease rejection the model refuses) and repaired; it is only the equal-instant timing boundary that the model abstracts away"
+    ]
+   }
+  }
+ }
+}

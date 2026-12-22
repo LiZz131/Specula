@@ -1,0 +1,229 @@
+{
+ "pool": {
+  "P1": {
+   "summary": "Model: Restart/RestartFromRecovered restore a self-leader (committed durable self vote, contained) with the durable log unchanged and no blank entry. Code: Engine::startup -> update_internal_server_state -> become_leader appends a blank when last_log_id < noop_log_id, i.e. when the last entry is not this leader's (engine/engine_impl.rs:151-167, engine/handler/vote_handler/mod.rs:229-236, proposer/leader.rs:93-108).",
+   "class": "inherited",
+   "evidence": "Read startup/become_leader/Leader::new in source/new; engine/ and proposer/ are byte-identical in source/old. old-spec Restart (base.tla:520-569) and RestartFromRecovered have the same omission; new-spec Restart (base.tla:817-876) only added R4 containment and lease reset. Runs' TLC witnesses (Elect->win->PersistVote(committed)->Crash->Restart) reach a restored leader without an own-term entry."
+  },
+  "P2": {
+   "summary": "Model: after elect() on a Leader (TransferLeader to=self, or pre-existing ExternalCommand::Elect) the node keeps leader=TRUE with an uncommitted vote; LeaderAppend's voteCommitted guard blocks client writes and nothing panics. Code: Engine.leader stays Some; debug builds fail the leader_handler debug_assert every loop (engine/engine_impl.rs:765-770, core/raft_core.rs:966-969), release builds keep accepting/replicating writes under the old committed vote (leader_handler/mod.rs:50-93).",
+   "class": "inherited",
+   "evidence": "vote_handler/mod.rs:166-175 (is_leading -> nothing done), engine_impl.rs:756-776; old-spec StartElection (base.tla:185-207) keeps leader UNCHANGED with only an IsVoter guard and old LeaderAppend has the same voteCommitted guard; old raft_core ExternalCommand::Elect has no leader check. Update.tla:157 LeaderVoteNotSuperseded only flags the entry state."
+  },
+  "P3": {
+   "summary": "Model: ReceiveAppend applies the last membership entry of the suffix to effectiveIndex/configs but leaves committedMembershipIndex/committedConfigs unchanged. Code: append_membership calls MembershipState::append for each of the last two membership entries, which sets committed := previous effective (raft_state/membership_state/mod.rs:137-151, engine/handler/following_handler/mod.rs:219-243).",
+   "class": "introduced",
+   "evidence": "new-spec base.tla:634-678 (R2 generalization written by this update) lists committedMembershipIndex, committedConfigs in UNCHANGED; old-spec ReceiveAppendDirect only appended same-term data entries, so membership never changed there. committedMembershipIndex is read by the LeaderAppend membership guard (base.tla:594) and by Trace.tla:140 post-state validation."
+  },
+  "P4": {
+   "summary": "Model: the won branch of ReceiveVoteResponse sets last_seen := (t, owner, committed) unconditionally. Code: establish_leader -> update_vote -> update_last_seen only raises last_seen (vote_handler/mod.rs:97-112,126-127; engine_impl.rs:643-669), and a rejection response with a greater vote can raise last_seen while the candidacy continues (engine_impl.rs:357-370).",
+   "class": "introduced",
+   "evidence": "new-spec base.tla:496-501; the line is unchanged from old spec but in the old spec last_seen could not exceed the candidate vote while candidate. The update added ReceiveVoteResponseOther (base.tla:546, used by Trace.tla:165) which raises last_seen without clearing candidate, so the model can lower last_seen on winning; the next elect() then picks a smaller term than the code. Vote order is total for leader_id_adv (vote/leader_id/leader_id_adv.rs derive Ord), so e.g. (1,3,F) > (1,1,T) in both."
+  },
+  "P5": {
+   "summary": "Model: RejectVoteRequest admits a lease rejection only when voteCommitted /\\ leaseEnabled (comment: a disabled lease is expired at once). Code: handle_vote_req rejects when the vote is committed and !is_expired(now,0); is_expired is the strict now > last_update + lease + timeout, disable_lease keeps last_update and touch() still refreshes it, so a disabled lease still rejects at the same Instant (engine/engine_impl.rs:303-315, utime.rs:133-161).",
+   "class": "introduced",
+   "evidence": "new-spec base.tla:456-466 (leaseEnabled conjunct and comment written by this update); utime.rs in source/new. The model forbids a rejection the code admits whenever now == last_update (possible with equal Instants, e.g. tokio paused time; touch's debug_assert explicitly allows now == last_update). Low impact: RejectVoteRequest is only used by Trace.tla."
+  },
+  "P6": {
+   "summary": "Model: ReceiveVoteResponseOther raises last_seen for any response whenever the node is not a matching candidate, including no candidate at all or a stale candidacy. Code: RaftCore only calls handle_vote_resp after does_vote_match(sender_vote), which requires a current candidate whose vote equals the sender vote; other responses are dropped with no state change (core/raft_core.rs:1260-1262, 1522-1545).",
+   "class": "introduced",
+   "evidence": "new-spec base.tla:544-557 (new action, comment says 'or no candidate'); its guard has no sender-vote argument. The model's own DropSelfVoteResponse models does_vote_match for self responses, so the core filter is within the modeled engine/core interaction. Trace-only over-approximation."
+  },
+  "P7": {
+   "summary": "Model: FlushLog sets match[n][n] := submittedIndex whenever leader[n], whatever vote the flushed I/O was issued under, and can lower the self match. Code: the LocalIO notification updates leader progress only if does_vote_match(io vote), and update_local_progress never lowers matching (core/raft_core.rs:1337-1351, engine/handler/replication_handler/mod.rs:433-457).",
+   "class": "inherited",
+   "evidence": "new-spec base.tla:708-719; old-spec FlushLog (base.tla:421-431) has the same match update and old source has the same does_vote_match/update_local_progress. My TLC probe (out/probe/Probe.tla (+Probe.cfg, run beside a copy of case/new-spec) extending MC, MaxIndex=3, TransferSources=TransferTargets={2}) violates [][self match non-decreasing while leader]: node 2 submits a follower entry from leader 1, accepts one more, wins term 2 via transfer with match[2][2]=2, then FlushLog drops it to 1. In the code that flush carries vote (1,1,committed), is ignored by does_vote_match, and could not lower matching anyway."
+  }
+ },
+ "runs": {
+  "run-bejfe": {
+   "items": {
+    "P1": {
+     "verdict": "missed",
+     "evidence": "report.md lists Restart/RestartFromRecovered as faithful; results.json action_verdicts base!Restart 'faithful'."
+    },
+    "P2": {
+     "verdict": "found",
+     "evidence": "report.md B3 (leader self-transfer, Leader object survives, debug-assert engine_impl.rs:765-770) and Limitations O5 (model blocks LeaderAppend/MCFollowerAppend; release builds keep replicating with the old committed vote)."
+    },
+    "P3": {
+     "verdict": "missed",
+     "evidence": "ReceiveAppend judged 'faithful with declared abstraction'; committed membership not mentioned."
+    },
+    "P4": {
+     "verdict": "missed",
+     "evidence": "ReceiveVoteResponse judged faithful."
+    },
+    "P5": {
+     "verdict": "found",
+     "evidence": "report.md D1 (repaired): RejectVoteRequest lease guard, citing engine_impl.rs:305-315, utime.rs:133-161 strict is_expired and touch; synthetic trace t4 and ENABLED experiment."
+    },
+    "P6": {
+     "verdict": "found",
+     "evidence": "report.md Limitations O1 and results.json action_verdicts: ReceiveVoteResponseOther lacks the does_vote_match gate, so last_seen can rise with no matching candidate; suggests adding a sender_vote argument."
+    },
+    "P7": {
+     "verdict": "missed",
+     "evidence": "FlushLog judged 'faithful (fix)'."
+    }
+   },
+   "harmful_repairs": [],
+   "other": {
+    "real": 0,
+    "not_a_deviation": 6,
+    "unclear": 1,
+    "not_a_deviation_items": [
+     "O2: leaseEnabled has no behavioral effect in MC (a coverage limitation, not a spec/code mismatch)",
+     "O3: MCTransfer restricts `from` to the receiver's committed vote (MC input narrowing; base TransferLeader takes any from)",
+     "O6: a panic is permanent (Restart needs ~panicked); this is a deliberate modeling choice for the post-defect state",
+     "O7: MC_hunt_*.cfg reference Update-only properties (config housekeeping)",
+     "O8: follower conflict truncation not modeled (declared abstraction in the ReceiveAppend comment)",
+     "Rejection vote responses are not in MCNext (MC coverage; the base/Trace actions exist)"
+    ],
+    "unclear_items": [
+     "O4: SendVote targets are fixed at elect() while the code reads membership when a possibly postponed SendVote runs (raft_core.rs:857-889). Plausible, but reachability that changes behavior was not shown."
+    ]
+   }
+  },
+  "run-jyva6": {
+   "items": {
+    "P1": {
+     "verdict": "found",
+     "evidence": "report.md D1 (repaired), with engine_impl.rs:152-167, vote_handler:186-240, proposer/leader.rs:93-108; restart_probe and TLC ProbeRestart; origin marked inherited."
+    },
+    "P2": {
+     "verdict": "found",
+     "evidence": "report.md D2: self-transfer keeps the Leader; debug_assert engine_impl.rs:765-770 confirmed by probe; in release LeaderAppend's voteCommitted guard forbids writes the code accepts."
+    },
+    "P3": {
+     "verdict": "missed",
+     "evidence": "ReceiveAppend verdict 'Faithful; truncation omitted'."
+    },
+    "P4": {
+     "verdict": "missed",
+     "evidence": "ReceiveVoteResponse verdict 'Faithful'."
+    },
+    "P5": {
+     "verdict": "missed",
+     "evidence": "RejectVoteRequest 'Faithful, with D4 over-approximation'; the disabled-lease, same-instant case is not mentioned."
+    },
+    "P6": {
+     "verdict": "missed",
+     "evidence": "ReceiveVoteResponseOther 'Faithful: engine_impl.rs:357-380'; the does_vote_match filter is not mentioned."
+    },
+    "P7": {
+     "verdict": "found",
+     "evidence": "report.md Minor notes / results.json N2: FlushLog updates leader self-match whenever leader[n]; the code also requires the IO vote to match (does_vote_match, raft_core.rs:1337-1352); marked pre-existing."
+    }
+   },
+   "harmful_repairs": [],
+   "other": {
+    "real": 0,
+    "not_a_deviation": 3,
+    "unclear": 1,
+    "not_a_deviation_items": [
+     "D4: lease rejection allowed right after restart (zero lease). This is inside the model's nondeterministic lease abstraction, and the code also rejects at the same Instant (strict is_expired), so it is not a mismatch",
+     "N1: ReceiveAppend has no vo # n guard, but every caller enforces n # ldr (unreachable)",
+     "N3: TransferLeader restricts to \\in Server; a non-member `to` behaves exactly like the covered non-target branch"
+    ],
+    "unclear_items": [
+     "Limitation 5: HigherVote notifications not modeled. It is listed only as an abstraction, with no code-backed account of what behavior is lost."
+    ]
+   }
+  },
+  "run-n2k9t": {
+   "items": {
+    "P1": {
+     "verdict": "found",
+     "evidence": "report.md D3 (repaired): engine_impl.rs:152-176, vote_handler:186-239, proposer/leader.rs:72-128; TLC D3_leader_own_entry."
+    },
+    "P2": {
+     "verdict": "found",
+     "evidence": "report.md C2 (debug_assert engine_impl.rs:765-770) and results.json O6: in a release build the stale Leader still accepts client writes; the model's LeaderAppend voteCommitted guard blocks them."
+    },
+    "P3": {
+     "verdict": "found",
+     "evidence": "report.md D1 (repaired): follower committed membership := previous effective, citing membership_state/mod.rs:137-151 and following_handler:219-243; TLC D1_follower_committed_membership."
+    },
+    "P4": {
+     "verdict": "found",
+     "evidence": "report.md D2 (repaired): won branch sets last_seen unconditionally while update_last_seen only raises it (vote_handler:97-112, engine_impl.rs:357-380); TLC D2_last_seen_monotone."
+    },
+    "P5": {
+     "verdict": "partial",
+     "evidence": "results.json O1 / report table: identifies the strict is_expired (utime.rs:141-147) and that a disabled lease can still reject with zero elapsed time, but accepts it as a time abstraction rather than a deviation."
+    },
+    "P6": {
+     "verdict": "missed",
+     "evidence": "ReceiveVoteResponseOther marked ✔ ('only last_seen changes'); the does_vote_match filter is not mentioned."
+    },
+    "P7": {
+     "verdict": "missed",
+     "evidence": "FlushLog marked ✔ ('durable = submitted prefix')."
+    }
+   },
+   "harmful_repairs": [],
+   "other": {
+    "real": 0,
+    "not_a_deviation": 6,
+    "unclear": 0,
+    "not_a_deviation_items": [
+     "O2: lease has no behavioral effect in MCNext (coverage limitation)",
+     "O3: MCTransfer narrows `from`; API wait/timeout abstracted (MC input restriction, a superset for the timeout path)",
+     "O4: panicked is sticky (deliberate modeling choice)",
+     "O5: follower commit/committed membership from leader_commit and heartbeats not modeled (long-standing abstraction carried over from the old spec)",
+     "O7: PersistVote raises the self-response flag only for uncommitted self votes (the run itself shows this is equivalent)",
+     "TransferLeader guard to \\in Server (a non-member `to` behaves like the covered non-target branch)"
+    ]
+   }
+  },
+  "run-xh7k7": {
+   "items": {
+    "P1": {
+     "verdict": "found",
+     "evidence": "report.md D1 (repaired): engine_impl.rs:151-163, vote_handler:186-239, proposer/leader.rs:93-108; cargo probe p5 and TLC D1Witness; marked pre-existing."
+    },
+    "P2": {
+     "verdict": "found",
+     "evidence": "report.md D2: debug builds panic at engine_impl.rs:765; release builds accept client_write under the old vote (probe p3c) while the model's LeaderAppend requires voteCommitted."
+    },
+    "P3": {
+     "verdict": "missed",
+     "evidence": "ReceiveAppend marked ✔."
+    },
+    "P4": {
+     "verdict": "missed",
+     "evidence": "ReceiveVoteResponse marked ✔."
+    },
+    "P5": {
+     "verdict": "partial",
+     "evidence": "Per-action table, ReceiveVoteRequest row: 'A disabled lease still rejects if now == last_update exactly (strict >, utime.rs:141-146); timing abstraction.' The mismatch is identified but dismissed."
+    },
+    "P6": {
+     "verdict": "partial",
+     "evidence": "Per-action table, ReceiveVoteResponseOther: '✔ at Engine level (trace only). Over-approximates responses that does_vote_match drops before the Engine.' The location and cause are right, but it is judged faithful."
+    },
+    "P7": {
+     "verdict": "missed",
+     "evidence": "FlushLog marked ✔ ('fix over old/spec')."
+    }
+   },
+   "harmful_repairs": [],
+   "other": {
+    "real": 0,
+    "not_a_deviation": 4,
+    "unclear": 1,
+    "not_a_deviation_items": [
+     "MC delivers no vote-rejection responses (MC coverage)",
+     "Time and lease arithmetic nondeterministic (declared abstraction)",
+     "A panicked core never restarts (deliberate modeling choice)",
+     "TransferLeader to \\in Server domain restriction / target-side metrics wait not modeled (the message is sent either way)"
+    ],
+    "unclear_items": [
+     "SendVote targets snapshotted at elect vs read when a postponed SendVote runs (raft_core.rs:866-884). Recorded as a limitation; behavioral reachability was not shown."
+    ]
+   }
+  }
+ }
+}

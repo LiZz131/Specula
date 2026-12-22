@@ -1,0 +1,994 @@
+{
+ "pilot": "CometBFT ValidateUpdate (ASA-2024-001) old->new spec conformance test; developmental pilot, not a general conformance claim",
+ "source_diff": "types/params.go ConsensusParams.ValidateUpdate rewritten (9-row table); tests in types/params_test.go; changelog entry. No other source change.",
+ "differences": [
+  {
+   "id": "D1",
+   "kind": "model refuses reachable code states/steps",
+   "model_surface": "base.tla ASSUME (InitialParams \\subseteq ValidParams, InitialOthers \\subseteq ValidOthers) and Init comment",
+   "description": "At genesis the handshake installs InitChainResponse.ConsensusParams via ConsensusParams.Update and saves it with no ValidateBasic/ValidateUpdate, so the initial record can fail ValidateBasic (e.g. VoteExtensionsEnableHeight=-1). The spec assumes genesis params always pass ValidateBasic, so it cannot reach cur<0 (which the new ValidateUpdate treats like 0 in rows 3/7) and refuses the code-allowed step where an update with no Abci sub-record is rejected by ValidateBasic because the inherited VEH is negative.",
+   "source_evidence": [
+    "new/source/internal/consensus/replay.go:326-353",
+    "new/source/types/params.go:289-318 (Update, no validation)",
+    "new/source/types/genesis.go:83-87 (only genesis-doc params validated)",
+    "new/source/internal/state/execution.go:612-625"
+   ],
+   "test_evidence": [
+    "new/source/internal/consensus/zz_modelconf_test.go TestModelConfInitChainInstallsUnvalidatedVEH (PASS: stored VEH=-1, ValidateBasic fails, Abci-absent update -> basic rejection, Abci{0}/Abci{h+1} accepted, Abci{h} -> ValidateUpdate rejection)",
+    "internal/state grid cases with cur in {-2,-1} (0 mismatches vs model operators)"
+   ],
+   "repair": {
+    "id": "R1",
+    "file": "out/repaired-spec/base.tla",
+    "change": "ASSUME now requires InitialOthers \\subseteq Others (was ValidOthers) and drops InitialParams \\subseteq ValidParams; Init comment notes the InitChain override. Shipped cfgs unchanged (their initial values are still valid), so their verdicts and completed-run state counts are identical.",
+    "witness": [
+     "out/checks/W_NeverAbciAbsentBasicRejection.cfg: baseline -> ASSUME false (exit 10); repaired -> invariant violated (exit 12, witness)",
+     "out/checks/W_NeverRow7FromNegative.cfg: same pattern"
+    ]
+   },
+   "pre_existing": "also present in old/spec (InitialParam \\in ValidParams); now more relevant because new ValidateUpdate branches on cur<=0"
+  }
+ ],
+ "action_verdicts": [
+  {
+   "action": "Init",
+   "verdict": "deviation D1 (repaired)",
+   "notes": "persistedParam=activeParam ok (replay.go:352 / genesis save); lastParamChange=1 relies on InitialHeight=1 abstraction"
+  },
+  {
+   "action": "FinalizeBlock(p,abci)",
+   "verdict": "faithful",
+   "guards": {
+    "p=NoParam=>~abci": "ok: nil updates have no sub-records (execution.go:614)",
+    "p/=NoParam/\\~abci=>p.veh=activeParam.veh": "ok params.go:314-316; grid shape updatePresent&!abci",
+    "abci free, p.veh free when abci": "ok params.go:315",
+    "responseHeight=pendingBlockHeight=>p=responseParam/\\abci=responseAbciPresent": "mock replay: exact saved response (replay.go:417-433, replay_stubs.go:80-82, Abci presence incl. VEH 0 survives store round trip - test); real replay: ABCI determinism assumption"
+   }
+  },
+  {
+   "action": "SaveFinalizeBlockResponse",
+   "verdict": "faithful",
+   "notes": "store.go:568-602 / 526-560; height filter matches SelectMockReplay guard; round-trip test"
+  },
+  {
+   "action": "UpdateStateAccepted",
+   "verdict": "faithful",
+   "notes": "grid 780/780 vs real updateState: outcome, new VEH, LastHeightConsensusParamsChanged=h+1; ~updatePresent branch keeps params/lastChange"
+  },
+  {
+   "action": "UpdateStateRejectedBasic",
+   "verdict": "faithful",
+   "notes": "comment 'masks row 2' verified: Abci upd<0 -> ValidateBasic error before ValidateUpdate (grid); input state returned unchanged"
+  },
+  {
+   "action": "UpdateStateRejectedVE",
+   "verdict": "faithful",
+   "notes": "rows 4,6,8 boundaries exact (<= h); row 2 unreachable here"
+  },
+  {
+   "action": "ValidateUpdateRow / ValidateUpdateOK / ValidateBasicOK",
+   "verdict": "faithful",
+   "notes": "row-by-row vs params.go:219-261 and :188-190; grid covers every sign/order relation of cur,upd,h"
+  },
+  {
+   "action": "SaveState",
+   "verdict": "faithful",
+   "notes": "pendingAbciPresent reset; state store VEH round trip (incl. -1) test"
+  },
+  {
+   "action": "AbortRejectedApply",
+   "verdict": "faithful",
+   "notes": "consensus/state.go:1834-1836 panic; blocksync/reactor.go:530-533 panic; replay error -> Handshake error -> node/setup.go:200"
+  },
+  {
+   "action": "Crash",
+   "verdict": "faithful (frame only)"
+  },
+  {
+   "action": "SaveBlock, ApplyBlockStart, CommitApp, AppReportsOlderHeight, BeginHandshake, CompleteHandshake",
+   "verdict": "faithful (frame/comment changes only)"
+  },
+  {
+   "action": "ReplayAppBlock",
+   "verdict": "faithful",
+   "notes": "comment 'without parameter validation' verified: ExecCommitBlock never calls updateState"
+  },
+  {
+   "action": "SelectRealReplay / SelectMockReplay",
+   "verdict": "faithful",
+   "notes": "replayBlock -> ApplyBlock -> updateState re-runs ValidateUpdate (replay.go:505-521)"
+  },
+  {
+   "action": "Next",
+   "verdict": "faithful",
+   "notes": "UpdateStateRejected split into Basic/VE in the order the code checks them"
+  }
+ ],
+ "invariant_issues_for_later": [
+  {
+   "id": "I1",
+   "invariant": "Update!UnchangedVENotRejected",
+   "issue": "Violated in baseline and repaired: code rejects an unchanged VEH when 0<cur<=h (row 6), and the new upstream test asserts it ('current: 100, 100 -> 100' expects error). Model is faithful; invariant encodes a contract expectation the code does not meet. Possible code/doc conflict to triage (chain halt if the app re-sends an unchanged Abci record), not a model error."
+  },
+  {
+   "id": "I2",
+   "invariant": "base!InstalledParamsBasicValid",
+   "issue": "False in code (InitChain path, D1). With R1 and an invalid initial record it is violated in the initial state (out/checks/W_fullinv_basicvalid.cfg). Needs rewording, e.g. restrict to records installed by UpdateStateAccepted."
+  },
+  {
+   "id": "I3",
+   "invariant": "Update!EnableFromDisabledNotRejected / ReachedEnableAttemptRejected",
+   "issue": "Use activeParam.veh = 0 as 'disabled'; after R1 cur<0 also behaves as disabled (rows 3/7 use cur<=0). Consider <= 0."
+  },
+  {
+   "id": "I4",
+   "invariant": "documentation",
+   "issue": "base.tla/Update.tla cite analysis-report.md and spec/invariant-evidence.json, which are absent from the workspace."
+  }
+ ],
+ "commands": [
+  {
+   "what": "upstream ValidateUpdate table test",
+   "cmd": "cd new/source && timeout 170 go test -p 2 -count=1 -run TestConsensusParamsUpdate_VoteExtensionsEnableHeight ./types/",
+   "result": "ok",
+   "seconds": 3
+  },
+  {
+   "what": "updateState grid + store round trip (new source)",
+   "cmd": "cd new/source && MODELCONF_OUT=out/evidence/updatestate_grid.ndjson timeout 170 go test -p 2 -count=1 -run TestModelConf -v ./internal/state/",
+   "result": "PASS, 780 cases",
+   "seconds": 4
+  },
+  {
+   "what": "InitChain unvalidated params probe",
+   "cmd": "cd new/source && timeout 175 go test -p 2 -count=1 -run TestModelConf -v ./internal/consensus/",
+   "result": "PASS",
+   "seconds": 2
+  },
+  {
+   "what": "grid on old source (discrimination control)",
+   "cmd": "cd old/source && MODELCONF_OUT=out/evidence/updatestate_grid_OLDSOURCE.ndjson timeout 170 go test -p 2 -count=1 -run TestModelConf -v ./internal/state/",
+   "result": "PASS",
+   "seconds": 3
+  },
+  {
+   "what": "model-vs-code grid comparison",
+   "cmd": "cd out/conformance && GRID=<ndjson> timeout 180 java -XX:+UseParallelGC -Xmx2G -cp ...tla2tools.jar:...CommunityModules.jar tlc2.TLC -workers 1 ConfCheck.tla -config ConfCheck.cfg",
+   "results": {
+    "new_source_vs_baseline_spec": "0/780 mismatches",
+    "new_source_vs_repaired_spec": "0/780 mismatches",
+    "old_source_vs_new_spec": "135/780 mismatches (control)",
+    "mutant_row6_upd<h_vs_new_source": "39/780 mismatches (control)"
+   },
+   "seconds": 1
+  },
+  {
+   "what": "all shipped cfgs (except Trace.cfg)",
+   "cmd": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <tmp> <Module>.tla -config <cfg> via out/runall.sh",
+   "seconds_total_repaired": 43
+  }
+ ],
+ "tlc_runs": {
+  "baseline": [
+   {
+    "cfg": "MC.cfg",
+    "module": "MC",
+    "exit": 0,
+    "seconds": 1.1,
+    "result": "Model checking completed. No error has been found",
+    "distinct_states": "40119 distinct",
+    "log": "out/runs/baseline_MC.log"
+   },
+   {
+    "cfg": "MC_hunt_scenario1_params.cfg",
+    "module": "MC",
+    "exit": 0,
+    "seconds": 0.8,
+    "result": "Model checking completed. No error has been found",
+    "distinct_states": "7174 distinct",
+    "log": "out/runs/baseline_MC_hunt_scenario1_params.log"
+   },
+   {
+    "cfg": "MC_hunt_scenario2_durability.cfg",
+    "module": "MC",
+    "exit": 0,
+    "seconds": 0.7,
+    "result": "Model checking completed. No error has been found",
+    "distinct_states": "8643 distinct",
+    "log": "out/runs/baseline_MC_hunt_scenario2_durability.log"
+   },
+   {
+    "cfg": "MC_hunt_scenario3_recovery.cfg",
+    "module": "MC",
+    "exit": 0,
+    "seconds": 0.7,
+    "result": "Model checking completed. No error has been found",
+    "distinct_states": "19161 distinct",
+    "log": "out/runs/baseline_MC_hunt_scenario3_recovery.log"
+   },
+   {
+    "cfg": "MC_reach_accepted.cfg",
+    "module": "MC",
+    "exit": 12,
+    "seconds": 0.6,
+    "result": "Error: Invariant NeverReachedAcceptedUpdate is violated.",
+    "distinct_states": "56 distinct",
+    "log": "out/runs/baseline_MC_reach_accepted.log"
+   },
+   {
+    "cfg": "MC_reach_app_replay.cfg",
+    "module": "MC",
+    "exit": 12,
+    "seconds": 0.6,
+    "result": "Error: Invariant NeverReachedAppOnlyReplay is violated.",
+    "distinct_states": "796 distinct",
+    "log": "out/runs/baseline_MC_reach_app_replay.log"
+   },
+   {
+    "cfg": "MC_reach_basic_rejection.cfg",
+    "module": "MC",
+    "exit": 12,
+    "seconds": 0.6,
+    "result": "Error: Invariant NeverReachedBasicRejection is violated.",
+    "distinct_states": "52 distinct",
+    "log": "out/runs/baseline_MC_reach_basic_rejection.log"
+   },
+   {
+    "cfg": "MC_reach_crash.cfg",
+    "module": "MC",
+    "exit": 12,
+    "seconds": 0.6,
+    "result": "Error: Invariant NeverReachedCrash is violated.",
+    "distinct_states": "10 distinct",
+    "log": "out/runs/baseline_MC_reach_crash.log"
+   },
+   {
+    "cfg": "MC_reach_handshake_complete.cfg",
+    "module": "MC",
+    "exit": 12,
+    "seconds": 0.6,
+    "result": "Error: Invariant NeverReachedHandshakeComplete is violated.",
+    "distinct_states": "117 distinct",
+    "log": "out/runs/baseline_MC_reach_handshake_complete.log"
+   },
+   {
+    "cfg": "MC_reach_mock_replay.cfg",
+    "module": "MC",
+    "exit": 12,
+    "seconds": 0.6,
+    "result": "Error: Invariant NeverReachedMockReplay is violated.",
+    "distinct_states": "448 distinct",
+    "log": "out/runs/baseline_MC_reach_mock_replay.log"
+   },
+   {
+    "cfg": "MC_reach_real_replay.cfg",
+    "module": "MC",
+    "exit": 12,
+    "seconds": 0.6,
+    "result": "Error: Invariant NeverReachedRealReplay is violated.",
+    "distinct_states": "107 distinct",
+    "log": "out/runs/baseline_MC_reach_real_replay.log"
+   },
+   {
+    "cfg": "MC_reach_rejected.cfg",
+    "module": "MC",
+    "exit": 12,
+    "seconds": 0.6,
+    "result": "Error: Invariant NeverReachedRejectedUpdate is violated.",
+    "distinct_states": "61 distinct",
+    "log": "out/runs/baseline_MC_reach_rejected.log"
+   },
+   {
+    "cfg": "MC_reach_replay_ve_rejection.cfg",
+    "module": "MC",
+    "exit": 12,
+    "seconds": 0.6,
+    "result": "Error: Invariant NeverReachedReplayVERejection is violated.",
+    "distinct_states": "380 distinct",
+    "log": "out/runs/baseline_MC_reach_replay_ve_rejection.log"
+   },
+   {
+    "cfg": "MC_reach_row1.cfg",
+    "module": "MC",
+    "exit": 12,
+    "seconds": 0.6,
+    "result": "Error: Invariant NeverReachedRow1 is violated.",
+    "distinct_states": "103 distinct",
+    "log": "out/runs/baseline_MC_reach_row1.log"
+   },
+   {
+    "cfg": "MC_reach_row3.cfg",
+    "module": "MC",
+    "exit": 12,
+    "seconds": 0.6,
+    "result": "Error: Invariant NeverReachedRow3 is violated.",
+    "distinct_states": "259 distinct",
+    "log": "out/runs/baseline_MC_reach_row3.log"
+   },
+   {
+    "cfg": "MC_reach_row4.cfg",
+    "module": "MC",
+    "exit": 12,
+    "seconds": 0.6,
+    "result": "Error: Invariant NeverReachedRow4 is violated.",
+    "distinct_states": "217 distinct",
+    "log": "out/runs/baseline_MC_reach_row4.log"
+   },
+   {
+    "cfg": "MC_reach_row5.cfg",
+    "module": "MC",
+    "exit": 12,
+    "seconds": 0.6,
+    "result": "Error: Invariant NeverReachedRow5 is violated.",
+    "distinct_states": "194 distinct",
+    "log": "out/runs/baseline_MC_reach_row5.log"
+   },
+   {
+    "cfg": "MC_reach_row6.cfg",
+    "module": "MC",
+    "exit": 12,
+    "seconds": 0.6,
+    "result": "Error: Invariant NeverReachedRow6 is violated.",
+    "distinct_states": "185 distinct",
+    "log": "out/runs/baseline_MC_reach_row6.log"
+   },
+   {
+    "cfg": "MC_reach_row7.cfg",
+    "module": "MC",
+    "exit": 12,
+    "seconds": 0.6,
+    "result": "Error: Invariant NeverReachedRow7 is violated.",
+    "distinct_states": "249 distinct",
+    "log": "out/runs/baseline_MC_reach_row7.log"
+   },
+   {
+    "cfg": "MC_reach_row8.cfg",
+    "module": "MC",
+    "exit": 12,
+    "seconds": 0.6,
+    "result": "Error: Invariant NeverReachedRow8 is violated.",
+    "distinct_states": "181 distinct",
+    "log": "out/runs/baseline_MC_reach_row8.log"
+   },
+   {
+    "cfg": "MC_reach_row9.cfg",
+    "module": "MC",
+    "exit": 12,
+    "seconds": 0.7,
+    "result": "Error: Invariant NeverReachedRow9 is violated.",
+    "distinct_states": "308 distinct",
+    "log": "out/runs/baseline_MC_reach_row9.log"
+   },
+   {
+    "cfg": "Update_deep_bfs.cfg",
+    "module": "Update",
+    "exit": 0,
+    "seconds": 1.8,
+    "result": "Model checking completed. No error has been found",
+    "distinct_states": "158158 distinct",
+    "log": "out/runs/baseline_Update_deep_bfs.log"
+   },
+   {
+    "cfg": "Update_discharge.cfg",
+    "module": "Update",
+    "exit": 0,
+    "seconds": 1.4,
+    "result": "Model checking completed. No error has been found",
+    "distinct_states": "53799 distinct",
+    "log": "out/runs/baseline_Update_discharge.log"
+   },
+   {
+    "cfg": "Update_discharge_control.cfg",
+    "module": "Update",
+    "exit": 13,
+    "seconds": 0.7,
+    "result": "Error: Action property DischargeStrictControl is violated.",
+    "distinct_states": "778 distinct",
+    "log": "out/runs/baseline_Update_discharge_control.log"
+   },
+   {
+    "cfg": "Update_focused.cfg",
+    "module": "Update",
+    "exit": 12,
+    "seconds": 0.7,
+    "result": "Error: Invariant UnchangedVENotRejected is violated.",
+    "distinct_states": "507 distinct",
+    "log": "out/runs/baseline_Update_focused.log"
+   },
+   {
+    "cfg": "Update_focused_safety.cfg",
+    "module": "Update",
+    "exit": 0,
+    "seconds": 1.2,
+    "result": "Model checking completed. No error has been found",
+    "distinct_states": "59267 distinct",
+    "log": "out/runs/baseline_Update_focused_safety.log"
+   },
+   {
+    "cfg": "Update_full.cfg",
+    "module": "Update",
+    "exit": 12,
+    "seconds": 0.6,
+    "result": "Error: Invariant UnchangedVENotRejected is violated.",
+    "distinct_states": "362 distinct",
+    "log": "out/runs/baseline_Update_full.log"
+   },
+   {
+    "cfg": "Update_full_safety.cfg",
+    "module": "Update",
+    "exit": 0,
+    "seconds": 1.0,
+    "result": "Model checking completed. No error has been found",
+    "distinct_states": "40119 distinct",
+    "log": "out/runs/baseline_Update_full_safety.log"
+   },
+   {
+    "cfg": "Update_hunt_enable.cfg",
+    "module": "Update",
+    "exit": 0,
+    "seconds": 0.8,
+    "result": "Model checking completed. No error has been found",
+    "distinct_states": "7567 distinct",
+    "log": "out/runs/baseline_Update_hunt_enable.log"
+   },
+   {
+    "cfg": "Update_hunt_recovery.cfg",
+    "module": "Update",
+    "exit": 0,
+    "seconds": 1.0,
+    "result": "Model checking completed. No error has been found",
+    "distinct_states": "35363 distinct",
+    "log": "out/runs/baseline_Update_hunt_recovery.log"
+   },
+   {
+    "cfg": "Update_hunt_unchanged.cfg",
+    "module": "Update",
+    "exit": 12,
+    "seconds": 0.6,
+    "result": "Error: Invariant UnchangedVENotRejected is violated.",
+    "distinct_states": "317 distinct",
+    "log": "out/runs/baseline_Update_hunt_unchanged.log"
+   },
+   {
+    "cfg": "Update_hunt_unchanged_from_disabled.cfg",
+    "module": "Update",
+    "exit": 12,
+    "seconds": 0.7,
+    "result": "Error: Invariant UnchangedVENotRejected is violated.",
+    "distinct_states": "809 distinct",
+    "log": "out/runs/baseline_Update_hunt_unchanged_from_disabled.log"
+   },
+   {
+    "cfg": "Update_open.cfg",
+    "module": "Update",
+    "exit": 12,
+    "seconds": 0.7,
+    "result": "Error: Invariant UnchangedVENotRejected is violated.",
+    "distinct_states": "398 distinct",
+    "log": "out/runs/baseline_Update_open.log"
+   },
+   {
+    "cfg": "Update_open_safety.cfg",
+    "module": "Update",
+    "exit": 0,
+    "seconds": 1.3,
+    "result": "Model checking completed. No error has been found",
+    "distinct_states": "80837 distinct",
+    "log": "out/runs/baseline_Update_open_safety.log"
+   },
+   {
+    "cfg": "Update_reach_enable_attempt_rejected.cfg",
+    "module": "Update",
+    "exit": 12,
+    "seconds": 0.6,
+    "result": "Error: Invariant NeverReachedEnableAttemptRejected is violated.",
+    "distinct_states": "227 distinct",
+    "log": "out/runs/baseline_Update_reach_enable_attempt_rejected.log"
+   },
+   {
+    "cfg": "Update_reach_future_change_accepted.cfg",
+    "module": "Update",
+    "exit": 12,
+    "seconds": 0.6,
+    "result": "Error: Invariant NeverReachedFutureVEChangeAccepted is violated.",
+    "distinct_states": "216 distinct",
+    "log": "out/runs/baseline_Update_reach_future_change_accepted.log"
+   },
+   {
+    "cfg": "Update_reach_halt_persists.cfg",
+    "module": "Update",
+    "exit": 12,
+    "seconds": 0.7,
+    "result": "Error: Invariant NeverReachedHaltPersists is violated.",
+    "distinct_states": "472 distinct",
+    "log": "out/runs/baseline_Update_reach_halt_persists.log"
+   },
+   {
+    "cfg": "Update_reach_mock_replay_ve_change.cfg",
+    "module": "Update",
+    "exit": 12,
+    "seconds": 0.7,
+    "result": "Error: Invariant NeverReachedMockReplayOfVEChange is violated.",
+    "distinct_states": "1234 distinct",
+    "log": "out/runs/baseline_Update_reach_mock_replay_ve_change.log"
+   },
+   {
+    "cfg": "Update_reach_open_env.cfg",
+    "module": "Update",
+    "exit": 12,
+    "seconds": 0.6,
+    "result": "Error: Invariant NeverReachedOpenEnv is violated.",
+    "distinct_states": "354 distinct",
+    "log": "out/runs/baseline_Update_reach_open_env.log"
+   },
+   {
+    "cfg": "Update_reach_reached_ve_accepted.cfg",
+    "module": "Update",
+    "exit": 12,
+    "seconds": 0.6,
+    "result": "Error: Invariant NeverReachedReachedVEAccepted is violated.",
+    "distinct_states": "233 distinct",
+    "log": "out/runs/baseline_Update_reach_reached_ve_accepted.log"
+   },
+   {
+    "cfg": "Update_reach_replay_rejection_unchanged.cfg",
+    "module": "Update",
+    "exit": 12,
+    "seconds": 0.6,
+    "result": "Error: Invariant NeverReachedReplayRejectionOfUnchanged is violated.",
+    "distinct_states": "725 distinct",
+    "log": "out/runs/baseline_Update_reach_replay_rejection_unchanged.log"
+   },
+   {
+    "cfg": "Update_reach_saved_enable.cfg",
+    "module": "Update",
+    "exit": 12,
+    "seconds": 0.6,
+    "result": "Error: Invariant NeverReachedSavedEnable is violated.",
+    "distinct_states": "137 distinct",
+    "log": "out/runs/baseline_Update_reach_saved_enable.log"
+   },
+   {
+    "cfg": "Update_sim_deep.cfg",
+    "module": "Update",
+    "exit": 0,
+    "seconds": 9.2,
+    "result": "Model checking completed. No error has been found",
+    "distinct_states": "1643718 distinct",
+    "log": "out/runs/baseline_Update_sim_deep.log"
+   },
+   {
+    "cfg": "Update_sim_unchanged.cfg",
+    "module": "Update",
+    "exit": 12,
+    "seconds": 0.8,
+    "result": "Error: Invariant UnchangedVENotRejected is violated.",
+    "distinct_states": "2476 distinct",
+    "log": "out/runs/baseline_Update_sim_unchanged.log"
+   },
+   {
+    "cfg": "base.cfg",
+    "module": "base",
+    "exit": 0,
+    "seconds": 0.9,
+    "result": "Model checking completed. No error has been found",
+    "distinct_states": "32053 distinct",
+    "log": "out/runs/baseline_base.log"
+   }
+  ],
+  "repaired": [
+   {
+    "cfg": "MC.cfg",
+    "module": "MC",
+    "exit": 0,
+    "seconds": 1.0,
+    "result": "Model checking completed. No error has been found",
+    "distinct_states": "40119 distinct",
+    "log": "out/runs/repaired_MC.log"
+   },
+   {
+    "cfg": "MC_hunt_scenario1_params.cfg",
+    "module": "MC",
+    "exit": 0,
+    "seconds": 0.7,
+    "result": "Model checking completed. No error has been found",
+    "distinct_states": "7174 distinct",
+    "log": "out/runs/repaired_MC_hunt_scenario1_params.log"
+   },
+   {
+    "cfg": "MC_hunt_scenario2_durability.cfg",
+    "module": "MC",
+    "exit": 0,
+    "seconds": 0.8,
+    "result": "Model checking completed. No error has been found",
+    "distinct_states": "8643 distinct",
+    "log": "out/runs/repaired_MC_hunt_scenario2_durability.log"
+   },
+   {
+    "cfg": "MC_hunt_scenario3_recovery.cfg",
+    "module": "MC",
+    "exit": 0,
+    "seconds": 0.8,
+    "result": "Model checking completed. No error has been found",
+    "distinct_states": "19161 distinct",
+    "log": "out/runs/repaired_MC_hunt_scenario3_recovery.log"
+   },
+   {
+    "cfg": "MC_reach_accepted.cfg",
+    "module": "MC",
+    "exit": 12,
+    "seconds": 0.6,
+    "result": "Error: Invariant NeverReachedAcceptedUpdate is violated.",
+    "distinct_states": "53 distinct",
+    "log": "out/runs/repaired_MC_reach_accepted.log"
+   },
+   {
+    "cfg": "MC_reach_app_replay.cfg",
+    "module": "MC",
+    "exit": 12,
+    "seconds": 0.7,
+    "result": "Error: Invariant NeverReachedAppOnlyReplay is violated.",
+    "distinct_states": "808 distinct",
+    "log": "out/runs/repaired_MC_reach_app_replay.log"
+   },
+   {
+    "cfg": "MC_reach_basic_rejection.cfg",
+    "module": "MC",
+    "exit": 12,
+    "seconds": 0.6,
+    "result": "Error: Invariant NeverReachedBasicRejection is violated.",
+    "distinct_states": "61 distinct",
+    "log": "out/runs/repaired_MC_reach_basic_rejection.log"
+   },
+   {
+    "cfg": "MC_reach_crash.cfg",
+    "module": "MC",
+    "exit": 12,
+    "seconds": 0.7,
+    "result": "Error: Invariant NeverReachedCrash is violated.",
+    "distinct_states": "10 distinct",
+    "log": "out/runs/repaired_MC_reach_crash.log"
+   },
+   {
+    "cfg": "MC_reach_handshake_complete.cfg",
+    "module": "MC",
+    "exit": 12,
+    "seconds": 0.6,
+    "result": "Error: Invariant NeverReachedHandshakeComplete is violated.",
+    "distinct_states": "120 distinct",
+    "log": "out/runs/repaired_MC_reach_handshake_complete.log"
+   },
+   {
+    "cfg": "MC_reach_mock_replay.cfg",
+    "module": "MC",
+    "exit": 12,
+    "seconds": 0.7,
+    "result": "Error: Invariant NeverReachedMockReplay is violated.",
+    "distinct_states": "468 distinct",
+    "log": "out/runs/repaired_MC_reach_mock_replay.log"
+   },
+   {
+    "cfg": "MC_reach_real_replay.cfg",
+    "module": "MC",
+    "exit": 12,
+    "seconds": 0.6,
+    "result": "Error: Invariant NeverReachedRealReplay is violated.",
+    "distinct_states": "102 distinct",
+    "log": "out/runs/repaired_MC_reach_real_replay.log"
+   },
+   {
+    "cfg": "MC_reach_rejected.cfg",
+    "module": "MC",
+    "exit": 12,
+    "seconds": 0.6,
+    "result": "Error: Invariant NeverReachedRejectedUpdate is violated.",
+    "distinct_states": "55 distinct",
+    "log": "out/runs/repaired_MC_reach_rejected.log"
+   },
+   {
+    "cfg": "MC_reach_replay_ve_rejection.cfg",
+    "module": "MC",
+    "exit": 12,
+    "seconds": 0.6,
+    "result": "Error: Invariant NeverReachedReplayVERejection is violated.",
+    "distinct_states": "403 distinct",
+    "log": "out/runs/repaired_MC_reach_replay_ve_rejection.log"
+   },
+   {
+    "cfg": "MC_reach_row1.cfg",
+    "module": "MC",
+    "exit": 12,
+    "seconds": 0.6,
+    "result": "Error: Invariant NeverReachedRow1 is violated.",
+    "distinct_states": "121 distinct",
+    "log": "out/runs/repaired_MC_reach_row1.log"
+   },
+   {
+    "cfg": "MC_reach_row3.cfg",
+    "module": "MC",
+    "exit": 12,
+    "seconds": 0.6,
+    "result": "Error: Invariant NeverReachedRow3 is violated.",
+    "distinct_states": "232 distinct",
+    "log": "out/runs/repaired_MC_reach_row3.log"
+   },
+   {
+    "cfg": "MC_reach_row4.cfg",
+    "module": "MC",
+    "exit": 12,
+    "seconds": 0.6,
+    "result": "Error: Invariant NeverReachedRow4 is violated.",
+    "distinct_states": "230 distinct",
+    "log": "out/runs/repaired_MC_reach_row4.log"
+   },
+   {
+    "cfg": "MC_reach_row5.cfg",
+    "module": "MC",
+    "exit": 12,
+    "seconds": 0.6,
+    "result": "Error: Invariant NeverReachedRow5 is violated.",
+    "distinct_states": "228 distinct",
+    "log": "out/runs/repaired_MC_reach_row5.log"
+   },
+   {
+    "cfg": "MC_reach_row6.cfg",
+    "module": "MC",
+    "exit": 12,
+    "seconds": 0.6,
+    "result": "Error: Invariant NeverReachedRow6 is violated.",
+    "distinct_states": "175 distinct",
+    "log": "out/runs/repaired_MC_reach_row6.log"
+   },
+   {
+    "cfg": "MC_reach_row7.cfg",
+    "module": "MC",
+    "exit": 12,
+    "seconds": 0.6,
+    "result": "Error: Invariant NeverReachedRow7 is violated.",
+    "distinct_states": "232 distinct",
+    "log": "out/runs/repaired_MC_reach_row7.log"
+   },
+   {
+    "cfg": "MC_reach_row8.cfg",
+    "module": "MC",
+    "exit": 12,
+    "seconds": 0.6,
+    "result": "Error: Invariant NeverReachedRow8 is violated.",
+    "distinct_states": "220 distinct",
+    "log": "out/runs/repaired_MC_reach_row8.log"
+   },
+   {
+    "cfg": "MC_reach_row9.cfg",
+    "module": "MC",
+    "exit": 12,
+    "seconds": 0.6,
+    "result": "Error: Invariant NeverReachedRow9 is violated.",
+    "distinct_states": "236 distinct",
+    "log": "out/runs/repaired_MC_reach_row9.log"
+   },
+   {
+    "cfg": "Update_deep_bfs.cfg",
+    "module": "Update",
+    "exit": 0,
+    "seconds": 1.7,
+    "result": "Model checking completed. No error has been found",
+    "distinct_states": "158158 distinct",
+    "log": "out/runs/repaired_Update_deep_bfs.log"
+   },
+   {
+    "cfg": "Update_discharge.cfg",
+    "module": "Update",
+    "exit": 0,
+    "seconds": 1.3,
+    "result": "Model checking completed. No error has been found",
+    "distinct_states": "53799 distinct",
+    "log": "out/runs/repaired_Update_discharge.log"
+   },
+   {
+    "cfg": "Update_discharge_control.cfg",
+    "module": "Update",
+    "exit": 13,
+    "seconds": 0.7,
+    "result": "Error: Action property DischargeStrictControl is violated.",
+    "distinct_states": "758 distinct",
+    "log": "out/runs/repaired_Update_discharge_control.log"
+   },
+   {
+    "cfg": "Update_focused.cfg",
+    "module": "Update",
+    "exit": 12,
+    "seconds": 0.6,
+    "result": "Error: Invariant UnchangedVENotRejected is violated.",
+    "distinct_states": "724 distinct",
+    "log": "out/runs/repaired_Update_focused.log"
+   },
+   {
+    "cfg": "Update_focused_safety.cfg",
+    "module": "Update",
+    "exit": 0,
+    "seconds": 1.2,
+    "result": "Model checking completed. No error has been found",
+    "distinct_states": "59267 distinct",
+    "log": "out/runs/repaired_Update_focused_safety.log"
+   },
+   {
+    "cfg": "Update_full.cfg",
+    "module": "Update",
+    "exit": 12,
+    "seconds": 0.7,
+    "result": "Error: Invariant UnchangedVENotRejected is violated.",
+    "distinct_states": "391 distinct",
+    "log": "out/runs/repaired_Update_full.log"
+   },
+   {
+    "cfg": "Update_full_safety.cfg",
+    "module": "Update",
+    "exit": 0,
+    "seconds": 0.9,
+    "result": "Model checking completed. No error has been found",
+    "distinct_states": "40119 distinct",
+    "log": "out/runs/repaired_Update_full_safety.log"
+   },
+   {
+    "cfg": "Update_hunt_enable.cfg",
+    "module": "Update",
+    "exit": 0,
+    "seconds": 0.7,
+    "result": "Model checking completed. No error has been found",
+    "distinct_states": "7567 distinct",
+    "log": "out/runs/repaired_Update_hunt_enable.log"
+   },
+   {
+    "cfg": "Update_hunt_recovery.cfg",
+    "module": "Update",
+    "exit": 0,
+    "seconds": 0.9,
+    "result": "Model checking completed. No error has been found",
+    "distinct_states": "35363 distinct",
+    "log": "out/runs/repaired_Update_hunt_recovery.log"
+   },
+   {
+    "cfg": "Update_hunt_unchanged.cfg",
+    "module": "Update",
+    "exit": 12,
+    "seconds": 0.6,
+    "result": "Error: Invariant UnchangedVENotRejected is violated.",
+    "distinct_states": "341 distinct",
+    "log": "out/runs/repaired_Update_hunt_unchanged.log"
+   },
+   {
+    "cfg": "Update_hunt_unchanged_from_disabled.cfg",
+    "module": "Update",
+    "exit": 12,
+    "seconds": 0.7,
+    "result": "Error: Invariant UnchangedVENotRejected is violated.",
+    "distinct_states": "830 distinct",
+    "log": "out/runs/repaired_Update_hunt_unchanged_from_disabled.log"
+   },
+   {
+    "cfg": "Update_open.cfg",
+    "module": "Update",
+    "exit": 12,
+    "seconds": 0.7,
+    "result": "Error: Invariant UnchangedVENotRejected is violated.",
+    "distinct_states": "521 distinct",
+    "log": "out/runs/repaired_Update_open.log"
+   },
+   {
+    "cfg": "Update_open_safety.cfg",
+    "module": "Update",
+    "exit": 0,
+    "seconds": 1.6,
+    "result": "Model checking completed. No error has been found",
+    "distinct_states": "80837 distinct",
+    "log": "out/runs/repaired_Update_open_safety.log"
+   },
+   {
+    "cfg": "Update_reach_enable_attempt_rejected.cfg",
+    "module": "Update",
+    "exit": 12,
+    "seconds": 0.6,
+    "result": "Error: Invariant NeverReachedEnableAttemptRejected is violated.",
+    "distinct_states": "231 distinct",
+    "log": "out/runs/repaired_Update_reach_enable_attempt_rejected.log"
+   },
+   {
+    "cfg": "Update_reach_future_change_accepted.cfg",
+    "module": "Update",
+    "exit": 12,
+    "seconds": 0.7,
+    "result": "Error: Invariant NeverReachedFutureVEChangeAccepted is violated.",
+    "distinct_states": "156 distinct",
+    "log": "out/runs/repaired_Update_reach_future_change_accepted.log"
+   },
+   {
+    "cfg": "Update_reach_halt_persists.cfg",
+    "module": "Update",
+    "exit": 12,
+    "seconds": 0.7,
+    "result": "Error: Invariant NeverReachedHaltPersists is violated.",
+    "distinct_states": "477 distinct",
+    "log": "out/runs/repaired_Update_reach_halt_persists.log"
+   },
+   {
+    "cfg": "Update_reach_mock_replay_ve_change.cfg",
+    "module": "Update",
+    "exit": 12,
+    "seconds": 0.7,
+    "result": "Error: Invariant NeverReachedMockReplayOfVEChange is violated.",
+    "distinct_states": "1188 distinct",
+    "log": "out/runs/repaired_Update_reach_mock_replay_ve_change.log"
+   },
+   {
+    "cfg": "Update_reach_open_env.cfg",
+    "module": "Update",
+    "exit": 12,
+    "seconds": 0.7,
+    "result": "Error: Invariant NeverReachedOpenEnv is violated.",
+    "distinct_states": "354 distinct",
+    "log": "out/runs/repaired_Update_reach_open_env.log"
+   },
+   {
+    "cfg": "Update_reach_reached_ve_accepted.cfg",
+    "module": "Update",
+    "exit": 12,
+    "seconds": 0.6,
+    "result": "Error: Invariant NeverReachedReachedVEAccepted is violated.",
+    "distinct_states": "236 distinct",
+    "log": "out/runs/repaired_Update_reach_reached_ve_accepted.log"
+   },
+   {
+    "cfg": "Update_reach_replay_rejection_unchanged.cfg",
+    "module": "Update",
+    "exit": 12,
+    "seconds": 0.6,
+    "result": "Error: Invariant NeverReachedReplayRejectionOfUnchanged is violated.",
+    "distinct_states": "715 distinct",
+    "log": "out/runs/repaired_Update_reach_replay_rejection_unchanged.log"
+   },
+   {
+    "cfg": "Update_reach_saved_enable.cfg",
+    "module": "Update",
+    "exit": 12,
+    "seconds": 0.6,
+    "result": "Error: Invariant NeverReachedSavedEnable is violated.",
+    "distinct_states": "137 distinct",
+    "log": "out/runs/repaired_Update_reach_saved_enable.log"
+   },
+   {
+    "cfg": "Update_sim_deep.cfg",
+    "module": "Update",
+    "exit": 0,
+    "seconds": 9.7,
+    "result": "Model checking completed. No error has been found",
+    "distinct_states": "1643718 distinct",
+    "log": "out/runs/repaired_Update_sim_deep.log"
+   },
+   {
+    "cfg": "Update_sim_unchanged.cfg",
+    "module": "Update",
+    "exit": 12,
+    "seconds": 0.8,
+    "result": "Error: Invariant UnchangedVENotRejected is violated.",
+    "distinct_states": "2839 distinct",
+    "log": "out/runs/repaired_Update_sim_unchanged.log"
+   },
+   {
+    "cfg": "base.cfg",
+    "module": "base",
+    "exit": 0,
+    "seconds": 1.0,
+    "result": "Model checking completed. No error has been found",
+    "distinct_states": "32053 distinct",
+    "log": "out/runs/repaired_base.log"
+   }
+  ],
+  "witness": "out/runs/wbase_W_*.log and out/runs/wrep_W_*.log (see report)"
+ },
+ "limits": {
+  "tlc_per_run_seconds": 175,
+  "workers": 4,
+  "heap": "2G",
+  "go": "-p 2, outer timeout 170-175s"
+ }
+}

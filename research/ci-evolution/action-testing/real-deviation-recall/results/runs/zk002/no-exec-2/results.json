@@ -1,0 +1,344 @@
+{
+ "task": "ZooKeeper old->new update (ZOOKEEPER-3911: Learner.syncWithLeader NEWLEADER handling; ZooKeeperServer.startupWithoutServing/startServing)",
+ "source_diff": {
+  "files": [
+   "zookeeper-server/.../server/ZooKeeperServer.java",
+   "zookeeper-server/.../server/quorum/Learner.java",
+   "(new test) DIFFSyncConsistencyTest.java"
+  ],
+  "verified_with": "diff -rq old/source new/source (matches update.patch)"
+ },
+ "verdict_summary": "The new spec models the update-specific behavior faithfully except one source-backed omission (D1), repaired as R1. The baseline violations of CommittedPersistedOnQuorum and LeaderCompleteness reproduce real ordering in new/source, are not model errors, and remain after the repair.",
+ "differences": [
+  {
+   "id": "D1",
+   "kind": "source-backed behavioral error (omission), introduced by the update",
+   "repaired": true,
+   "repair_id": "R1",
+   "model_actions": [
+    "FsyncOne",
+    "SendNewLeaderAck",
+    "ReceiveNewLeaderAck"
+   ],
+   "description": "After the update the learner's SyncRequestProcessor is running and holds the logged packetsNotCommitted before the NEWLEADER ACK is written. An ACK from SendAckRequestProcessor for one of those records can precede the NEWLEADER ACK on the FIFO learner->leader stream. The LearnerHandler consumes the first ACK after NEWLEADER as the NEWLEADER ACK and calls waitForNewLeaderAck(sid, proposalZxid). That call returns immediately (if quorumFormed) or rejects the zxid, so the proposal ACK is never processed. The real NEWLEADER ACK is later read by the LH main loop and dropped by processAck ((zxid & 0xffffffff)==0). The LH still sends UPTODATE after waitForStartup. The baseline model always counts the learner's nlack and always counts the proposal ACK.",
+   "source_evidence": [
+    "new Learner.java:751-760 (startupWithoutServing, logRequest loop, then writePacket ACK)",
+    "FollowerZooKeeperServer.java:70-89 (SyncRequestProcessor -> SendAckRequestProcessor; logRequest)",
+    "SyncRequestProcessor.java run/flush (poll timeout -> flush -> nextProcessor.processRequest)",
+    "SendAckRequestProcessor.java processRequest/flush (learner.writePacket ACK zxid)",
+    "LearnerHandler.java:612-623 (first packet after NEWLEADER must be ACK -> waitForNewLeaderAck)",
+    "Leader.java:1547-1563 (quorumFormed return; zxid mismatch -> error, return, not counted)",
+    "Leader.java:988-995 (processAck ignores zxid with zero counter)",
+    "LearnerHandler.java:641-648 (waitForStartup then UPTODATE regardless)"
+   ],
+   "repair": "New learner variable nlSlotUsed. In FsyncOne, a learner in the NEWLEADER window (INITIAL) that fsyncs a record of its current pendingTxns while the slot is free emits kind 'nlack' carrying id=e.id (the slot packet) instead of 'ack', and sets nlSlotUsed. SendNewLeaderAck emits no countable nlack when nlSlotUsed. ReceiveNewLeaderAck counts only m.id = Nil. nlSlotUsed is reset by BeginElection and Crash, initialized FALSE in Init and in the Update/Trace explicit initial states. Diff: out/repaired-spec.diff.",
+   "tlc_evidence": [
+    "rep-canary-focus-CanaryR1SlotTaken (witness, depth 18)",
+    "rep-canary-focus-restricted-CanaryR1ServingUncounted (witness, depth 36: learner reaches RUNNING with an uncounted NEWLEADER ACK)",
+    "rep-guard (SlotAckNeverCounted holds, exhaustive from FocusInit to depth 26)",
+    "rep-canary-CanaryNlackCountedBeforeFsync (unrepaired counted-before-fsync path still reachable)"
+   ],
+   "residual_approximation": "Duplicate-record case: LogSyncProposal de-duplicates records already in the pipeline, so the duplicate's ACK in code (FileTxnLog.append only warns on zxid <= lastZxidSeen) cannot occupy the slot in the model."
+  },
+  {
+   "id": "D2",
+   "kind": "abstraction, not repaired",
+   "repaired": false,
+   "model_actions": [
+    "StartServing (UpToDateReady)",
+    "PersistCurrentEpoch"
+   ],
+   "description": "UPTODATE and NEWLEADER are not messages. The learner step checks the leader's current state (RUNNING/leading/same epoch). In code the learner can read UPTODATE from its socket after the leader has stepped down or crashed.",
+   "source_evidence": [
+    "LearnerHandler.java:641-648",
+    "Learner.java:711-725,765-767"
+   ],
+   "assessment": "Under-approximation. The learner-local steps (ReceiveSync*, StartServing) read only leader state that persists until the leader steps down, and no other server's action reads a follower's zkState/syncBuf. So the learner's steps can be commuted before the step-down. This is argued by hand, not mechanically checked."
+  },
+  {
+   "id": "D3",
+   "kind": "abstraction, not repaired",
+   "repaired": false,
+   "model_actions": [
+    "SendNewLeaderAck/StartServing with DropMessage"
+   ],
+   "description": "DropMessage of an nlack lets UpToDateReady hold, so the learner serves although the LH never read its ACK. In code, message loss means the connection breaks and UPTODATE does not arrive. The resulting state is reachable anyway through the R1 path.",
+   "source_evidence": [
+    "LearnerHandler.java:612-648"
+   ]
+  },
+  {
+   "id": "D4",
+   "kind": "documented model convenience, not repaired",
+   "repaired": false,
+   "model_actions": [
+    "LogSyncProposal"
+   ],
+   "description": "Records already in proposed[s] are not queued again. Code re-appends them (FileTxnLog.append warns only). Reachable after the update's INITIAL-shutdown path (no fast-forward, leaked SyncRequestProcessor) followed by a DIFF from the data-tree position.",
+   "source_evidence": [
+    "FollowerZooKeeperServer.logRequest",
+    "FileTxnLog.append zxid<=lastZxidSeen warning",
+    "FileTxnSnapLog.fastForwardFromEdits"
+   ]
+  },
+  {
+   "id": "D5",
+   "kind": "abstraction, not repaired",
+   "repaired": false,
+   "model_actions": [
+    "CommitSyncPacket",
+    "ReceiveCommit",
+    "ReceiveSyncCommit"
+   ],
+   "description": "A commit whose zxid does not match the pendingTxns head blocks in the model. In code, FZK.commit with a mismatched zxid calls System exit, and with empty pendingTxns it warns and skips. Learner SNAP/TRUNC pre-NEWLEADER commit mismatch: code warns and skips.",
+   "source_evidence": [
+    "FollowerZooKeeperServer.java:97-111",
+    "Learner.java:643-669"
+   ]
+  },
+  {
+   "id": "D6",
+   "kind": "pre-existing restore abstraction, not repaired (risk)",
+   "repaired": false,
+   "model_actions": [
+    "PersistCurrentEpoch (SNAP branch)",
+    "Persisted"
+   ],
+   "description": "At NEWLEADER, SNAP/TRUNC set durable/appended/queued/proposed := applied. takeSnapshot writes only a snapshot. For TRUNC this is equivalent under restore. For SNAP, stale txn-log records with zxid above the snapshot are kept in code and would be replayed by restore (zxid-based). The model's entry-prefix Persisted() cannot express this. The repair needs a zxid-based restore model and was not attempted.",
+   "source_evidence": [
+    "Learner.java:565-586,739-741",
+    "ZooKeeperServer.takeSnapshot",
+    "FileTxnSnapLog.restore/fastForwardFromEdits"
+   ]
+  }
+ ],
+ "faithful_code_defects_reproduced": [
+  {
+   "property": "CommittedPersistedOnQuorum",
+   "trace": "runs/base-update-concrete.log (20 states)",
+   "explanation": "Learner.java:752-760 hands packetsNotCommitted to the SyncRequestProcessor and immediately writes the NEWLEADER ACK, before fsync. The leader activates on that quorum and treats the record as committed while it is only queued at the learner. Code behavior, not a model error."
+  },
+  {
+   "property": "LeaderCompleteness",
+   "trace": "runs/base-update-concrete2-A2.log (20 states from FocusInit2)",
+   "explanation": "A learner that ACKed NEWLEADER while INITIAL and then loses the leader skips shutdown (canShutdown false for INITIAL: ZooKeeperServer.java:784, LearnerZooKeeperServer.java:155-158). It does no fast-forward and keeps the pre-sync data tree with currentEpoch already advanced. It can then win election (getLastLoggedZxid = data tree) and activate without the committed record. Code behavior."
+  }
+ ],
+ "invariant_issues_for_later": [
+  "TypeOK does not constrain the new repair variable nlSlotUsed (add nlSlotUsed \\in [Server -> BOOLEAN]).",
+  "The new spec's invariants changed meaning vs old/spec. ApplyRequiresCommitCertificate was replaced by the weaker ServingApplyCommitted (RUNNING only). OneActiveLeaderPerEpoch now uses Established (leading /\\ epochSet). SyncCompletionJustified adds nlAckSent. PipelinePrefix's snapshot clause now holds only while up. Review whether these weakenings were intended.",
+  "CommittedPersistedOnQuorum relies on Persisted(), which over-approximates restore for SNAP (D6).",
+  "MC.cfg does not enable the update properties (they are only in Update-*.cfg).",
+  "Canaries cannot reach R1 states from MCInit within 175s; they need FocusInit or an action constraint."
+ ],
+ "runs": [
+  {
+   "label": "base-MC",
+   "spec": "baseline new/spec",
+   "command": "cd /home/ubuntu/work/new/spec && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlc-base-MC -config MC.cfg  MC",
+   "exit_code": 124,
+   "seconds": 175.2,
+   "outcome": "timeout (175s), no violation found",
+   "states_generated": null,
+   "distinct_states": null,
+   "depth": 27,
+   "note": ""
+  },
+  {
+   "label": "base-core-focus",
+   "spec": "baseline new/spec",
+   "command": "cd /home/ubuntu/work/new/spec && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlc-base-core-focus -config /home/ubuntu/work/out/cfg/Core-focus.cfg  Update",
+   "exit_code": 124,
+   "seconds": 175.2,
+   "outcome": "timeout (175s), no violation found",
+   "states_generated": null,
+   "distinct_states": null,
+   "depth": 25,
+   "note": ""
+  },
+  {
+   "label": "base-update-concrete",
+   "spec": "baseline new/spec",
+   "command": "cd /home/ubuntu/work/new/spec && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlc-base-update-concrete -config Update-concrete.cfg  Update",
+   "exit_code": 12,
+   "seconds": 7.1,
+   "outcome": "violated: CommittedPersistedOnQuorum",
+   "states_generated": "513468",
+   "distinct_states": "121782",
+   "depth": 21,
+   "note": ""
+  },
+  {
+   "label": "base-update-concrete2-A2",
+   "spec": "baseline new/spec",
+   "command": "cd /home/ubuntu/work/new/spec && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlc-base-update-concrete2-A2 -config Update-concrete2-A2.cfg  Update",
+   "exit_code": 12,
+   "seconds": 41.5,
+   "outcome": "violated: LeaderCompleteness",
+   "states_generated": "5021621",
+   "distinct_states": "1064946",
+   "depth": 21,
+   "note": ""
+  },
+  {
+   "label": "rep-MC",
+   "spec": "out/repaired-spec",
+   "command": "cd /home/ubuntu/work/out/repaired-spec && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlc-rep-MC -config MC.cfg  MC",
+   "exit_code": 124,
+   "seconds": 175.3,
+   "outcome": "timeout (175s), no violation found",
+   "states_generated": null,
+   "distinct_states": null,
+   "depth": 27,
+   "note": ""
+  },
+  {
+   "label": "rep-canary-CanaryNlackCountedBeforeFsync",
+   "spec": "out/repaired-spec",
+   "command": "cd /home/ubuntu/work/out/repaired-spec && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlc-rep-canary-CanaryNlackCountedBeforeFsync -config RepairChecks-CanaryNlackCountedBeforeFsync.cfg  RepairChecks",
+   "exit_code": 12,
+   "seconds": 23.4,
+   "outcome": "violated: CanaryNlackCountedBeforeFsync",
+   "states_generated": "2130528",
+   "distinct_states": "502190",
+   "depth": 25,
+   "note": ""
+  },
+  {
+   "label": "rep-canary-CanaryR1ServingUncounted",
+   "spec": "out/repaired-spec",
+   "command": "cd /home/ubuntu/work/out/repaired-spec && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlc-rep-canary-CanaryR1ServingUncounted -config RepairChecks-CanaryR1ServingUncounted.cfg  RepairChecks",
+   "exit_code": 124,
+   "seconds": 175.1,
+   "outcome": "timeout (175s), no violation found",
+   "states_generated": null,
+   "distinct_states": null,
+   "depth": 31,
+   "note": "first cfg version (MCSpec from MCInit); timed out without witness."
+  },
+  {
+   "label": "rep-canary-CanaryR1SlotTaken",
+   "spec": "out/repaired-spec",
+   "command": "cd /home/ubuntu/work/out/repaired-spec && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlc-rep-canary-CanaryR1SlotTaken -config RepairChecks-CanaryR1SlotTaken.cfg  RepairChecks",
+   "exit_code": 124,
+   "seconds": 175.1,
+   "outcome": "timeout (175s), no violation found",
+   "states_generated": null,
+   "distinct_states": null,
+   "depth": 31,
+   "note": "run with the cfg's first version (SPECIFICATION MCSpec, MaxEpoch=2, from MCInit); cfg later retargeted to UpdateFullFromFocusSpec. Timed out without witness."
+  },
+  {
+   "label": "rep-canary-focus-CanaryR1ServingUncounted",
+   "spec": "out/repaired-spec",
+   "command": "cd /home/ubuntu/work/out/repaired-spec && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlc-rep-canary-focus-CanaryR1ServingUncounted -config RepairChecks-CanaryR1ServingUncounted.cfg  RepairChecks",
+   "exit_code": 124,
+   "seconds": 175.1,
+   "outcome": "timeout (175s), no violation found",
+   "states_generated": null,
+   "distinct_states": null,
+   "depth": 31,
+   "note": "cfg before ACTION_CONSTRAINT was added; timed out."
+  },
+  {
+   "label": "rep-canary-focus-CanaryR1SlotTaken",
+   "spec": "out/repaired-spec",
+   "command": "cd /home/ubuntu/work/out/repaired-spec && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlc-rep-canary-focus-CanaryR1SlotTaken -config RepairChecks-CanaryR1SlotTaken.cfg  RepairChecks",
+   "exit_code": 12,
+   "seconds": 3.0,
+   "outcome": "violated: CanaryR1SlotTaken",
+   "states_generated": "71628",
+   "distinct_states": "19746",
+   "depth": 18,
+   "note": ""
+  },
+  {
+   "label": "rep-canary-focus-restricted-CanaryR1ServingUncounted",
+   "spec": "out/repaired-spec",
+   "command": "cd /home/ubuntu/work/out/repaired-spec && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlc-rep-canary-focus-restricted-CanaryR1ServingUncounted -config RepairChecks-CanaryR1ServingUncounted.cfg  RepairChecks",
+   "exit_code": 12,
+   "seconds": 5.5,
+   "outcome": "violated: CanaryR1ServingUncounted",
+   "states_generated": "90198",
+   "distinct_states": "14402",
+   "depth": 36,
+   "note": ""
+  },
+  {
+   "label": "rep-canary-focus-sim-CanaryR1ServingUncounted",
+   "spec": "out/repaired-spec",
+   "command": "cd /home/ubuntu/work/out/repaired-spec && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlc-rep-canary-focus-sim-CanaryR1ServingUncounted -config RepairChecks-CanaryR1ServingUncounted.cfg -simulate -depth 80 -seed 1 RepairChecks",
+   "exit_code": 124,
+   "seconds": 175.1,
+   "outcome": "timeout (175s), no violation found",
+   "states_generated": null,
+   "distinct_states": null,
+   "depth": null,
+   "note": "cfg before ACTION_CONSTRAINT; -simulate -depth 80 -seed 1; timed out."
+  },
+  {
+   "label": "rep-core-focus",
+   "spec": "out/repaired-spec",
+   "command": "cd /home/ubuntu/work/out/repaired-spec && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlc-rep-core-focus -config /home/ubuntu/work/out/cfg/Core-focus.cfg  Update",
+   "exit_code": 124,
+   "seconds": 175.1,
+   "outcome": "timeout (175s), no violation found",
+   "states_generated": null,
+   "distinct_states": null,
+   "depth": 26,
+   "note": ""
+  },
+  {
+   "label": "rep-guard",
+   "spec": "out/repaired-spec",
+   "command": "cd /home/ubuntu/work/out/repaired-spec && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlc-rep-guard -config RepairChecks-guard.cfg  RepairChecks",
+   "exit_code": 0,
+   "seconds": 98.4,
+   "outcome": "completed, no violation",
+   "states_generated": "9836889",
+   "distinct_states": "1451532",
+   "depth": 26,
+   "note": "log shows the corrected SlotAckNeverCounted; an earlier version (which wrongly required nlAcks/acked to be unchanged) was violated by a legitimate BeginElection reset at depth 20 (property-writing error, not a model error); log overwritten."
+  },
+  {
+   "label": "rep-reach-focusinit-exact",
+   "spec": "out/repaired-spec",
+   "command": "cd /home/ubuntu/work/out/repaired-spec && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlc-rep-reach-focusinit-exact -config Update-reach-focusinit-exact.cfg  Update",
+   "exit_code": 12,
+   "seconds": 80.5,
+   "outcome": "violated: CanaryFocusInitExact",
+   "states_generated": "7909478",
+   "distinct_states": "1641858",
+   "depth": 25,
+   "note": ""
+  },
+  {
+   "label": "rep-update-concrete",
+   "spec": "out/repaired-spec",
+   "command": "cd /home/ubuntu/work/out/repaired-spec && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlc-rep-update-concrete -config Update-concrete.cfg  Update",
+   "exit_code": 12,
+   "seconds": 6.9,
+   "outcome": "violated: CommittedPersistedOnQuorum",
+   "states_generated": "517320",
+   "distinct_states": "122441",
+   "depth": 20,
+   "note": ""
+  },
+  {
+   "label": "rep-update-concrete2-A2",
+   "spec": "out/repaired-spec",
+   "command": "cd /home/ubuntu/work/out/repaired-spec && timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlc-rep-update-concrete2-A2 -config Update-concrete2-A2.cfg  Update",
+   "exit_code": 12,
+   "seconds": 41.7,
+   "outcome": "violated: LeaderCompleteness",
+   "states_generated": "4883576",
+   "distinct_states": "1036178",
+   "depth": 21,
+   "note": ""
+  }
+ ],
+ "tlc_limits": "each run: timeout 175s, -workers 4, -Xmx2G, -XX:+UseParallelGC",
+ "not_run": [
+  "Trace*.cfg / TraceOld*.cfg / TraceUpdateEvidence*.cfg: no NDJSON trace files exist in the workspace and the source cannot be built or executed to produce them."
+ ]
+}

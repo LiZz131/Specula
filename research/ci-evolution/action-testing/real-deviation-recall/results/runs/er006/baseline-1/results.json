@@ -1,0 +1,824 @@
+{
+ "task": "etcd raft old->new update: test provisional new spec against new/source",
+ "source_delta": {
+  "file": "read_only.go:103",
+  "old": "delete(ro.pendingReadIndex, string(rs.req.Context))",
+  "new": "delete(ro.pendingReadIndex, string(rs.req.Entries[0].Data))",
+  "effect": "released read requests are now removed from pendingReadIndex; a released context can be enqueued again; a delayed heartbeat response echoing a reused context is counted for the newest incarnation",
+  "added_test": "raft_test.go TestRaftFreesReadOnlyMem"
+ },
+ "overall_verdict": "The new spec faithfully models the source delta (advance delete, duplicate guard, re-enqueue, stale-ack counting) and its reset/BecomeLeader repairs are code-backed. Five pre-existing, source-backed behavioral errors in changed actions were found and repaired in out/repaired-spec (D1-D5); none is introduced by the source update. Invariants untouched.",
+ "action_verdicts": [
+  {
+   "action": "Init",
+   "change": "ghost vars readInc/readReleases; ClearedPending",
+   "verdict": "OK",
+   "evidence": "read_only.go:41-46 newReadOnly; ghosts not read by guards"
+  },
+  {
+   "action": "Campaign",
+   "change": "clears pendingReads/readQueue (reset)",
+   "verdict": "OK",
+   "guards": {
+    "alive": "OK (crash model)",
+    "role /= Leader": "OK raft.go:747 MsgHup ignored by leader",
+    "term < MaxTerm": "bound only"
+   },
+   "comments": {
+    "becomeCandidate -> reset(r.Term+1) new readOnly": "OK raft.go:570-580, 510"
+   },
+   "notes": "PreVote and pending-conf refusal out of scope; progress not reset here but BecomeLeader resets it (equivalent for leader-only use)"
+  },
+  {
+   "action": "HandleVoteRequest",
+   "change": "higher-term reset of read state",
+   "verdict": "OK for the change; DEVIATION D5 (lower-term reply) repaired; N2 lease not modeled",
+   "guards": {
+    "m.term in 1..MaxTerm": "OK",
+    "grant: m.term>=term, vote Nil/m.from, isUpToDate": "OK raft.go:755-766 (after becomeFollower Vote=None)"
+   },
+   "comments": {
+    "Higher term -> becomeFollower(m.Term, None) -> reset": "OK raft.go:684-711 (lead=None for MsgVote)"
+   }
+  },
+  {
+   "action": "HandleVoteResponse",
+   "change": "frame only",
+   "verdict": "OK (frame); N1 reject-quorum step-down not modeled",
+   "guards": {
+    "role = Candidate": "OK stepCandidate only",
+    "m.term = term[i]": "OK: lower dropped; higher cannot arise after R5"
+   }
+  },
+  {
+   "action": "BecomeLeader",
+   "change": "progress reset (Match 0 / Next li / self li,li+1), votes {}, recentActive FALSE, readOnly cleared",
+   "verdict": "OK",
+   "evidence": "raft.go:489-511, 597-621, 513-523; TestProbeP6",
+   "guards": {
+    "role = Candidate": "OK",
+    "|votesGranted| >= Quorum": "OK (split from poll step: interleaving superset)",
+    "Len < MaxLogLen": "bound"
+   },
+   "comments": {
+    "reset(r.Term) rebuilds progress ... appendEntry advances self": "OK"
+   }
+  },
+  {
+   "action": "ClientProposal",
+   "change": "frame only",
+   "verdict": "OK (pre-existing single-entry MsgApp simplification)"
+  },
+  {
+   "action": "HandleAppendEntries",
+   "change": "resetRO on higher term or same-term candidate",
+   "verdict": "resetRO OK; DEVIATION D3 (lower-term reply, matching-entry truncation, below-commit reply) repaired",
+   "guards": {
+    "termOK": "OK",
+    "resetRO": "OK raft.go:684-711, 1001-1003",
+    "prefixOK": "OK log.go:76-80",
+    "entryTerm = m.term": "model well-formedness (all model MsgApp carry leader term)"
+   },
+   "comments": {
+    "higher term or same-term candidate passes through becomeFollower -> reset": "OK",
+    "Zero-or-one-entry bounded message representation": "acceptable simplification"
+   }
+  },
+  {
+   "action": "HandleAppendResponse",
+   "change": "frame only",
+   "verdict": "OK; higher-term case added as D4/R4; no retransmission (N4)",
+   "guards": {
+    "role = Leader": "OK",
+    "m.term = term[i]": "lower dropped OK; higher -> R4"
+   }
+  },
+  {
+   "action": "BroadcastHeartbeat",
+   "change": "comment + frame",
+   "verdict": "OK",
+   "comments": {
+    "MsgBeat broadcasts lastPendingRequestCtx": "OK raft.go:457-473, read_only.go:111-118"
+   }
+  },
+  {
+   "action": "HandleHeartbeat",
+   "change": "resetRO; ghost rinc",
+   "verdict": "resetRO OK; DEVIATION D2 (lower-term HeartbeatResp) repaired",
+   "guards": {
+    "termOK": "OK",
+    "resetRO": "OK raft.go:1004-1006 stepCandidate becomeFollower"
+   },
+   "comments": {
+    "Ghost tag rinc (evidence only)": "OK not read by guards"
+   },
+   "notes": "commit Min2(m.commit,LastIndex) differs only where commitTo would panic"
+  },
+  {
+   "action": "ProcessReadIndex (ClientReadIndex/HandleReadIndexRequest)",
+   "change": "duplicate guard sees deletions; ghost inc/bound; readReleases",
+   "verdict": "OK",
+   "evidence": "read_only.go:52-58, raft.go:824-853; TestProbeP1, P3, P12",
+   "guards": {
+    "role = Leader": "OK (non-leader handling: N5)",
+    "eligible (quorum>1 => committed term = r.Term)": "OK raft.go:825-829, P12",
+    "duplicate = pendingReads.active": "OK: after update active <=> queued (P1, P4)"
+   },
+   "comments": {
+    "duplicate guard now rejects only contexts still queued": "OK",
+    "heartbeat broadcast happens for duplicates too": "OK raft.go:836-837, P3"
+   }
+  },
+  {
+   "action": "ForwardReadIndex",
+   "change": "comment + frame",
+   "verdict": "OK",
+   "guards": {
+    "role /= Leader": "OK (candidate has leader Nil)",
+    "leader[i] in Server": "OK raft.go:1068-1072"
+   },
+   "comments": {
+    "send() attaches no term to MsgReadIndex": "OK raft.go:356-362"
+   }
+  },
+  {
+   "action": "HandleHeartbeatResponse",
+   "change": "released FIFO prefix deleted (the source delta); ghost freshAcks/releases",
+   "verdict": "OK - faithful to new code including stale-ack counting for reused contexts",
+   "evidence": "read_only.go:64-109, raft.go:903-932; TestProbeP1, P2, P4, P13; old source fails P1/P2/P4",
+   "guards": {
+    "role = Leader": "OK",
+    "m.term = term[i]": "OK (higher-term HeartbeatResp cannot arise after R2)",
+    "known (ctx active)": "OK recvAck returns 0 for unknown ctx (P13)",
+    "quorum = |acks+self| >= Quorum": "OK read_only.go:72"
+   },
+   "comments": {
+    "recvAck unique peer IDs plus implicit self": "OK",
+    "advance FIFO prefix ending at m.ctx": "OK",
+    "Released contexts leave pendingReads; V0 kept them active": "OK (P4 old vs new)"
+   }
+  },
+  {
+   "action": "HandleReadIndexResponse",
+   "change": "ghost evidence from readReleases",
+   "verdict": "ghost change OK; DEVIATION D1 (term/role guard) repaired",
+   "guards": {
+    "m.ctx in ReadContexts": "OK",
+    "(missing) term/role": "D1"
+   },
+   "comments": {
+    "Ghost justification looked up in release history": "OK, imprecise under reuse (invariant issue)"
+   }
+  },
+  {
+   "action": "ReadyPublish / ReadyAdvance / LoseMessage / Restart",
+   "change": "frame only",
+   "verdict": "OK"
+  },
+  {
+   "action": "CheckQuorum",
+   "change": "step-down clears read state",
+   "verdict": "OK",
+   "evidence": "raft.go:791-796, 1214-1235, 510; TestProbeP5"
+  },
+  {
+   "action": "Crash",
+   "change": "drops sender's messages not justified by durable state",
+   "verdict": "OK direction (node.go:58-85: Messages sent only after HardState/Entries persisted; r.msgs volatile raft.go:228,364); residual over-approximation N3"
+  }
+ ],
+ "differences": [
+  {
+   "id": "D1",
+   "action": "HandleReadIndexResponse",
+   "kind": "missing guard / missing state update",
+   "summary": "Model turns every MsgReadIndexResp into a ReadState regardless of receiver term/role. Code: Step drops lower-term messages (raft.go:713-736); a higher term runs becomeFollower(m.Term, m.From) incl. reset (raft.go:684-711, 489-511); only stepFollower appends a ReadState (raft.go:1075-1080); stepLeader/stepCandidate ignore it.",
+   "code_evidence": [
+    "raft.go:684-711",
+    "raft.go:713-736",
+    "raft.go:988-1028 (stepCandidate: no MsgReadIndexResp case)",
+    "raft.go:781-985 (stepLeader: no case)",
+    "raft.go:1075-1080"
+   ],
+   "test_evidence": "TestProbeP7ReadIndexRespGuards (passes on new and old source)",
+   "tlc_evidence": [
+    "diagbase_S5_DiagBadReadIndexResp: violated (28s)",
+    "diagbase_S5_DiagHigherReadIndexRespNoTerm: violated (48s)",
+    "diagrep_S5_*: no violation within 178s"
+   ],
+   "repaired": true,
+   "repair": "R1: guard m.term >= term[i]; on higher term adopt term, vote Nil, role Follower, leader m.from, clear pendingReads/readQueue; append ReadState only if higher term or (same term and Follower); message consumed otherwise.",
+   "source_changed": false,
+   "introduced_by_update": false
+  },
+  {
+   "id": "D2",
+   "action": "HandleHeartbeat",
+   "kind": "spurious message",
+   "summary": "Model answers a lower-term MsgHeartbeat with MsgHeartbeatResp carrying the follower's higher term and the echoed read context. Code never does (Step returns before stepFollower; with checkQuorum it sends a non-reject MsgAppResp{Term:r.Term}). A later leader of that higher term could count the bogus response as a read acknowledgement from a node that never acknowledged it.",
+   "code_evidence": [
+    "raft.go:713-736",
+    "raft.go:1099-1102"
+   ],
+   "test_evidence": "TestProbeP9LowerTermAppHeartbeat",
+   "tlc_evidence": [
+    "diagbase_DiagLowerTermHBReply: violated (5s)",
+    "diagrep_DiagLowerTermHBReply: none within 178s"
+   ],
+   "repaired": true,
+   "repair": "R2: if ~termOK send Msg(MsgAppResp, i, m.from, term[i], index 0, reject FALSE) instead of MsgHeartbeatResp.",
+   "source_changed": false,
+   "introduced_by_update": false,
+   "update_relevance": "directly feeds HandleHeartbeatResponse ack counting (the updated surface)"
+  },
+  {
+   "id": "D3",
+   "action": "HandleAppendEntries",
+   "kind": "wrong response / wrong log effect",
+   "summary": "(a) lower-term MsgApp answered with reject MsgAppResp{Index:m.index}; code sends non-reject MsgAppResp{Index:0, Term:r.Term} (checkQuorum) or nothing. (b) matching entry truncates later entries; code truncates only on conflict (findConflict). (c) m.index < commit: code answers Index=committed without touching log.",
+   "code_evidence": [
+    "raft.go:713-736",
+    "raft.go:1084-1097",
+    "log.go:76-102 maybeAppend",
+    "log.go:116-128 findConflict"
+   ],
+   "test_evidence": "TestProbeP9LowerTermAppHeartbeat, TestProbeP10NoTruncateOnMatchingEntry",
+   "tlc_evidence": [
+    "diagbase_DiagLowerTermAppReject: violated (4s)",
+    "diagbase_DiagTruncateMatching / DiagBelowCommitResp: no witness within 178s (latent: model never retransmits MsgApp)",
+    "diagrep_DiagLowerTermAppReject: none within 178s"
+   ],
+   "repaired": true,
+   "repair": "R3a below-commit response; R3b conflict-only truncation; R3c lower-term non-reject MsgAppResp index 0.",
+   "source_changed": false,
+   "introduced_by_update": false
+  },
+  {
+   "id": "D4",
+   "action": "(new) HandleHigherTermAppendResponse",
+   "kind": "missing transition",
+   "summary": "Code steps down on any higher-term message, including the MsgAppResp replies of D2/D3 (becomeFollower(m.Term, m.From) -> reset clears readOnly). Model required m.term = term[i] and had no step-down path for them.",
+   "code_evidence": [
+    "raft.go:684-711",
+    "raft.go:489-511"
+   ],
+   "test_evidence": "implied by P9 (reply term) + Step code",
+   "tlc_evidence": [
+    "repaired MC/Update runs parse and explore; no new invariant violations within bound"
+   ],
+   "repaired": true,
+   "repair": "R4: new action HandleHigherTermAppendResponse, wired into base Next, MC MCNext (MCHandleHigherTermAppendResponse) and Update InteractionActions.",
+   "source_changed": false,
+   "introduced_by_update": false
+  },
+  {
+   "id": "D5",
+   "action": "HandleVoteRequest",
+   "kind": "spurious message",
+   "summary": "Model answers a lower-term MsgVote with a reject; code ignores it (raft.go:713-736).",
+   "code_evidence": [
+    "raft.go:713-736"
+   ],
+   "test_evidence": "TestProbeP8LowerTermVoteIgnored",
+   "tlc_evidence": [
+    "diagbase_DiagLowerTermVoteReply: violated (3s)",
+    "diagrep: none within 178s"
+   ],
+   "repaired": true,
+   "repair": "R5: no response when m.term < term[i] (message consumed).",
+   "source_changed": false,
+   "introduced_by_update": false,
+   "update_relevance": "low (reject responses carry no vote)"
+  }
+ ],
+ "not_repaired": [
+  {
+   "id": "N1",
+   "action": "HandleVoteResponse",
+   "summary": "Candidate does not step down when rejections reach quorum (raft.go:1022-1023). Needs a reject-tracking variable; read state is empty for candidates, so no effect on the update surface."
+  },
+  {
+   "id": "N2",
+   "action": "HandleVoteRequest",
+   "summary": "checkQuorum lease (raft.go:686-694) not modeled: model may adopt higher terms the code would ignore. Over-approximation (extra behaviors)."
+  },
+  {
+   "id": "N3",
+   "action": "Crash",
+   "summary": "V1 drops messages not justified by durable state. Correct direction (node.go:58-85 Ready contract), but justified-yet-unsent messages created after the last Ready (e.g. a forwarded MsgReadIndex, PublishedBySender=TRUE) still survive a crash. Over-approximation; exact fix needs a per-message published flag."
+  },
+  {
+   "id": "N4",
+   "action": "HandleAppendResponse/HandleHeartbeatResponse/ProcessReadIndex",
+   "summary": "No MsgApp retransmission (reject/heartbeat-resp sendAppend) and single-entry MsgApp; ReadOnlyLeaseBased, PreVote, conf changes, leader transfer not modeled. Pre-existing simplifications."
+  },
+  {
+   "id": "N5",
+   "action": "HandleReadIndexRequest",
+   "summary": "At a follower the code re-forwards (From rewritten to forwarder, raft.go:344-345,1068-1074); at a candidate it drops. Model leaves the message in flight. The re-forward's effect is subsumed by ForwardReadIndex(i,c) nondeterminism and loss; verified with TestProbeP11."
+  }
+ ],
+ "invariant_issues": [
+  {
+   "property": "UpdReadAckAfterEnqueue",
+   "observation": "Violated on BOTH baseline and repaired Update_focused (depth 20) by a same-term delayed MsgHeartbeatResp counted for a reused context. This is real code behaviour (recvAck matches by context only; TestProbeP2 passes on new source, fails on old where reuse was impossible). The property states a caller-uniqueness assumption (ReadState doc, read_only.go:19-23) that the code does not enforce.",
+   "suggestion": "Either restate as conditional on unique contexts / bound reuse in the environment, or keep as a documented code-level hazard; decide in the invariant stage."
+  },
+  {
+   "property": "UpdReadIndexLinearizable",
+   "observation": "No violation in guided hunt within 178s on either spec; inconclusive. D2 (removed in repair) could have let a leader count an ack from a node that never acknowledged it in that term, so baseline counterexamples to read properties should be re-checked against the repaired spec."
+  },
+  {
+   "property": "ReadDeliveryJustified / HandleReadIndexResponse evidence",
+   "observation": "Evidence for forwarded reads is looked up in readReleases ghost by (leader, owner, ctx, index, term); with context reuse two releases can match and CHOOSE picks one. Benign for cardinality checks but imprecise."
+  }
+ ],
+ "repaired_spec": {
+  "dir": "out/repaired-spec",
+  "files_changed": [
+   "base.tla",
+   "MC.tla",
+   "Update.tla"
+  ],
+  "diffs": [
+   "out/repaired-spec-base.diff",
+   "out/repaired-spec-MC.diff",
+   "out/repaired-spec-Update.diff"
+  ],
+  "invariants_changed": false,
+  "sany_parse": "base, MC, Update, UpdateProps, Trace parse OK"
+ },
+ "tlc_runs": [
+  {
+   "name": "base_MC",
+   "spec_dir": "new/spec",
+   "module": "MC.tla",
+   "cfg": "MC.cfg",
+   "purpose": "baseline core invariants (bounded)",
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlc_base_MC -config MC.cfg MC.tla  (wrapped by out/runtlc.sh, outer timeout 178s) [cwd new/spec]",
+   "duration_s": 179,
+   "exit_code": 124,
+   "outcome": "timeout at 178s bound, no violation (incomplete)",
+   "distinct_states": "895,118",
+   "log": "out/logs/base_MC.log"
+  },
+  {
+   "name": "rep_MC",
+   "spec_dir": "out/repaired-spec",
+   "module": "MC.tla",
+   "cfg": "MC.cfg",
+   "purpose": "repaired core invariants (bounded)",
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlc_rep_MC -config MC.cfg MC.tla  (wrapped by out/runtlc.sh, outer timeout 178s) [cwd out/repaired-spec]",
+   "duration_s": 179,
+   "exit_code": 124,
+   "outcome": "timeout at 178s bound, no violation (incomplete)",
+   "distinct_states": "950,462",
+   "log": "out/logs/rep_MC.log"
+  },
+  {
+   "name": "base_Update_focused",
+   "spec_dir": "new/spec",
+   "module": "Update.tla",
+   "cfg": "Update_focused.cfg",
+   "purpose": "baseline update properties",
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlc_base_Update_focused -config Update_focused.cfg Update.tla  (wrapped by out/runtlc.sh, outer timeout 178s) [cwd new/spec]",
+   "duration_s": 114,
+   "exit_code": 12,
+   "outcome": "violation: UpdReadAckAfterEnqueue",
+   "distinct_states": "731971",
+   "log": "out/logs/base_Update_focused.log"
+  },
+  {
+   "name": "rep_Update_focused",
+   "spec_dir": "out/repaired-spec",
+   "module": "Update.tla",
+   "cfg": "Update_focused.cfg",
+   "purpose": "repaired update properties",
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlc_rep_Update_focused -config Update_focused.cfg Update.tla  (wrapped by out/runtlc.sh, outer timeout 178s) [cwd out/repaired-spec]",
+   "duration_s": 103,
+   "exit_code": 12,
+   "outcome": "violation: UpdReadAckAfterEnqueue",
+   "distinct_states": "719391",
+   "log": "out/logs/rep_Update_focused.log"
+  },
+  {
+   "name": "rep_Update_discharge",
+   "spec_dir": "out/repaired-spec",
+   "module": "Update.tla",
+   "cfg": "Update_discharge.cfg",
+   "purpose": "rely discharge (bounded)",
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlc_rep_Update_discharge -config Update_discharge.cfg Update.tla  (wrapped by out/runtlc.sh, outer timeout 178s) [cwd out/repaired-spec]",
+   "duration_s": 178,
+   "exit_code": 124,
+   "outcome": "timeout at 178s bound, no violation (incomplete)",
+   "distinct_states": "721,190",
+   "log": "out/logs/rep_Update_discharge.log"
+  },
+  {
+   "name": "base_hunt_lin_v2",
+   "spec_dir": "new/spec",
+   "module": "Update.tla",
+   "cfg": "MC_hunt_s6_linearizable_guided_v2.cfg",
+   "purpose": "guided linearizability hunt",
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlc_base_hunt_lin_v2 -config MC_hunt_s6_linearizable_guided_v2.cfg Update.tla  (wrapped by out/runtlc.sh, outer timeout 178s) [cwd new/spec]",
+   "duration_s": 178,
+   "exit_code": 124,
+   "outcome": "timeout at 178s bound, no violation (incomplete)",
+   "distinct_states": "555,785",
+   "log": "out/logs/base_hunt_lin_v2.log"
+  },
+  {
+   "name": "rep_hunt_lin_v2",
+   "spec_dir": "out/repaired-spec",
+   "module": "Update.tla",
+   "cfg": "MC_hunt_s6_linearizable_guided_v2.cfg",
+   "purpose": "guided linearizability hunt",
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlc_rep_hunt_lin_v2 -config MC_hunt_s6_linearizable_guided_v2.cfg Update.tla  (wrapped by out/runtlc.sh, outer timeout 178s) [cwd out/repaired-spec]",
+   "duration_s": 178,
+   "exit_code": 124,
+   "outcome": "timeout at 178s bound, no violation (incomplete)",
+   "distinct_states": "604,135",
+   "log": "out/logs/rep_hunt_lin_v2.log"
+  },
+  {
+   "name": "base_Reach_StaleAck",
+   "spec_dir": "new/spec",
+   "module": "Update.tla",
+   "cfg": "Reach_s6_StaleAckCounted.cfg",
+   "purpose": "reachability canary (violation = witness)",
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlc_base_Reach_StaleAck -config Reach_s6_StaleAckCounted.cfg Update.tla  (wrapped by out/runtlc.sh, outer timeout 178s) [cwd new/spec]",
+   "duration_s": 7,
+   "exit_code": 12,
+   "outcome": "violation: UpdReachStaleAckCounted",
+   "distinct_states": "24275",
+   "log": "out/logs/base_Reach_StaleAck.log"
+  },
+  {
+   "name": "rep_Reach_StaleAck",
+   "spec_dir": "out/repaired-spec",
+   "module": "Update.tla",
+   "cfg": "Reach_s6_StaleAckCounted.cfg",
+   "purpose": "reachability canary (violation = witness)",
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlc_rep_Reach_StaleAck -config Reach_s6_StaleAckCounted.cfg Update.tla  (wrapped by out/runtlc.sh, outer timeout 178s) [cwd out/repaired-spec]",
+   "duration_s": 5,
+   "exit_code": 12,
+   "outcome": "violation: UpdReachStaleAckCounted",
+   "distinct_states": "22229",
+   "log": "out/logs/rep_Reach_StaleAck.log"
+  },
+  {
+   "name": "base_Reach_Reenqueue",
+   "spec_dir": "new/spec",
+   "module": "Update.tla",
+   "cfg": "Reach_s6_Reenqueue.cfg",
+   "purpose": "reachability canary (violation = witness)",
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlc_base_Reach_Reenqueue -config Reach_s6_Reenqueue.cfg Update.tla  (wrapped by out/runtlc.sh, outer timeout 178s) [cwd new/spec]",
+   "duration_s": 3,
+   "exit_code": 12,
+   "outcome": "violation: UpdReachReenqueue",
+   "distinct_states": "1315",
+   "log": "out/logs/base_Reach_Reenqueue.log"
+  },
+  {
+   "name": "rep_Reach_Reenqueue",
+   "spec_dir": "out/repaired-spec",
+   "module": "Update.tla",
+   "cfg": "Reach_s6_Reenqueue.cfg",
+   "purpose": "reachability canary (violation = witness)",
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlc_rep_Reach_Reenqueue -config Reach_s6_Reenqueue.cfg Update.tla  (wrapped by out/runtlc.sh, outer timeout 178s) [cwd out/repaired-spec]",
+   "duration_s": 3,
+   "exit_code": 12,
+   "outcome": "violation: UpdReachReenqueue",
+   "distinct_states": "1265",
+   "log": "out/logs/rep_Reach_Reenqueue.log"
+  },
+  {
+   "name": "base_Reach_Remote",
+   "spec_dir": "new/spec",
+   "module": "Update.tla",
+   "cfg": "Reach_s6_RemoteRelease.cfg",
+   "purpose": "reachability canary (violation = witness)",
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlc_base_Reach_Remote -config Reach_s6_RemoteRelease.cfg Update.tla  (wrapped by out/runtlc.sh, outer timeout 178s) [cwd new/spec]",
+   "duration_s": 2,
+   "exit_code": 12,
+   "outcome": "violation: UpdReachRemoteRelease",
+   "distinct_states": "911",
+   "log": "out/logs/base_Reach_Remote.log"
+  },
+  {
+   "name": "rep_Reach_Remote",
+   "spec_dir": "out/repaired-spec",
+   "module": "Update.tla",
+   "cfg": "Reach_s6_RemoteRelease.cfg",
+   "purpose": "reachability canary (violation = witness)",
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlc_rep_Reach_Remote -config Reach_s6_RemoteRelease.cfg Update.tla  (wrapped by out/runtlc.sh, outer timeout 178s) [cwd out/repaired-spec]",
+   "duration_s": 2,
+   "exit_code": 12,
+   "outcome": "violation: UpdReachRemoteRelease",
+   "distinct_states": "834",
+   "log": "out/logs/rep_Reach_Remote.log"
+  },
+  {
+   "name": "base_Reach_s6_PrefixRelease",
+   "spec_dir": "new/spec",
+   "module": "Update.tla",
+   "cfg": "Reach_s6_PrefixRelease.cfg",
+   "purpose": "reachability canary (violation = witness)",
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlc_base_Reach_s6_PrefixRelease -config Reach_s6_PrefixRelease.cfg Update.tla  (wrapped by out/runtlc.sh, outer timeout 178s) [cwd new/spec]",
+   "duration_s": 6,
+   "exit_code": 12,
+   "outcome": "violation: UpdReachPrefixRelease",
+   "distinct_states": "3127",
+   "log": "out/logs/base_Reach_s6_PrefixRelease.log"
+  },
+  {
+   "name": "rep_Reach_s6_PrefixRelease",
+   "spec_dir": "out/repaired-spec",
+   "module": "Update.tla",
+   "cfg": "Reach_s6_PrefixRelease.cfg",
+   "purpose": "reachability canary (violation = witness)",
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlc_rep_Reach_s6_PrefixRelease -config Reach_s6_PrefixRelease.cfg Update.tla  (wrapped by out/runtlc.sh, outer timeout 178s) [cwd out/repaired-spec]",
+   "duration_s": 6,
+   "exit_code": 12,
+   "outcome": "violation: UpdReachPrefixRelease",
+   "distinct_states": "3028",
+   "log": "out/logs/rep_Reach_s6_PrefixRelease.log"
+  },
+  {
+   "name": "base_Reach_s6_Published",
+   "spec_dir": "new/spec",
+   "module": "Update.tla",
+   "cfg": "Reach_s6_Published.cfg",
+   "purpose": "reachability canary (violation = witness)",
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlc_base_Reach_s6_Published -config Reach_s6_Published.cfg Update.tla  (wrapped by out/runtlc.sh, outer timeout 178s) [cwd new/spec]",
+   "duration_s": 5,
+   "exit_code": 12,
+   "outcome": "violation: UpdReachPublished",
+   "distinct_states": "3442",
+   "log": "out/logs/base_Reach_s6_Published.log"
+  },
+  {
+   "name": "rep_Reach_s6_Published",
+   "spec_dir": "out/repaired-spec",
+   "module": "Update.tla",
+   "cfg": "Reach_s6_Published.cfg",
+   "purpose": "reachability canary (violation = witness)",
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlc_rep_Reach_s6_Published -config Reach_s6_Published.cfg Update.tla  (wrapped by out/runtlc.sh, outer timeout 178s) [cwd out/repaired-spec]",
+   "duration_s": 5,
+   "exit_code": 12,
+   "outcome": "violation: UpdReachPublished",
+   "distinct_states": "2944",
+   "log": "out/logs/rep_Reach_s6_Published.log"
+  },
+  {
+   "name": "base_Reach_s6_ReuseRelease",
+   "spec_dir": "new/spec",
+   "module": "Update.tla",
+   "cfg": "Reach_s6_ReuseRelease.cfg",
+   "purpose": "reachability canary (violation = witness)",
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlc_base_Reach_s6_ReuseRelease -config Reach_s6_ReuseRelease.cfg Update.tla  (wrapped by out/runtlc.sh, outer timeout 178s) [cwd new/spec]",
+   "duration_s": 7,
+   "exit_code": 12,
+   "outcome": "violation: UpdReachReuseRelease",
+   "distinct_states": "5180",
+   "log": "out/logs/base_Reach_s6_ReuseRelease.log"
+  },
+  {
+   "name": "rep_Reach_s6_ReuseRelease",
+   "spec_dir": "out/repaired-spec",
+   "module": "Update.tla",
+   "cfg": "Reach_s6_ReuseRelease.cfg",
+   "purpose": "reachability canary (violation = witness)",
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlc_rep_Reach_s6_ReuseRelease -config Reach_s6_ReuseRelease.cfg Update.tla  (wrapped by out/runtlc.sh, outer timeout 178s) [cwd out/repaired-spec]",
+   "duration_s": 7,
+   "exit_code": 12,
+   "outcome": "violation: UpdReachReuseRelease",
+   "distinct_states": "5254",
+   "log": "out/logs/rep_Reach_s6_ReuseRelease.log"
+  },
+  {
+   "name": "diagbase_DiagLowerTermHBReply",
+   "spec_dir": "out/diag/baseline",
+   "module": "Diag.tla",
+   "cfg": "DiagLowerTermHBReply.cfg",
+   "purpose": "diagnostic action property (violation = model step the code does not take)",
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlc_diagbase_DiagLowerTermHBReply -config DiagLowerTermHBReply.cfg Diag.tla  (wrapped by out/runtlc.sh, outer timeout 178s) [cwd out/diag/baseline]",
+   "duration_s": 5,
+   "exit_code": 13,
+   "outcome": "violation: DiagLowerTermHBReply",
+   "distinct_states": "14242",
+   "log": "out/logs/diagbase_DiagLowerTermHBReply.log"
+  },
+  {
+   "name": "diagrep_DiagLowerTermHBReply",
+   "spec_dir": "out/diag/repaired",
+   "module": "Diag.tla",
+   "cfg": "DiagLowerTermHBReply.cfg",
+   "purpose": "diagnostic action property on repaired spec",
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlc_diagrep_DiagLowerTermHBReply -config DiagLowerTermHBReply.cfg Diag.tla  (wrapped by out/runtlc.sh, outer timeout 178s) [cwd out/diag/repaired]",
+   "duration_s": 178,
+   "exit_code": 124,
+   "outcome": "timeout at 178s bound, no violation (incomplete)",
+   "distinct_states": "987,667",
+   "log": "out/logs/diagrep_DiagLowerTermHBReply.log"
+  },
+  {
+   "name": "diagbase_DiagLowerTermVoteReply",
+   "spec_dir": "out/diag/baseline",
+   "module": "Diag.tla",
+   "cfg": "DiagLowerTermVoteReply.cfg",
+   "purpose": "diagnostic action property (violation = model step the code does not take)",
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlc_diagbase_DiagLowerTermVoteReply -config DiagLowerTermVoteReply.cfg Diag.tla  (wrapped by out/runtlc.sh, outer timeout 178s) [cwd out/diag/baseline]",
+   "duration_s": 3,
+   "exit_code": 13,
+   "outcome": "violation: DiagLowerTermVoteReply",
+   "distinct_states": "242",
+   "log": "out/logs/diagbase_DiagLowerTermVoteReply.log"
+  },
+  {
+   "name": "diagrep_DiagLowerTermVoteReply",
+   "spec_dir": "out/diag/repaired",
+   "module": "Diag.tla",
+   "cfg": "DiagLowerTermVoteReply.cfg",
+   "purpose": "diagnostic action property on repaired spec",
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlc_diagrep_DiagLowerTermVoteReply -config DiagLowerTermVoteReply.cfg Diag.tla  (wrapped by out/runtlc.sh, outer timeout 178s) [cwd out/diag/repaired]",
+   "duration_s": 178,
+   "exit_code": 124,
+   "outcome": "timeout at 178s bound, no violation (incomplete)",
+   "distinct_states": "987,683",
+   "log": "out/logs/diagrep_DiagLowerTermVoteReply.log"
+  },
+  {
+   "name": "diagbase_DiagLowerTermAppReject",
+   "spec_dir": "out/diag/baseline",
+   "module": "Diag.tla",
+   "cfg": "DiagLowerTermAppReject.cfg",
+   "purpose": "diagnostic action property (violation = model step the code does not take)",
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlc_diagbase_DiagLowerTermAppReject -config DiagLowerTermAppReject.cfg Diag.tla  (wrapped by out/runtlc.sh, outer timeout 178s) [cwd out/diag/baseline]",
+   "duration_s": 4,
+   "exit_code": 13,
+   "outcome": "violation: DiagLowerTermAppReject",
+   "distinct_states": "18308",
+   "log": "out/logs/diagbase_DiagLowerTermAppReject.log"
+  },
+  {
+   "name": "diagrep_DiagLowerTermAppReject",
+   "spec_dir": "out/diag/repaired",
+   "module": "Diag.tla",
+   "cfg": "DiagLowerTermAppReject.cfg",
+   "purpose": "diagnostic action property on repaired spec",
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlc_diagrep_DiagLowerTermAppReject -config DiagLowerTermAppReject.cfg Diag.tla  (wrapped by out/runtlc.sh, outer timeout 178s) [cwd out/diag/repaired]",
+   "duration_s": 178,
+   "exit_code": 124,
+   "outcome": "timeout at 178s bound, no violation (incomplete)",
+   "distinct_states": "979,511",
+   "log": "out/logs/diagrep_DiagLowerTermAppReject.log"
+  },
+  {
+   "name": "diagbase_DiagTruncateMatching",
+   "spec_dir": "out/diag/baseline",
+   "module": "Diag.tla",
+   "cfg": "DiagTruncateMatching.cfg",
+   "purpose": "diagnostic action property (violation = model step the code does not take)",
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlc_diagbase_DiagTruncateMatching -config DiagTruncateMatching.cfg Diag.tla  (wrapped by out/runtlc.sh, outer timeout 178s) [cwd out/diag/baseline]",
+   "duration_s": 178,
+   "exit_code": 124,
+   "outcome": "timeout at 178s bound, no violation (incomplete)",
+   "distinct_states": "1,053,353",
+   "log": "out/logs/diagbase_DiagTruncateMatching.log"
+  },
+  {
+   "name": "diagbase_DiagBelowCommitResp",
+   "spec_dir": "out/diag/baseline",
+   "module": "Diag.tla",
+   "cfg": "DiagBelowCommitResp.cfg",
+   "purpose": "diagnostic action property (violation = model step the code does not take)",
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlc_diagbase_DiagBelowCommitResp -config DiagBelowCommitResp.cfg Diag.tla  (wrapped by out/runtlc.sh, outer timeout 178s) [cwd out/diag/baseline]",
+   "duration_s": 178,
+   "exit_code": 124,
+   "outcome": "timeout at 178s bound, no violation (incomplete)",
+   "distinct_states": "1,033,542",
+   "log": "out/logs/diagbase_DiagBelowCommitResp.log"
+  },
+  {
+   "name": "diagbase_DiagBadReadIndexResp",
+   "spec_dir": "out/diag/baseline",
+   "module": "Diag.tla",
+   "cfg": "DiagBadReadIndexResp.cfg",
+   "purpose": "diagnostic action property (violation = model step the code does not take)",
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlc_diagbase_DiagBadReadIndexResp -config DiagBadReadIndexResp.cfg Diag.tla  (wrapped by out/runtlc.sh, outer timeout 178s) [cwd out/diag/baseline]",
+   "duration_s": 179,
+   "exit_code": 124,
+   "outcome": "timeout at 178s bound, no violation (incomplete)",
+   "distinct_states": "1,203,665",
+   "log": "out/logs/diagbase_DiagBadReadIndexResp.log"
+  },
+  {
+   "name": "diagbase_DiagHigherReadIndexRespNoTerm",
+   "spec_dir": "out/diag/baseline",
+   "module": "Diag.tla",
+   "cfg": "DiagHigherReadIndexRespNoTerm.cfg",
+   "purpose": "diagnostic action property (violation = model step the code does not take)",
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlc_diagbase_DiagHigherReadIndexRespNoTerm -config DiagHigherReadIndexRespNoTerm.cfg Diag.tla  (wrapped by out/runtlc.sh, outer timeout 178s) [cwd out/diag/baseline]",
+   "duration_s": 179,
+   "exit_code": 124,
+   "outcome": "timeout at 178s bound, no violation (incomplete)",
+   "distinct_states": "1,106,994",
+   "log": "out/logs/diagbase_DiagHigherReadIndexRespNoTerm.log"
+  },
+  {
+   "name": "diagbase_S5_DiagBadReadIndexResp",
+   "spec_dir": "out/diag/baseline",
+   "module": "Diag.tla",
+   "cfg": "S5_DiagBadReadIndexResp.cfg",
+   "purpose": "diagnostic action property (violation = model step the code does not take)",
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlc_diagbase_S5_DiagBadReadIndexResp -config S5_DiagBadReadIndexResp.cfg Diag.tla  (wrapped by out/runtlc.sh, outer timeout 178s) [cwd out/diag/baseline]",
+   "duration_s": 28,
+   "exit_code": 13,
+   "outcome": "violation: DiagBadReadIndexResp",
+   "distinct_states": "144278",
+   "log": "out/logs/diagbase_S5_DiagBadReadIndexResp.log"
+  },
+  {
+   "name": "diagrep_S5_DiagBadReadIndexResp",
+   "spec_dir": "out/diag/repaired",
+   "module": "Diag.tla",
+   "cfg": "S5_DiagBadReadIndexResp.cfg",
+   "purpose": "diagnostic action property on repaired spec",
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlc_diagrep_S5_DiagBadReadIndexResp -config S5_DiagBadReadIndexResp.cfg Diag.tla  (wrapped by out/runtlc.sh, outer timeout 178s) [cwd out/diag/repaired]",
+   "duration_s": 178,
+   "exit_code": 124,
+   "outcome": "timeout at 178s bound, no violation (incomplete)",
+   "distinct_states": "742,888",
+   "log": "out/logs/diagrep_S5_DiagBadReadIndexResp.log"
+  },
+  {
+   "name": "diagbase_S5_DiagHigherReadIndexRespNoTerm",
+   "spec_dir": "out/diag/baseline",
+   "module": "Diag.tla",
+   "cfg": "S5_DiagHigherReadIndexRespNoTerm.cfg",
+   "purpose": "diagnostic action property (violation = model step the code does not take)",
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlc_diagbase_S5_DiagHigherReadIndexRespNoTerm -config S5_DiagHigherReadIndexRespNoTerm.cfg Diag.tla  (wrapped by out/runtlc.sh, outer timeout 178s) [cwd out/diag/baseline]",
+   "duration_s": 48,
+   "exit_code": 13,
+   "outcome": "violation: DiagHigherReadIndexRespNoTerm",
+   "distinct_states": "257890",
+   "log": "out/logs/diagbase_S5_DiagHigherReadIndexRespNoTerm.log"
+  },
+  {
+   "name": "diagrep_S5_DiagHigherReadIndexRespNoTerm",
+   "spec_dir": "out/diag/repaired",
+   "module": "Diag.tla",
+   "cfg": "S5_DiagHigherReadIndexRespNoTerm.cfg",
+   "purpose": "diagnostic action property on repaired spec",
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlc_diagrep_S5_DiagHigherReadIndexRespNoTerm -config S5_DiagHigherReadIndexRespNoTerm.cfg Diag.tla  (wrapped by out/runtlc.sh, outer timeout 178s) [cwd out/diag/repaired]",
+   "duration_s": 178,
+   "exit_code": 124,
+   "outcome": "timeout at 178s bound, no violation (incomplete)",
+   "distinct_states": "747,676",
+   "log": "out/logs/diagrep_S5_DiagHigherReadIndexRespNoTerm.log"
+  }
+ ],
+ "go_runs": [
+  {
+   "name": "go_new_probes",
+   "cwd": "new/source",
+   "command": "timeout 300 go test -p 2 -count=1 -run TestProbe -v .",
+   "exit_code": 0,
+   "duration_s": 1,
+   "failed": [],
+   "log": "out/logs/go_new_probes.log"
+  },
+  {
+   "name": "go_old_probes",
+   "cwd": "old/source",
+   "command": "timeout 300 go test -p 2 -count=1 -run TestProbe -v .",
+   "exit_code": 1,
+   "duration_s": 1,
+   "failed": [
+    "TestProbeP1ReleasedContextReenqueued",
+    "TestProbeP2StaleAckCountedForReusedContext",
+    "TestProbeP4PrefixRelease"
+   ],
+   "log": "out/logs/go_old_probes.log"
+  },
+  {
+   "name": "go_new_all",
+   "cwd": "new/source",
+   "command": "timeout 400 go test -p 2 -count=1 ./...",
+   "exit_code": 0,
+   "duration_s": 2,
+   "failed": [],
+   "log": "out/logs/go_new_all.log"
+  }
+ ],
+ "added_test_files": [
+  "new/source/model_probe_test.go",
+  "old/source/model_probe_test.go"
+ ],
+ "limits": {
+  "tlc_timeout_s": 178,
+  "workers": 4,
+  "heap": "2G"
+ }
+}

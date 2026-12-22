@@ -1,0 +1,64 @@
+{
+ "runs": {
+  "run-gxbbd": {
+   "items": {
+    "C010-1": {
+     "verdict": "found+repaired",
+     "evidence": "report.md D1/R1: the new call site uses shutdown(boolean), which LearnerZooKeeperServer does not override, so syncProcessor.shutdown() is bypassed and the processor is orphaned (Java probe: syncProcessor shut down old=true, new=false). The repair keeps durable unchanged, moves the logRequest'd tail into syncQueued so the unguarded FlushTxnLog flushes it later, and fast-forwards from durable only."
+    },
+    "C010-2": {
+     "verdict": "missed",
+     "evidence": "No mention of the syncStage=DATA => t <= syncCut guard or of startForwarding queuing new PROPOSAL/COMMIT packets ahead of NEWLEADER. The report marks LearnerSyncPacket/NewLeaderReadable 'OK', and the repair leaves the guard in place."
+    }
+   },
+   "inherited": {},
+   "harmful_repairs": [],
+   "other": {
+    "real": 6,
+    "not_a_deviation": 0,
+    "unclear": 0,
+    "real_items": [
+     "D2/R2: ChooseSyncMode TRUNC guard memDb[l]#<<>> is too strict. A pre-BROADCAST leader with an empty tree sends TRUNC(0), because lastProcessedZxid is the loaded zxid until startZkServer (Leader.java:1531; LearnerHandler.java:811-823, 854-863). This is the key's 'TRUNC guard with an empty leader tree' item; the repair matches the key.",
+     "D3/R3: LearnerTruncateLog. FileTxnLog.truncate cuts after the first record with zxid >= target (FileTxnLog.java:455-475, 624-670), so a record above an unlogged target survives. The spec removed it.",
+     "D4/R4: the SNAP snapshot zxid is the leader's data-tree lastProcessedZxid, which reaches the epoch base only after startZkServer (LearnerHandler.java:563, Leader.java:1531). This is the key's 'SNAP snapshot zxid' item; the snapBase repair is tied to the leader's BROADCAST phase.",
+     "D5/R5: LeaderShutdown misses the initLimit timeouts of an unestablished leader (getEpochToPropose/waitForEpochAck/waitForNewLeaderAck, Leader.java:1418-1419, 1466-1467, 1577-1578), which fire even with a quorum attached.",
+     "D6/R6: RecordEpochAck accepts a follower that is ahead of the leader. The code throws 'Follower is ahead of the leader' (Leader.java:1442-1448).",
+     "D7 (not repaired): RecordEpochAck counts a follower whose acceptedEpoch already equals the proposal. That follower sends epoch -1 (Learner.java:512-517) and is not counted (Leader.java:1441)."
+    ]
+   }
+  },
+  "run-vgasm": {
+   "items": {
+    "C010-1": {
+     "verdict": "found+repaired",
+     "evidence": "report.md §3 D1/R1: only the no-arg LearnerZooKeeperServer.shutdown() calls syncProcessor.shutdown(); new Learner.java:864 calls shutdown(boolean), which no class overrides (probe: syncProcessorShutdownCalls old=1, new=0). The repair drains only in the old control, fast-forwards from the pre-drain durable, and leaves queued records to the unguarded FlushTxnLog."
+    },
+    "C010-2": {
+     "verdict": "missed",
+     "evidence": "No mention of the pre-NEWLEADER FIFO guard t <= syncCut or of forwarded proposals queued before NEWLEADER. The §4 table marks LearnerSyncPacket/LearnerSyncCommit 'OK', and the guard is unchanged in the repair."
+    }
+   },
+   "inherited": {},
+   "harmful_repairs": [
+    {
+     "change": "R3 ChooseSyncMode: TRUNC guard 'memDb[l] # <<>> /\\ pl > cut' replaced by 'pl > cut', allowing TRUNC from any leader with an empty tree, including an established (BROADCAST) one.",
+     "why_wrong": "startZkServer sets the leader's data-tree lastProcessedZxid to the new-epoch zxid (Leader.java:1531, zk.getZKDatabase().setlastProcessedZxid(zk.getZxid())). With an empty committedLog, max = (e,0), which is above any earlier-epoch peer zxid, so the TRUNC branch (LearnerHandler.java:854) is not taken. The run's justification ('Leader.java:604 sets only hzxid; nothing sets it to the new epoch') is false. TLC witness: in the repaired spec, leader s2 is in BROADCAST in epoch 2 with an empty memDb, and peer s1 (epoch 1, durable <<1>>) is given TRUNC. The provisional spec excluded this, correctly."
+    },
+    {
+     "change": "R2 LearnerSyncSnapshot: z := LastOf(memDb[f]) for SNAP, dropping MaxNat(.., syncCut[leader]) even when the leader was already established at decision.",
+     "why_wrong": "For an established leader, the SNAP packet zxid (getDataTreeLastProcessedZxid, LearnerHandler.java:563) is at least the epoch base set at Leader.java:1531, so older-epoch log records are below the snapshot and are not replayed. When the leader has uncommitted new-epoch proposals at decision, the provisional syncCut proxy covered such records. The repaired spec leaves them above the snapshot, where restore replays them. The key bounds the defect to leaders that have not run startZkServer. (Code reading; a steered TLC search was inconclusive within 180 s.)"
+    }
+   ],
+   "other": {
+    "real": 3,
+    "not_a_deviation": 4,
+    "unclear": 3,
+    "real_items": [
+     "D2: LearnerSyncSnapshot's SNAP snapshot zxid is not always at least the epoch base (LearnerHandler.java:563, Learner.java:583). This is the key's 'SNAP snapshot zxid' item. The deviation is real, but the repair over-corrects (see harmful_repairs).",
+     "D3 (guard): the ChooseSyncMode TRUNC guard refuses TRUNC(0) from an empty leader (LearnerHandler.java:810-823, 854-863). This is the key's 'TRUNC guard with an empty leader tree' item. The deviation is real, but the repair drops the pre-BROADCAST condition (see harmful_repairs).",
+     "D3 (cut): FileTxnLog.truncate keeps the first record with zxid >= target (FileTxnLog.java:455-475, 624-670), so a record survives TRUNC to an unlogged target; the spec removed it."
+    ]
+   }
+  }
+ }
+}

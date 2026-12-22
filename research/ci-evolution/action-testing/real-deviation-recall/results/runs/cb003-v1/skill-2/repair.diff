@@ -1,0 +1,38 @@
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/base.tla repaired/base.tla
+--- provisional/base.tla	2026-12-22 04:01:17.774715738 +0000
++++ repaired/base.tla	2026-12-22 05:13:33.974068524 +0000
+@@ -52,12 +52,20 @@
+        /\ ValidOthers \subseteq Others
+        /\ VEHeights \subseteq Int
+        /\ 0 \in VEHeights
+-       /\ InitialOthers \subseteq ValidOthers
++       \* REPAIR R1: the initial record need not pass ValidateBasic.  The genesis
++       \* doc params are validated (types/genesis.go:83-87), but at genesis the
++       \* handshake installs InitChainResponse.ConsensusParams via
++       \* ConsensusParams.Update and saves it with no ValidateBasic or
++       \* ValidateUpdate (internal/consensus/replay.go:326-353).  So, e.g., an
++       \* initial VoteExtensionsEnableHeight < 0 is reachable; ValidateUpdate
++       \* treats it like 0 (rows 3/7, cur <= 0), and every later update without
++       \* an Abci sub-record is rejected by ValidateBasic (execution.go:616-620).
++       \* Configs that want the old behavior keep InitialOthers/InitialVEHs
++       \* inside ValidOthers / Nat.
++       /\ InitialOthers \subseteq Others
+        /\ InitialOthers /= {}
+        /\ InitialVEHs \subseteq VEHeights
+        /\ InitialVEHs /= {}
+-       \* Genesis parameters pass ValidateBasic: types/genesis.go ValidateAndComplete.
+-       /\ InitialParams \subseteq ValidParams
+ 
+ (***************************************************************************
+ ValidateUpdate, updated revision, transcribed row by row.
+@@ -138,7 +146,9 @@
+ 
+ Init ==
+     \* Genesis state: internal/state/state.go:334-352 (ConsensusParams from the
+-    \* genesis doc, LastHeightConsensusParamsChanged = InitialHeight = 1).
++    \* genesis doc, LastHeightConsensusParamsChanged = InitialHeight = 1),
++    \* possibly overridden, unvalidated, by InitChainResponse.ConsensusParams
++    \* during the genesis handshake (replay.go:346-349; REPAIR R1).
+     /\ blockStoreHeight = 0
+     /\ appHeight = 0
+     /\ stateStoreHeight = 0

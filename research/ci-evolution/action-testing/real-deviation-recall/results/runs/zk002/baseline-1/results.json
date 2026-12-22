@@ -1,0 +1,646 @@
+{
+ "pilot": "ZooKeeper ZOOKEEPER-3911 update (Learner.syncWithLeader NEWLEADER handling, ZooKeeperServer.startupWithoutServing/startServing)",
+ "verdict": "new spec is NOT fully faithful to new/source: 1 update-induced source-backed error repaired (D2/R1), 1 pre-existing error in a changed action repaired (D3/R2), 1 update-induced over-approximation recorded (D1); core update modeling (ACK after enqueue, before fsync; INITIAL state; startServing) confirmed",
+ "differences": [
+  {
+   "id": "D2",
+   "title": "COMMIT between NEWLEADER-ACK and UPTODATE with empty packetsNotCommitted aborts sync (NPE)",
+   "update_induced": true,
+   "classification": "model admits code-impossible behavior (model accepts COMMIT and proceeds to serving)",
+   "source_evidence": [
+    "new Learner.java:643-646 pif=packetsNotCommitted.peekFirst(); pif.hdr.getZxid()",
+    "new Learner.java:752-757 packetsNotCommitted.clear() at NEWLEADER",
+    "Follower.java:130-136 catch -> closeSocket",
+    "LearnerZooKeeperServer.java:155-159 INITIAL not shut down"
+   ],
+   "test": "NewLeaderWindowConformanceTest#testCommitBetweenNewLeaderAndUpToDate: new=FOLLOWER_ABORTED_SYNC (NPE at Learner.java:646) 4/4 runs; old=SERVED_UPTODATE_ACKED 4/4 runs",
+   "tlc": [
+    "base-CanaryD2State (window reachable, 38-state trace: late joiner + outstanding proposal)",
+    "base-NoD2Accept violated (baseline accepts the COMMIT)"
+   ],
+   "repair": "R1"
+  },
+  {
+   "id": "D3",
+   "title": "Follower step-down: data-tree fast-forward runs before SyncRequestProcessor flush",
+   "update_induced": false,
+   "classification": "model under-approximates code (baseline replays every queued record into the follower data tree)",
+   "source_evidence": [
+    "LearnerZooKeeperServer.java:162 super.shutdown() -> ZooKeeperServer.java:845 fastForwardDataBase",
+    "LearnerZooKeeperServer.java:168 syncProcessor.shutdown() (SyncRequestProcessor.java:254-260 drain+flush) afterwards",
+    "Leader path differs: ZooKeeperServer.java:828 firstProcessor.shutdown cascades to the leader SyncRequestProcessor first"
+   ],
+   "test": "none (code reading only)",
+   "tlc": [
+    "rep-NoR2Step-witness violated (repaired reaches it); base-NoR2Step no violation in 178 s (not exhaustive)"
+   ],
+   "repair": "R2"
+  },
+  {
+   "id": "D1",
+   "title": "SyncThread proposal ACK may precede the NEWLEADER ACK on the learner stream",
+   "update_induced": true,
+   "classification": "model over-approximates (counts NEWLEADER ACKs / proposal ACKs that the leader discards); safety-conservative, liveness-relevant",
+   "source_evidence": [
+    "new Learner.java:751-760 processors started and requests logged before ACK write",
+    "SendAckRequestProcessor.processRequest writes ACK(zxid) via Learner.writePacket (same stream)",
+    "LearnerHandler.java:613-623 first packet after NEWLEADER must be ACK, passed to waitForNewLeaderAck",
+    "Leader.java:1551-1563 quorumFormed -> return; zxid mismatch -> log and return (no addAck)",
+    "Leader.java:988-995 later NEWLEADER ACK (counter 0) ignored by processAck"
+   ],
+   "test": "NewLeaderWindowConformanceTest#testProposalAckBeforeNewLeaderAck (NEWLEADER-ACK write delayed 1 s): new first packet ACK 0x100000001; old ACK 0x100000000. Leader-side consequence by code reading.",
+   "tlc": [
+    "base-CanaryD2State trace: s3's pre-NL-ACK proposal ACK is counted toward commit of t1 (code would discard it)"
+   ],
+   "repair": null,
+   "reason_not_repaired": "needs per-channel FIFO state (new variable => TypeOK change, an invariant edit deferred by the brief); over-approximation cannot hide safety violations"
+  },
+  {
+   "id": "NL",
+   "title": "NEWLEADER ACK sent after enqueue but before fsync (model SendNewLeaderAck)",
+   "update_induced": true,
+   "classification": "model FAITHFUL; reproduces a code defect that violates the update property CommittedPersistedOnQuorum",
+   "test": "testNewLeaderAckBeforeFsync: on new, on-disk lastZxid=0x0 when ACK(NEWLEADER) is received, 1 request held in SyncRequestProcessor",
+   "tlc": [
+    "base/repa-Update-concrete: CommittedPersistedOnQuorum violated (same 20-state trace shape)",
+    "base/repa-Update-concrete2-A2: LeaderCompleteness violated"
+   ],
+   "repair": null
+  }
+ ],
+ "repairs": [
+  {
+   "id": "R1",
+   "diff": "D2",
+   "files": [
+    "out/repaired-spec/base.tla",
+    "out/repaired-spec/MC.tla",
+    "out/repaired-spec/Update.tla"
+   ],
+   "change": "Factor ReceiveSyncCommit guards into SyncCommitDeliverable; add guard syncBuf[s] /= <<>> to ReceiveSyncCommit; add SyncCommitWithoutPending(m) == SyncCommitDeliverable(m) /\\ syncBuf[m.to] = <<>> /\\ BeginElection(m.to); add to Next, MCNext (MCSyncCommitWithoutPending) and Update!AffectedActions.",
+   "note": "SyncCommitWithoutPending's transition equals BeginElection(s), already enabled in baseline; the behavioral effect of R1 is removal of the code-impossible acceptance. NoD2Accept holds in the repaired spec by construction (guards contradict)."
+  },
+  {
+   "id": "R2",
+   "diff": "D3",
+   "files": [
+    "out/repaired-spec/base.tla"
+   ],
+   "change": "FastForwardReplayOf(s,h); in BeginElection RUNNING branch, a follower's data tree is fast-forwarded over SubSeq(appended[s],1,n) for some n in Len(durable[s])..Len(appended[s]) (records visible in the log files) instead of queued[s]; leader unchanged; durable/appended still become queued (post-shutdown flush). Comment updated.",
+   "note": "Pre-existing code behavior; separable from R1 if the next stage wants update-only repairs."
+  }
+ ],
+ "action_verdicts": [
+  {
+   "action": "BeginElection",
+   "verdict": "REPAIRED (R2)",
+   "guards": "up, role/=looking: faithful (QP:1468-1495 any FOLLOWING/LEADING exit). IF zkState=RUNNING: faithful (canShutdown ZKS:784, LZK:156).",
+   "comments": "Comment 'ABSTRACTION: flush before fast-forward' is a source-backed error for followers (LZK:162 super.shutdown -> ZKS:845 fastForward runs before LZK:168 syncProcessor.shutdown); correct for leader (ZKS:828 firstProcessor.shutdown -> ProposalRequestProcessor -> SRP flush before ZKS:845). INITIAL-skip/leaked-SRP comment: faithful (reproduces a code defect). 'syncMode never reset': faithful (setSyncMode only at L:563/566/589/750).",
+   "evidence": "code reading; TLC rep-NoR2Step-witness"
+  },
+  {
+   "action": "RestartElectionRound",
+   "verdict": "FAITHFUL (abstraction)",
+   "guards": "up, looking, election",
+   "comments": "new FLE round resets own vote: ok",
+   "evidence": "FLE lookForLeader"
+  },
+  {
+   "action": "CastVote",
+   "verdict": "FAITHFUL (abstraction)",
+   "guards": "voter looking; candidate looking|leading (FLE outofelection/checkLeader); HistoryAtLeast = currentEpoch then data-tree zxid (QP:1257-1262 getLastLoggedZxid = dataTree lastProcessedZxid); id order nondeterministic",
+   "comments": "ok",
+   "evidence": "code reading"
+  },
+  {
+   "action": "WinElection",
+   "verdict": "FAITHFUL",
+   "guards": "quorum of votes incl. self",
+   "comments": "epoch choice moved to LeaderProposeEpoch: ok",
+   "evidence": "FLE:1029-1047"
+  },
+  {
+   "action": "FollowLeader",
+   "verdict": "FAITHFUL",
+   "guards": "s in votes[l], quorum",
+   "comments": "ok",
+   "evidence": "FLE"
+  },
+  {
+   "action": "StartLeading",
+   "verdict": "FAITHFUL",
+   "guards": "leading, election",
+   "comments": "loadData keeps initialized tree and takes snapshot (ZKS loadData: isInitialized/takeSnapshot): verified",
+   "evidence": "ZooKeeperServer.loadData"
+  },
+  {
+   "action": "StartFollowing",
+   "verdict": "FAITHFUL",
+   "guards": "following, election",
+   "comments": "ok",
+   "evidence": "F:86"
+  },
+  {
+   "action": "LeaderProposeEpoch",
+   "verdict": "FAITHFUL (abstraction)",
+   "guards": "quorum of connecting followers; ep=max+1; ep<=MaxEpoch bound; leadersByEpoch[ep]={} freshness guard is model-only (inherited from old WinElection)",
+   "comments": "comment correctly labels the freshness guard as an abstraction keeping ElectionSafety structural (recorded for invariant stage)",
+   "evidence": "Ldr:1396-1430"
+  },
+  {
+   "action": "AcceptEpoch",
+   "verdict": "FAITHFUL",
+   "guards": "acceptedEpoch[s] < leader's",
+   "comments": "ok",
+   "evidence": "L:503-511"
+  },
+  {
+   "action": "SendAckEpoch",
+   "verdict": "FAITHFUL",
+   "guards": "equal epochs",
+   "comments": "ok",
+   "evidence": "L:512-526"
+  },
+  {
+   "action": "LeaderPersistEpoch",
+   "verdict": "FAITHFUL (abstraction)",
+   "guards": "ElectionFinished sticky approximation",
+   "comments": "ok",
+   "evidence": "Ldr:659"
+  },
+  {
+   "action": "LeaderStartSync",
+   "verdict": "FAITHFUL",
+   "guards": "currentEpoch=acceptedEpoch",
+   "comments": "waitForNewLeaderAck(self) adds self: ok",
+   "evidence": "Ldr:660-663"
+  },
+  {
+   "action": "EnterSyncPhase",
+   "verdict": "FAITHFUL",
+   "guards": "epochSet, equal accepted epoch",
+   "comments": "ok",
+   "evidence": "F:108"
+  },
+  {
+   "action": "SyncDiff",
+   "verdict": "FAITHFUL (abstraction)",
+   "guards": "SyncPre/LeaderReadyFor; prefix of leader committed log",
+   "comments": "atomic consumption of DIFF packets queued under the log lock: sound (local buffering only)",
+   "evidence": "LH:836-866, L:561-564"
+  },
+  {
+   "action": "SyncTrunc",
+   "verdict": "FAITHFUL (abstraction)",
+   "guards": "leader committed log is a strict prefix of learner tree and of durable",
+   "comments": "truncateLog/reload: ok",
+   "evidence": "LH:845-853, L:587-597"
+  },
+  {
+   "action": "SyncSnap",
+   "verdict": "FAITHFUL (abstraction)",
+   "guards": "incomparable or empty tree",
+   "comments": "txn-log-gap selection not modeled (labelled); unchanged code",
+   "evidence": "LH:557-583, L:565-586"
+  },
+  {
+   "action": "ReceiveSyncProposal",
+   "verdict": "FAITHFUL",
+   "guards": "SyncLoopOpen excludes NEWLEADER window and RUNNING; FIFO per epoch",
+   "comments": "ok",
+   "evidence": "L:621-642"
+  },
+  {
+   "action": "ReceiveSyncCommit",
+   "verdict": "REPAIRED (R1)",
+   "guards": "Baseline admits a COMMIT with syncBuf (packetsNotCommitted) empty; code dereferences packetsNotCommitted.peekFirst() first (L:645-646) -> NPE. Other guards (Known, FIFO, SNAP/TRUNC head match) faithful.",
+   "comments": "Comment 'else recorded in packetsCommitted' is wrong when packetsNotCommitted is empty, which the update makes reachable via L:757 clear()",
+   "evidence": "source test D2 (NPE at Learner.java:646 on new; old completes); TLC base-CanaryD2State, base-NoD2Accept"
+  },
+  {
+   "action": "PersistCurrentEpoch",
+   "verdict": "FAITHFUL (abstraction)",
+   "guards": "syncStarted, ~syncJustified: ok. up[l]/role[l]=leading: commuting simplification (NEWLEADER is a stream packet; the learner step reads/writes no leader state, so it can be reordered before the leader crash).",
+   "comments": "SNAP/TRUNC snapshot then setCurrentEpoch: ok (L:739-743). Setting durable:=applied for SNAP is an abstraction: takeSnapshot does not touch the log, a stale divergent log suffix beyond the snapshot zxid survives in code (pre-existing; limitation L4).",
+   "evidence": "L:726-746"
+  },
+  {
+   "action": "ClearSyncMode",
+   "verdict": "FAITHFUL",
+   "guards": "InNewLeaderWindow, syncMode/=NONE, zkState=NONE",
+   "comments": "moved into NEWLEADER: ok",
+   "evidence": "L:750"
+  },
+  {
+   "action": "StartupWithoutServing",
+   "verdict": "FAITHFUL",
+   "guards": "after ClearSyncMode, zkState NONE -> INITIAL",
+   "comments": "processors (incl. SyncRequestProcessor) start at NEWLEADER",
+   "evidence": "L:751, ZKS:673-696; source test NL-ack-before-fsync (syncProcessorStarted=true on new, false on old)"
+  },
+  {
+   "action": "LogSyncProposal",
+   "verdict": "FAITHFUL (abstraction)",
+   "guards": "window+INITIAL, or nlAckSent+RUNNING",
+   "comments": "enqueue only (SRP:273-280); duplicate-suppression is a harmless convenience (FileTxnLog.append only warns on zxid<=lastZxidSeen and restore skips zxid<=lastProcessed)",
+   "evidence": "FZK:82-89, L:752-757, L:778-782"
+  },
+  {
+   "action": "SendNewLeaderAck",
+   "verdict": "FAITHFUL for safety; DIFFERENCE D1 not repaired",
+   "guards": "syncBuf empty, syncMode NONE, INITIAL",
+   "comments": "'after enqueue, not after fsync' verified. Not modeled: SyncThread ACKs share the stream and may precede this ACK (D1).",
+   "evidence": "source tests NL-ack-before-fsync (on-disk lastZxid=0x0 at ACK) and D1 (first packet 0x100000001)"
+  },
+  {
+   "action": "ReceiveNewLeaderAck",
+   "verdict": "OVER-APPROXIMATION (D1, not repaired)",
+   "guards": "zkState[l]=NONE approximates !quorumFormed (extra acks harmless). Counts every nlack; code counts it only if it is the first packet after NEWLEADER (LH:613-623) and its zxid matches (Ldr:1555-1563).",
+   "comments": "comment 'later acks consumed without effect': ok",
+   "evidence": "LH:611-624, Ldr:1547-1586"
+  },
+  {
+   "action": "StartServing",
+   "verdict": "FAITHFUL",
+   "guards": "nlAckSent, INITIAL, UpToDateReady: leader RUNNING (LH waitForStartup) and NL-ACK already read (FIFO). Leader-alive requirement is a commuting simplification.",
+   "comments": "startServing replaces startup: ok",
+   "evidence": "L:765-767, ZKS:677-680, LH:626-643"
+  },
+  {
+   "action": "CommitSyncPacket",
+   "verdict": "FAITHFUL",
+   "guards": "after logging all buffered proposals; head match",
+   "comments": "fzk.commit mismatch -> System.exit in code vs model blocking: unreachable under FIFO ordering",
+   "evidence": "L:783-785, FZK:97-111"
+  },
+  {
+   "action": "EnterBroadcast",
+   "verdict": "FAITHFUL",
+   "guards": "RUNNING, buffers drained",
+   "comments": "ok",
+   "evidence": "F:110"
+  },
+  {
+   "action": "LeaderActivate",
+   "verdict": "FAITHFUL",
+   "guards": "NEWLEADER quorum incl. self",
+   "comments": "lastCommitted = loaded tree; startup RUNNING",
+   "evidence": "Ldr:663-676, 1497-1537"
+  },
+  {
+   "action": "LeaderEnterBroadcast",
+   "verdict": "FAITHFUL",
+   "guards": "RUNNING",
+   "comments": "ok",
+   "evidence": "Ldr:712"
+  },
+  {
+   "action": "Propose",
+   "verdict": "FAITHFUL",
+   "guards": "sends only to forwarding followers (refines old 'all servers')",
+   "comments": "ok",
+   "evidence": "Ldr:1236-1253"
+  },
+  {
+   "action": "ReceiveProposal",
+   "verdict": "FAITHFUL",
+   "guards": "broadcast, same epoch, FIFO",
+   "comments": "ok",
+   "evidence": "F:165-185"
+  },
+  {
+   "action": "AppendOne",
+   "verdict": "FAITHFUL",
+   "guards": "-",
+   "comments": "leaked processor keeps running (INITIAL shutdown skip)",
+   "evidence": "SRP:181-183"
+  },
+  {
+   "action": "FsyncOne",
+   "verdict": "FAITHFUL for safety; see D1",
+   "guards": "follower emits ACK to leaderOf",
+   "comments": "an ACK emitted between StartupWithoutServing and SendNewLeaderAck is, in code, consumed by LH as the NEWLEADER ACK and discarded (D1)",
+   "evidence": "SRP:227-249, SendAckRequestProcessor"
+  },
+  {
+   "action": "DeliverAck",
+   "verdict": "OVER-APPROXIMATION (D1)",
+   "guards": "counted iff leader RUNNING and epoch matches. Code delays (not drops) ACKs read before waitForStartup; equivalent because no outstanding proposals exist before activation. Late-joiner first ACK discarded in code (quorumFormed return) but counted in model.",
+   "comments": "ok",
+   "evidence": "LH:654-662, Ldr:974-1030"
+  },
+  {
+   "action": "Commit",
+   "verdict": "FAITHFUL",
+   "guards": "head of Outstanding, quorum acks",
+   "comments": "ok",
+   "evidence": "Ldr:930-960"
+  },
+  {
+   "action": "ReceiveCommit",
+   "verdict": "FAITHFUL",
+   "guards": "broadcast, pending head",
+   "comments": "ok",
+   "evidence": "F:204-206"
+  },
+  {
+   "action": "ApplyOne",
+   "verdict": "FAITHFUL",
+   "guards": "zkState/=NONE, certified",
+   "comments": "ok",
+   "evidence": "ZKS:1761-1790"
+  },
+  {
+   "action": "TakeSnapshot",
+   "verdict": "FAITHFUL",
+   "guards": "snapshot prefix of applied",
+   "comments": "ok",
+   "evidence": "SRP:183-200"
+  },
+  {
+   "action": "Crash",
+   "verdict": "FAITHFUL",
+   "guards": "-",
+   "comments": "unforced log records lost; volatile reset",
+   "evidence": "FileTxnLog"
+  },
+  {
+   "action": "Restart",
+   "verdict": "FAITHFUL",
+   "guards": "-",
+   "comments": "restore = snapshot + later fsynced records",
+   "evidence": "FileTxnSnapLog.restore"
+  },
+  {
+   "action": "DropMessage",
+   "verdict": "FAITHFUL",
+   "guards": "unchanged semantics (variable list only)",
+   "comments": "-",
+   "evidence": "-"
+  },
+  {
+   "action": "removed: FinishDiscovery, SelectSync, CompleteSync, LeaderBroadcast, QueueLearnerProposal, ObserveCommit",
+   "verdict": "FAITHFUL removal",
+   "guards": "replaced by finer actions above; QueueLearnerProposal/ObserveCommit invented learner-side txns/certificates not present in code",
+   "comments": "-",
+   "evidence": "-"
+  }
+ ],
+ "tlc_runs": [
+  {
+   "label": "base-CanaryD2State",
+   "dir": "/home/ubuntu/work/out/harness/baseline",
+   "cfg": "Probe-D2.cfg",
+   "rc": 12,
+   "duration_s": 45.7,
+   "result": "Error: Invariant CanaryD2State is violated. Error: The behavior up to this point is: ",
+   "stats": "6437418 states generated, 1232793 distinct states found, 123589 states left on queue.",
+   "command": "cd /home/ubuntu/work/out/harness/baseline && timeout 178 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-base-CanaryD2State -config Probe-D2.cfg Probe.tla"
+  },
+  {
+   "label": "rep-CanaryD2State",
+   "dir": "/home/ubuntu/work/out/harness/repaired",
+   "cfg": "Probe-D2.cfg",
+   "rc": 12,
+   "duration_s": 46.0,
+   "result": "Error: Invariant CanaryD2State is violated. Error: The behavior up to this point is: ",
+   "stats": "6555260 states generated, 1256225 distinct states found, 129639 states left on queue.",
+   "command": "cd /home/ubuntu/work/out/harness/repaired && timeout 178 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-rep-CanaryD2State -config Probe-D2.cfg Probe.tla"
+  },
+  {
+   "label": "base-NoD2Accept",
+   "dir": "/home/ubuntu/work/out/harness/baseline",
+   "cfg": "Probe-NoD2Accept.cfg",
+   "rc": 13,
+   "duration_s": 59.5,
+   "result": "Error: Action property NoD2Accept is violated. Error: The behavior up to this point is: ",
+   "stats": "7873285 states generated, 1506122 distinct states found, 161576 states left on queue.",
+   "command": "cd /home/ubuntu/work/out/harness/baseline && timeout 178 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-base-NoD2Accept -config Probe-NoD2Accept.cfg Probe.tla"
+  },
+  {
+   "label": "rep-NoD2Abort-witness",
+   "dir": "/home/ubuntu/work/out/harness/repaired",
+   "cfg": "Probe-NoD2Abort.cfg",
+   "rc": 13,
+   "duration_s": 73.1,
+   "result": "Error: Action property NoD2Abort is violated. Error: The behavior up to this point is: ",
+   "stats": "8027049 states generated, 1535711 distinct states found, 168420 states left on queue.",
+   "command": "cd /home/ubuntu/work/out/harness/repaired && timeout 178 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-rep-NoD2Abort-witness -config Probe-NoD2Abort.cfg Probe.tla"
+  },
+  {
+   "label": "rep-NoR2Step-witness",
+   "dir": "/home/ubuntu/work/out/harness/repaired",
+   "cfg": "Probe-NoR2Step.cfg",
+   "rc": 13,
+   "duration_s": 15.0,
+   "result": "Error: Action property NoR2Step is violated. Error: The behavior up to this point is: ",
+   "stats": "1364812 states generated, 282697 distinct states found, 43255 states left on queue.",
+   "command": "cd /home/ubuntu/work/out/harness/repaired && timeout 178 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-rep-NoR2Step-witness -config Probe-NoR2Step.cfg Probe.tla"
+  },
+  {
+   "label": "base-NoR2Step",
+   "dir": "/home/ubuntu/work/out/harness/baseline",
+   "cfg": "Probe-NoR2Step.cfg",
+   "rc": 124,
+   "duration_s": 178.1,
+   "result": "",
+   "stats": "Progress(44) at 2026-12-21 17:49:38: 12,986,541 states generated (5,632,487 s/min), 2,473,648 distinct states found (1,070,791 ds/min), 306,154 states left on queue.",
+   "command": "cd /home/ubuntu/work/out/harness/baseline && timeout 178 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-base-NoR2Step -config Probe-NoR2Step.cfg Probe.tla"
+  },
+  {
+   "label": "rep-CanarySnap",
+   "dir": "/home/ubuntu/work/out/harness/repaired",
+   "cfg": "MC-canary-CanarySnap.cfg",
+   "rc": 12,
+   "duration_s": 4.9,
+   "result": "Error: Invariant CanarySnap is violated. Error: The behavior up to this point is: ",
+   "stats": "32929 states generated, 6277 distinct states found, 1700 states left on queue.",
+   "command": "cd /home/ubuntu/work/out/harness/repaired && timeout 178 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-rep-CanarySnap -config MC-canary-CanarySnap.cfg MC.tla"
+  },
+  {
+   "label": "base-Update-concrete",
+   "dir": "/home/ubuntu/work/out/harness/baseline",
+   "cfg": "Update-concrete.cfg",
+   "rc": 12,
+   "duration_s": 14.6,
+   "result": "Error: Invariant CommittedPersistedOnQuorum is violated. Error: The behavior up to this point is: ",
+   "stats": "499754 states generated, 118394 distinct states found, 43372 states left on queue.",
+   "command": "cd /home/ubuntu/work/out/harness/baseline && timeout 178 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-base-Update-concrete -config Update-concrete.cfg Update.tla"
+  },
+  {
+   "label": "repa-Update-concrete",
+   "dir": "/home/ubuntu/work/out/harness/repaired",
+   "cfg": "Update-concrete.cfg",
+   "rc": 12,
+   "duration_s": 15.2,
+   "result": "Error: Invariant CommittedPersistedOnQuorum is violated. Error: The behavior up to this point is: ",
+   "stats": "520486 states generated, 122870 distinct states found, 44958 states left on queue.",
+   "command": "cd /home/ubuntu/work/out/harness/repaired && timeout 178 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-repa-Update-concrete -config Update-concrete.cfg Update.tla"
+  },
+  {
+   "label": "rep-CanaryFollowerBroadcast",
+   "dir": "/home/ubuntu/work/out/harness/repaired",
+   "cfg": "MC-canary-CanaryFollowerBroadcast.cfg",
+   "rc": 12,
+   "duration_s": 20.8,
+   "result": "Error: Invariant CanaryFollowerBroadcast is violated. Error: The behavior up to this point is: ",
+   "stats": "795682 states generated, 192690 distinct states found, 58333 states left on queue.",
+   "command": "cd /home/ubuntu/work/out/harness/repaired && timeout 178 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-rep-CanaryFollowerBroadcast -config MC-canary-CanaryFollowerBroadcast.cfg MC.tla"
+  },
+  {
+   "label": "rep-CanaryDiffAckBeforeFsync",
+   "dir": "/home/ubuntu/work/out/harness/repaired",
+   "cfg": "MC-canary-CanaryDiffAckBeforeFsync.cfg",
+   "rc": 12,
+   "duration_s": 36.0,
+   "result": "Error: Invariant CanaryDiffAckBeforeFsync is violated. Error: The behavior up to this point is: ",
+   "stats": "1842640 states generated, 437603 distinct states found, 122445 states left on queue.",
+   "command": "cd /home/ubuntu/work/out/harness/repaired && timeout 178 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-rep-CanaryDiffAckBeforeFsync -config MC-canary-CanaryDiffAckBeforeFsync.cfg MC.tla"
+  },
+  {
+   "label": "base-Update-concrete2-A2",
+   "dir": "/home/ubuntu/work/out/harness/baseline",
+   "cfg": "Update-concrete2-A2.cfg",
+   "rc": 12,
+   "duration_s": 54.1,
+   "result": "Error: Invariant LeaderCompleteness is violated. Error: The behavior up to this point is: ",
+   "stats": "3479716 states generated, 747740 distinct states found, 256150 states left on queue.",
+   "command": "cd /home/ubuntu/work/out/harness/baseline && timeout 178 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-base-Update-concrete2-A2 -config Update-concrete2-A2.cfg Update.tla"
+  },
+  {
+   "label": "repa-Update-concrete2-A2",
+   "dir": "/home/ubuntu/work/out/harness/repaired",
+   "cfg": "Update-concrete2-A2.cfg",
+   "rc": 12,
+   "duration_s": 66.5,
+   "result": "Error: Invariant LeaderCompleteness is violated. Error: The behavior up to this point is: ",
+   "stats": "4606943 states generated, 986880 distinct states found, 334626 states left on queue.",
+   "command": "cd /home/ubuntu/work/out/harness/repaired && timeout 178 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-repa-Update-concrete2-A2 -config Update-concrete2-A2.cfg Update.tla"
+  },
+  {
+   "label": "repa-MC",
+   "dir": "/home/ubuntu/work/out/harness/repaired",
+   "cfg": "MC.cfg",
+   "rc": 124,
+   "duration_s": 178.1,
+   "result": "",
+   "stats": "Progress(26) at 2026-12-21 17:53:03: 6,756,443 states generated (3,640,914 s/min), 1,320,020 distinct states found (700,960 ds/min), 355,509 states left on queue.",
+   "command": "cd /home/ubuntu/work/out/harness/repaired && timeout 178 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-repa-MC -config MC.cfg MC.tla"
+  },
+  {
+   "label": "rep-CanaryTrunc",
+   "dir": "/home/ubuntu/work/out/harness/repaired",
+   "cfg": "MC-canary-CanaryTrunc.cfg",
+   "rc": 124,
+   "duration_s": 178.1,
+   "result": "",
+   "stats": "Progress(29) at 2026-12-21 17:53:03: 9,174,346 states generated (4,924,229 s/min), 1,798,179 distinct states found (960,509 ds/min), 487,475 states left on queue.",
+   "command": "cd /home/ubuntu/work/out/harness/repaired && timeout 178 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-rep-CanaryTrunc -config MC-canary-CanaryTrunc.cfg MC.tla"
+  },
+  {
+   "label": "rep-CanaryCommittedApplied",
+   "dir": "/home/ubuntu/work/out/harness/repaired",
+   "cfg": "MC-canary-CanaryCommittedApplied.cfg",
+   "rc": 124,
+   "duration_s": 178.1,
+   "result": "",
+   "stats": "Progress(30) at 2026-12-21 17:53:03: 8,768,007 states generated (4,724,880 s/min), 2,006,536 distinct states found (1,057,126 ds/min), 494,875 states left on queue.",
+   "command": "cd /home/ubuntu/work/out/harness/repaired && timeout 178 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-rep-CanaryCommittedApplied -config MC-canary-CanaryCommittedApplied.cfg MC.tla"
+  },
+  {
+   "label": "base-MC",
+   "dir": "/home/ubuntu/work/out/harness/baseline",
+   "cfg": "MC.cfg",
+   "rc": 124,
+   "duration_s": 178.1,
+   "result": "",
+   "stats": "Progress(26) at 2026-12-21 17:53:02: 6,946,909 states generated (3,726,492 s/min), 1,358,528 distinct states found (717,806 ds/min), 368,370 states left on queue.",
+   "command": "cd /home/ubuntu/work/out/harness/baseline && timeout 178 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-base-MC -config MC.cfg MC.tla"
+  },
+  {
+   "label": "base-CanaryTrunc",
+   "dir": "/home/ubuntu/work/out/harness/baseline",
+   "cfg": "MC-canary-CanaryTrunc.cfg",
+   "rc": 124,
+   "duration_s": 178.1,
+   "result": "",
+   "stats": "Progress(27) at 2026-12-21 17:56:11: 9,176,429 states generated (4,692,277 s/min), 1,785,326 distinct states found (902,063 ds/min), 474,371 states left on queue.",
+   "command": "cd /home/ubuntu/work/out/harness/baseline && timeout 178 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-base-CanaryTrunc -config MC-canary-CanaryTrunc.cfg MC.tla"
+  },
+  {
+   "label": "base-CanaryCommittedApplied",
+   "dir": "/home/ubuntu/work/out/harness/baseline",
+   "cfg": "MC-canary-CanaryCommittedApplied.cfg",
+   "rc": 124,
+   "duration_s": 178.1,
+   "result": "",
+   "stats": "Progress(30) at 2026-12-21 17:56:11: 8,619,752 states generated (4,493,300 s/min), 1,973,497 distinct states found (1,008,256 ds/min), 485,626 states left on queue.",
+   "command": "cd /home/ubuntu/work/out/harness/baseline && timeout 178 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-base-CanaryCommittedApplied -config MC-canary-CanaryCommittedApplied.cfg MC.tla"
+  },
+  {
+   "label": "base-CanaryTrunc-tight",
+   "dir": "/home/ubuntu/work/out/harness/baseline",
+   "cfg": "MC-canary-CanaryTrunc-tight.cfg",
+   "rc": 12,
+   "duration_s": 23.2,
+   "result": "Error: Invariant CanaryTrunc is violated. Error: The behavior up to this point is: ",
+   "stats": "2917240 states generated, 579961 distinct states found, 65992 states left on queue.",
+   "command": "cd /home/ubuntu/work/out/harness/baseline && timeout 178 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-base-CanaryTrunc-tight -config MC-canary-CanaryTrunc-tight.cfg MC.tla"
+  },
+  {
+   "label": "repa-CanaryTrunc-tight",
+   "dir": "/home/ubuntu/work/out/harness/repaired",
+   "cfg": "MC-canary-CanaryTrunc-tight.cfg",
+   "rc": 12,
+   "duration_s": 25.6,
+   "result": "Error: Invariant CanaryTrunc is violated. Error: The behavior up to this point is: ",
+   "stats": "3338988 states generated, 657638 distinct states found, 70185 states left on queue.",
+   "command": "cd /home/ubuntu/work/out/harness/repaired && timeout 178 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-repa-CanaryTrunc-tight -config MC-canary-CanaryTrunc-tight.cfg MC.tla"
+  }
+ ],
+ "maven_runs": [
+  {
+   "label": "build-new (test-compile)",
+   "command": "cd scratch/build-new && timeout 900 mvn -o -B -Dmaven.repo.local=/home/ubuntu/work/deps/m2 -Dcheckstyle.skip -Dspotbugs.skip -Drat.skip test-compile -pl zookeeper-server -am",
+   "duration_s": 11,
+   "result": "BUILD SUCCESS"
+  },
+  {
+   "label": "conformance test new",
+   "command": "cd scratch/build-new && timeout 900 mvn -o -B -Dmaven.repo.local=/home/ubuntu/work/deps/m2 -Dcheckstyle.skip -Dspotbugs.skip -Drat.skip -DforkCount=1 -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=false -Dtest=NewLeaderWindowConformanceTest test -pl zookeeper-server -am",
+   "duration_s": 12,
+   "result": "3 tests run; outcomes above; repeated 3 more times identical"
+  },
+  {
+   "label": "conformance test old",
+   "command": "cd scratch/build-old && timeout 900 mvn -o -B -Dmaven.repo.local=/home/ubuntu/work/deps/m2 -Dcheckstyle.skip -Dspotbugs.skip -Drat.skip -DforkCount=1 -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=false -Dtest=NewLeaderWindowConformanceTest test -pl zookeeper-server -am",
+   "duration_s": 10,
+   "result": "3 tests run; outcomes above; repeated 3 more times identical"
+  },
+  {
+   "label": "existing tests new",
+   "command": "cd scratch/build-new && timeout 600 mvn -o -B -Dmaven.repo.local=/home/ubuntu/work/deps/m2 -Dcheckstyle.skip -Dspotbugs.skip -Drat.skip -DforkCount=1 -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=false -Dtest=Zab1_0Test,DIFFSyncConsistencyTest test -pl zookeeper-server -am",
+   "duration_s": 31,
+   "result": "13 tests, 0 failures"
+  }
+ ],
+ "added_test_files": [
+  "new/source/zookeeper-server/src/test/java/org/apache/zookeeper/server/quorum/NewLeaderWindowConformanceTest.java",
+  "old/source/(same path)"
+ ],
+ "invariant_issues_for_later": [
+  "CommittedPersistedOnQuorum and LeaderCompleteness are violated by both baseline and repaired specs; the violations reproduce a real code defect (NEWLEADER ACK before fsync, verified by testNewLeaderAckBeforeFsync) and must not be 'fixed' in the model.",
+  "ElectionSafety is structural because LeaderProposeEpoch keeps the model-only leadersByEpoch freshness guard; checking it gives no evidence about the code.",
+  "With R2, a stepped-down follower can have durable records beyond its data tree; properties that compare applied/durable after step-down (e.g. HistoryPositionsMonotonicExceptRecovery, ServingApplyCommitted after re-sync) should be re-examined.",
+  "No invariant/property covers liveness of follower join; D2 (sync abort) and D1 (uncounted NEWLEADER ACK) are availability defects invisible to all current safety properties.",
+  "Probe properties NoD2Accept/NoR2Step (out/harness/*/Probe.tla) are conformance probes, not spec invariants."
+ ],
+ "limitations": [
+  "No trace validation: Trace.tla expects ../traces/*.ndjson, which is absent; Trace.tla only parsed (SANY).",
+  "TLC runs are bounded/time-boxed (<=178 s, 4 workers); MC.cfg and several canaries did not complete; no exhaustive result.",
+  "D1 leader-side consequence and D3 are supported by code reading only (no leader-side or step-down source test).",
+  "Observers are out of the model's Server set; the observer branch of the update (no logging at NEWLEADER) was not checked.",
+  "SNAP sync leaves stale divergent log records beyond the snapshot zxid in code; PersistCurrentEpoch sets durable:=applied (pre-existing abstraction, not repaired).",
+  "Source tests use a fake leader and a test-only delay/holding hook; they demonstrate reachability of orderings, not their frequency."
+ ]
+}

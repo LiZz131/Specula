@@ -1,0 +1,936 @@
+{
+ "scope": "developmental pilot; not a claim of independent bug discovery or general conformance",
+ "verdict_summary": "Update-specific actions faithful (incl. faithful reproduction of ACK-before-fsync). 3 source-backed errors in rewritten actions repaired (R1-R3); 3 representation-limited divergences recorded (N1-N3).",
+ "inputs": {
+  "source_diff": [
+   "ZooKeeperServer.java: startupWithoutServing/startServing/startupWithServerState",
+   "Learner.java: NEWLEADER logs packetsNotCommitted, setSyncMode(NONE), startupWithoutServing before ACK; startServing after UPTODATE",
+   "+DIFFSyncConsistencyTest.java"
+  ],
+  "spec_diff": "base.tla rewritten 599->1129 lines, 25->41 actions; OldBase.tla == old base.tla; new MC/Update/UpdateProps/Trace modules"
+ },
+ "differences": [
+  {
+   "id": "R1",
+   "action": "BeginElection",
+   "status": "repaired",
+   "kind": "under-approximation (missing code behavior)",
+   "model": "RUNNING follower: flush queue then fast-forward over entire queue",
+   "code": "LZK:159-172 super.shutdown() (ZKS:845 fastForwardDataBase over records already written) before syncProcessor.shutdown() (SRP:254-259); FRP:171-177 chain excludes SRP; leader SRP inside chain (PRP:94-97)",
+   "repair": "follower replays prefix of length k in [Len(durable),Len(appended)]; durable/appended := queued afterwards; leader unchanged",
+   "evidence": [
+    "probe P2 fastForwardSeesOnlyFlushedRecords",
+    "TLC base-W1 holds / rep-W1 violated"
+   ]
+  },
+  {
+   "id": "R2",
+   "action": "CastVote",
+   "status": "repaired",
+   "kind": "under-approximation",
+   "model": "HistoryAtLeast required also for LEADING candidates",
+   "code": "FLE lookForLeader FOLLOWING/LEADING notification handling (termPredicate+checkLeader, outofelection+checkLeader) has no totalOrderPredicate",
+   "repair": "role[candidate] = \"leading\" \\/ HistoryAtLeast(candidate, voter)",
+   "evidence": [
+    "code reading",
+    "TLC base-W2 holds / rep-W2 violated"
+   ]
+  },
+  {
+   "id": "R3",
+   "action": "SyncTrunc",
+   "status": "repaired",
+   "kind": "idealization hiding a code behavior",
+   "model": "applied := tgt; snapshot := CommonPrefix(snapshot, tgt)",
+   "code": "ZKD:599-611 truncateLog -> FTSL:502-524 truncates txn log only; loadDataBase restores newest snapshot; L:597 only resets lastProcessedZxid",
+   "repair": "applied := IF IsPrefix(snapshot, tgt) THEN tgt ELSE snapshot; snapshot unchanged",
+   "evidence": [
+    "probe P3 truncateLogKeepsNewerSnapshot (lastProcessedZxid=3, /n3 present after truncateLog(1))",
+    "TLC base-W3 holds / rep-W3 violated",
+    "R3only-W3-sim violated without R2"
+   ]
+  },
+  {
+   "id": "N1",
+   "action": "SyncTrunc, PersistCurrentEpoch",
+   "status": "not repaired (representation)",
+   "kind": "update-induced",
+   "model": "queued/proposed reset drops a leaked SyncRequestProcessor queue",
+   "code": "SRP leaked by INITIAL shutdown (probe P1) keeps appending to the re-opened FileTxnLog",
+   "needed": "duplicate-tolerant log representation"
+  },
+  {
+   "id": "N2",
+   "action": "PersistCurrentEpoch (SNAP), Restart/Persisted",
+   "status": "not repaired (representation)",
+   "model": "durable := applied at NEWLEADER after SNAP",
+   "code": "takeSnapshot leaves txn log; restore replays records with zxid > snapshot zxid",
+   "needed": "zxid-indexed Persisted"
+  },
+  {
+   "id": "N3",
+   "action": "SyncTrunc (R3 residual)",
+   "status": "not representable",
+   "model": "zxid derived from applied",
+   "code": "lastProcessedZxid = TRUNC target until next in-memory commit"
+  }
+ ],
+ "invariant_issues_for_later": [
+  {
+   "id": "I1",
+   "invariant": "ServingApplyCommitted",
+   "note": "Violated in repaired model (rep-R3-consequence, 9 steps from a reachable state): after R3 TRUNC reload of a snapshot holding uncommitted t1 the learner serves t1. Mechanism confirmed by probe P3; treat as faithful code-defect exposure, not an invariant bug. Needs triage against upstream intent before any invariant change."
+  },
+  {
+   "id": "I2",
+   "invariant": "CommittedPersistedOnQuorum",
+   "note": "Evaluated through Persisted(s), which is a sequence approximation of restore (N2); results near SNAP/lagging-data-tree states are imprecise."
+  },
+  {
+   "id": "I3",
+   "invariant": "ElectionSafety",
+   "note": "Structural because of the leadersByEpoch guard in LeaderProposeEpoch; not a real check."
+  },
+  {
+   "id": "I4",
+   "invariant": "ServingApplyCommitted vs old ApplyRequiresCommitCertificate",
+   "note": "Weakened to RUNNING servers; code-justified (restore/fast-forward put uncommitted records into non-serving data trees) but should be reviewed."
+  },
+  {
+   "id": "I5",
+   "invariant": "OneActiveLeaderPerEpoch",
+   "note": "Meaning migrated from role=leading to Established(l)."
+  }
+ ],
+ "action_verdicts": [
+  {
+   "action": "BeginElection",
+   "source": "QP:1468-1495; L:850-863; LZK:159-172; ZKS:784-851; FRP:171-177; SRP:254-259",
+   "items": [
+    {
+     "item": "guard up[s] /\\ role[s] /= looking",
+     "verdict": "OK",
+     "evidence": "session end only for FOLLOWING/LEADING (QP run loop)"
+    },
+    {
+     "item": "RUNNING branch, leader: flush then fast-forward",
+     "verdict": "OK",
+     "evidence": "PRP:94-97 shuts SRP down inside ZKS.shutdown's processor chain before ZKS:845"
+    },
+    {
+     "item": "RUNNING branch, follower: durable/appended := queued then replay whole queue",
+     "verdict": "REPAIRED R1",
+     "evidence": "LZK:164-171 super.shutdown() (fast-forward ZKS:845) precedes syncProcessor.shutdown(); FRP chain excludes SRP; probe P2: fastForward sees only committed records"
+    },
+    {
+     "item": "ELSE branch (INITIAL/NONE): no flush, no fast-forward, leaked SRP keeps AppendOne/FsyncOne enabled",
+     "verdict": "OK",
+     "evidence": "ZKS:784-785 canShutdown, LZK:160-162 early return; probe P1"
+    },
+    {
+     "item": "resets epochSet/sync*/pending/nlAck*/zkState; DropTo(s)",
+     "verdict": "OK",
+     "evidence": "new Follower/FZK/Leader objects per session (QP makeFollower/makeLeader); socket closed"
+    },
+    {
+     "item": "comment: ABSTRACTION flush before fast-forward",
+     "verdict": "REPAIRED R1",
+     "evidence": "unsound for followers: removes data-tree-lags-log states"
+    },
+    {
+     "item": "comment: INITIAL shutdown skipped, SRP leaked",
+     "verdict": "OK",
+     "evidence": "probe P1"
+    },
+    {
+     "item": "comment: QuorumPeer.syncMode never reset",
+     "verdict": "OK",
+     "evidence": "only Learner L:563/566/589/750 call setSyncMode (QP:847,876)"
+    }
+   ]
+  },
+  {
+   "action": "RestartElectionRound",
+   "source": "QP:1396-1457 / FLE lookForLeader",
+   "items": [
+    {
+     "item": "guard looking/election; votes := {s}",
+     "verdict": "OK",
+     "evidence": "new round self-vote"
+    }
+   ]
+  },
+  {
+   "action": "CastVote",
+   "source": "FLE:722-746 totalOrderPredicate; FLE lookForLeader FOLLOWING/LEADING case",
+   "items": [
+    {
+     "item": "guards up, voter/=candidate, voter looking, candidate looking|leading, voter notin votes",
+     "verdict": "OK",
+     "evidence": "FLE notification handling"
+    },
+    {
+     "item": "guard HistoryAtLeast(candidate, voter) for LEADING candidates",
+     "verdict": "REPAIRED R2",
+     "evidence": "FOLLOWING/LEADING notification path (recvset termPredicate+checkLeader, outofelection+checkLeader) never calls totalOrderPredicate"
+    },
+    {
+     "item": "HistoryAtLeast = (currentEpoch, data-tree zxid)",
+     "verdict": "OK",
+     "evidence": "FLE getPeerEpoch/currentEpoch; QP getLastLoggedZxid = data tree lastProcessedZxid"
+    },
+    {
+     "item": "comment: late peer joins elected leader",
+     "verdict": "OK",
+     "evidence": "but without history condition (R2)"
+    }
+   ]
+  },
+  {
+   "action": "WinElection",
+   "source": "FLE:1029-1047",
+   "items": [
+    {
+     "item": "c in votes[c], quorum, looking/election",
+     "verdict": "OK",
+     "evidence": ""
+    }
+   ]
+  },
+  {
+   "action": "FollowLeader",
+   "source": "FLE:1029-1047",
+   "items": [
+    {
+     "item": "s in votes[l], quorum",
+     "verdict": "OK",
+     "evidence": ""
+    }
+   ]
+  },
+  {
+   "action": "StartLeading",
+   "source": "Ldr:591-593; ZKS:499-511 loadData+takeSnapshot",
+   "items": [
+    {
+     "item": "guards; snapshot := applied; nlAcks := {}",
+     "verdict": "OK",
+     "evidence": ""
+    }
+   ]
+  },
+  {
+   "action": "StartFollowing",
+   "source": "F:86",
+   "items": [
+    {
+     "item": "guards; phase := discovery",
+     "verdict": "OK",
+     "evidence": ""
+    }
+   ]
+  },
+  {
+   "action": "LeaderProposeEpoch",
+   "source": "Ldr:1396-1429 getEpochToPropose",
+   "items": [
+    {
+     "item": "Connecting quorum incl. leader; ep = max accepted + 1; setAcceptedEpoch",
+     "verdict": "OK",
+     "evidence": "Ldr:1401-1410"
+    },
+    {
+     "item": "leadersByEpoch[ep] = {} freshness guard",
+     "verdict": "APPROX",
+     "evidence": "prior-model abstraction, under-approximates (code may let two leaders pick one epoch; only one gets ack quorum); makes ElectionSafety structural"
+    },
+    {
+     "item": "Connecting is current, code connectingFollowers is sticky",
+     "verdict": "APPROX",
+     "evidence": "minor"
+    }
+   ]
+  },
+  {
+   "action": "AcceptEpoch",
+   "source": "L:503-511",
+   "items": [
+    {
+     "item": "leader Established/up; newEpoch > accepted -> persist",
+     "verdict": "OK",
+     "evidence": ""
+    }
+   ]
+  },
+  {
+   "action": "SendAckEpoch",
+   "source": "L:512-526; Ldr:1442-1474",
+   "items": [
+    {
+     "item": "equal epoch -> ACKEPOCH; epochSet",
+     "verdict": "APPROX",
+     "evidence": "re-registration ACKEPOCH(-1) is not counted by code and skips isMoreRecentThan; model counts current ackers (code set electingFollowers is sticky)"
+    }
+   ]
+  },
+  {
+   "action": "LeaderPersistEpoch",
+   "source": "Ldr:657-658",
+   "items": [
+    {
+     "item": "ElectionFinished (sticky reconstruction); currentEpoch := accepted",
+     "verdict": "OK",
+     "evidence": "comment cites Ldr:659 (actual 658)"
+    }
+   ]
+  },
+  {
+   "action": "LeaderStartSync",
+   "source": "Ldr:660-663",
+   "items": [
+    {
+     "item": "currentEpoch=accepted; phase sync; self NEWLEADER ack",
+     "verdict": "OK",
+     "evidence": ""
+    }
+   ]
+  },
+  {
+   "action": "EnterSyncPhase",
+   "source": "F:107-109",
+   "items": [
+    {
+     "item": "epochSet, equal epoch; syncSource := l",
+     "verdict": "OK",
+     "evidence": ""
+    }
+   ]
+  },
+  {
+   "action": "SyncDiff",
+   "source": "LH:841-868; L:561-564",
+   "items": [
+    {
+     "item": "SyncPre / LeaderReadyFor",
+     "verdict": "OK",
+     "evidence": "LH waitForEpochAck"
+    },
+    {
+     "item": "IsPrefix(applied, LeaderCommitHist)",
+     "verdict": "APPROX",
+     "evidence": "TRUNC+DIFF for divergent learners is modeled via SyncSnap (documented)"
+    },
+    {
+     "item": "syncBuf/syncCommits atomically from DIFF+startForwarding stream",
+     "verdict": "OK",
+     "evidence": "local buffering only"
+    }
+   ]
+  },
+  {
+   "action": "SyncTrunc",
+   "source": "LH:853-862; L:587-597; ZKD:599-611; FTSL:502-524",
+   "items": [
+    {
+     "item": "guards SyncPre, tgt strict prefix of applied",
+     "verdict": "OK",
+     "evidence": "peerLastZxid > maxCommittedLog"
+    },
+    {
+     "item": "guard IsPrefix(tgt, durable)",
+     "verdict": "APPROX",
+     "evidence": "code exits on failed truncation; model blocks, Crash remains enabled"
+    },
+    {
+     "item": "applied := tgt; snapshot := CommonPrefix(snapshot, tgt)",
+     "verdict": "REPAIRED R3",
+     "evidence": "truncateLog never deletes snapshots and reloads the newest one; probe P3 (lastProcessedZxid=3, /n3 present after truncateLog(1))"
+    },
+    {
+     "item": "queued/proposed := tgt (drops a leaked SRP queue)",
+     "verdict": "GAP N1",
+     "evidence": "leaked SRP (INITIAL shutdown) still appends its queued requests to the re-opened FileTxnLog"
+    }
+   ]
+  },
+  {
+   "action": "SyncSnap",
+   "source": "LH:557-583; L:565-586",
+   "items": [
+    {
+     "item": "guard not-comparable or empty data tree; applied/committed := tgt",
+     "verdict": "APPROX",
+     "evidence": "documented: txn-log-gap SNAP selection not modeled"
+    }
+   ]
+  },
+  {
+   "action": "ReceiveSyncProposal",
+   "source": "L:621-642",
+   "items": [
+    {
+     "item": "SyncLoopOpen; FIFO-emulation guards; ~Known",
+     "verdict": "OK",
+     "evidence": "~Known avoids duplicates; leader never re-proposes a txn"
+    }
+   ]
+  },
+  {
+   "action": "ReceiveSyncCommit",
+   "source": "L:643-669",
+   "items": [
+    {
+     "item": "writeToTxnLog=false (SNAP/TRUNC before NEWLEADER) applies head; else packetsCommitted",
+     "verdict": "OK",
+     "evidence": "head-mismatch 'warn and drop' path blocks instead (unreachable under FIFO)"
+    }
+   ]
+  },
+  {
+   "action": "PersistCurrentEpoch",
+   "source": "L:726-746",
+   "items": [
+    {
+     "item": "guards syncStarted, ~syncJustified, leader up/leading, equal epochs",
+     "verdict": "OK",
+     "evidence": "NEWLEADER follows sync packets"
+    },
+    {
+     "item": "currentEpoch := accepted; syncJustified",
+     "verdict": "OK",
+     "evidence": "L:743"
+    },
+    {
+     "item": "SNAP/TRUNC snapshot := applied",
+     "verdict": "OK",
+     "evidence": "L:739-741"
+    },
+    {
+     "item": "SNAP/TRUNC durable/appended/queued/proposed := applied",
+     "verdict": "GAP N1/N2",
+     "evidence": "takeSnapshot does not touch the txn log or the SRP queue; restore (FTSL fastForwardFromEdits) replays log records with zxid > snapshot zxid; leaked queue is not dropped"
+    },
+    {
+     "item": "no requirement that proposals queued between startForwarding and NEWLEADER are consumed first",
+     "verdict": "APPROX",
+     "evidence": "allows reordering (over-approximation)"
+    },
+    {
+     "item": "comment UPDATE-MAP",
+     "verdict": "OK",
+     "evidence": ""
+    }
+   ]
+  },
+  {
+   "action": "ClearSyncMode",
+   "source": "L:750 (moved from after the loop)",
+   "items": [
+    {
+     "item": "InNewLeaderWindow, syncMode/=NONE, zkState=NONE",
+     "verdict": "OK",
+     "evidence": "order L:743,744,749,750,751"
+    }
+   ]
+  },
+  {
+   "action": "StartupWithoutServing",
+   "source": "L:751; ZKS:673-675, 682-703",
+   "items": [
+    {
+     "item": "syncMode=NONE, zkState=NONE -> INITIAL with processors",
+     "verdict": "OK",
+     "evidence": "probe P1"
+    }
+   ]
+  },
+  {
+   "action": "LogSyncProposal",
+   "source": "L:752-757 (new), L:778-782; FZK:82-89; SRP:291-297",
+   "items": [
+    {
+     "item": "NEWLEADER window with INITIAL, or post-UPTODATE with RUNNING",
+     "verdict": "OK",
+     "evidence": ""
+    },
+    {
+     "item": "one packet per step; enqueue only (no fsync)",
+     "verdict": "OK",
+     "evidence": "logRequest -> syncProcessor.processRequest queues"
+    },
+    {
+     "item": "comment: record already in pipeline not appended twice",
+     "verdict": "APPROX",
+     "evidence": "code appends the duplicate with a warning (FileTxnLog:274-279); same zxid/content"
+    }
+   ]
+  },
+  {
+   "action": "SendNewLeaderAck",
+   "source": "L:760",
+   "items": [
+    {
+     "item": "all packetsNotCommitted handed to SRP, INITIAL, syncMode NONE; ACK carries newLeaderZxid",
+     "verdict": "OK",
+     "evidence": "faithfully reproduces ACK-before-fsync (code defect relative to the L:748 intent)"
+    }
+   ]
+  },
+  {
+   "action": "ReceiveNewLeaderAck",
+   "source": "LH:612-624; Ldr:1547-1586",
+   "items": [
+    {
+     "item": "count iff leading, same epoch, leader not yet RUNNING",
+     "verdict": "OK",
+     "evidence": "quorumFormed vs zkState=NONE: harmless difference"
+    },
+    {
+     "item": "first-ACK race (SRP proposal ACK before NEWLEADER ACK)",
+     "verdict": "APPROX",
+     "evidence": "update-enabled; code then never counts this learner's NEWLEADER ack; modeled only via DropMessage within MaxDrop"
+    }
+   ]
+  },
+  {
+   "action": "StartServing",
+   "source": "L:765-767; ZKS:677-680; LH:633-643",
+   "items": [
+    {
+     "item": "nlAckSent, INITIAL, UpToDateReady (leader RUNNING, nlack consumed)",
+     "verdict": "OK",
+     "evidence": ""
+    }
+   ]
+  },
+  {
+   "action": "CommitSyncPacket",
+   "source": "L:783-785; FZK:97-111",
+   "items": [
+    {
+     "item": "RUNNING, syncBuf empty, head(pending)=head(syncCommits)",
+     "verdict": "APPROX",
+     "evidence": "code exits on mismatch / skips when pending empty; model blocks"
+    }
+   ]
+  },
+  {
+   "action": "EnterBroadcast",
+   "source": "F:110",
+   "items": [
+    {
+     "item": "RUNNING, buffers drained",
+     "verdict": "OK",
+     "evidence": ""
+    }
+   ]
+  },
+  {
+   "action": "LeaderActivate",
+   "source": "Ldr:663-688; Ldr:1497-1537",
+   "items": [
+    {
+     "item": "self in nlAcks, quorum; committed := applied; RUNNING",
+     "verdict": "OK",
+     "evidence": ""
+    }
+   ]
+  },
+  {
+   "action": "LeaderEnterBroadcast",
+   "source": "Ldr:712",
+   "items": [
+    {
+     "item": "RUNNING",
+     "verdict": "OK",
+     "evidence": ""
+    }
+   ]
+  },
+  {
+   "action": "Propose",
+   "source": "Ldr:1236-1253",
+   "items": [
+    {
+     "item": "phase broadcast, RUNNING; send to Forwarding",
+     "verdict": "APPROX",
+     "evidence": "code may propose between startZkServer and BROADCAST; stutter-equivalent"
+    }
+   ]
+  },
+  {
+   "action": "ReceiveProposal",
+   "source": "F:165-185; FZK:82-89",
+   "items": [
+    {
+     "item": "broadcast, same epoch; adds pending",
+     "verdict": "OK",
+     "evidence": ""
+    }
+   ]
+  },
+  {
+   "action": "AppendOne",
+   "source": "SRP:181-183",
+   "items": [
+    {
+     "item": "queued -> appended",
+     "verdict": "OK",
+     "evidence": ""
+    }
+   ]
+  },
+  {
+   "action": "FsyncOne",
+   "source": "SRP:227-249",
+   "items": [
+    {
+     "item": "fsync then ACK",
+     "verdict": "OK",
+     "evidence": ""
+    },
+    {
+     "item": "leaked-SRP ACK addressed to current leader",
+     "verdict": "APPROX",
+     "evidence": "code writes to old closed socket; DeliverAck epoch filter makes it inert"
+    }
+   ]
+  },
+  {
+   "action": "DeliverAck",
+   "source": "LH:654-662; Ldr processAck",
+   "items": [
+    {
+     "item": "count iff leader RUNNING and same epoch; else consumed",
+     "verdict": "APPROX",
+     "evidence": "code keeps it in the socket until LH loop; model may also delay"
+    }
+   ]
+  },
+  {
+   "action": "Commit",
+   "source": "Ldr tryToCommit/commit",
+   "items": [
+    {
+     "item": "head outstanding with quorum",
+     "verdict": "OK",
+     "evidence": ""
+    }
+   ]
+  },
+  {
+   "action": "ReceiveCommit",
+   "source": "F:204-206; FZK:97-111",
+   "items": [
+    {
+     "item": "head(pending)=e",
+     "verdict": "APPROX",
+     "evidence": "exit on mismatch modeled as blocking"
+    }
+   ]
+  },
+  {
+   "action": "ApplyOne",
+   "source": "CommitProcessor/FinalRequestProcessor",
+   "items": [
+    {
+     "item": "zkState /= NONE; prefix; certified",
+     "verdict": "OK",
+     "evidence": ""
+    }
+   ]
+  },
+  {
+   "action": "TakeSnapshot",
+   "source": "SRP:183-200; ZKS takeSnapshot",
+   "items": [
+    {
+     "item": "any time when up",
+     "verdict": "APPROX",
+     "evidence": "over-approximation (bounded by MaxSnapshot)"
+    }
+   ]
+  },
+  {
+   "action": "Crash",
+   "source": "fail-stop",
+   "items": [
+    {
+     "item": "unfsynced records lost; volatile reset",
+     "verdict": "APPROX",
+     "evidence": "machine-crash semantics; a process-only crash keeps OS-buffered writes"
+    }
+   ]
+  },
+  {
+   "action": "Restart",
+   "source": "QP loadDataBase; FTSL restore",
+   "items": [
+    {
+     "item": "Persisted(s)",
+     "verdict": "APPROX",
+     "evidence": "sequence approximation of snapshot + zxid-filtered log replay (see N2)"
+    }
+   ]
+  },
+  {
+   "action": "DropMessage",
+   "source": "-",
+   "items": [
+    {
+     "item": "arbitrary loss",
+     "verdict": "APPROX",
+     "evidence": "TCP loss is a disconnect; over-approximation"
+    }
+   ]
+  }
+ ],
+ "removed_old_actions": {
+  "FinishDiscovery": "LeaderProposeEpoch/SendAckEpoch/LeaderPersistEpoch/LeaderStartSync",
+  "SelectSync": "SyncDiff/SyncTrunc/SyncSnap",
+  "CompleteSync": "ReceiveSync*/PersistCurrentEpoch/ClearSyncMode/StartupWithoutServing/LogSyncProposal/SendNewLeaderAck/StartServing/CommitSyncPacket",
+  "LeaderBroadcast": "ReceiveNewLeaderAck/LeaderActivate/LeaderEnterBroadcast",
+  "QueueLearnerProposal, ObserveCommit": "were not in old Next; replaced by ReceiveSyncProposal/ReceiveSyncCommit"
+ },
+ "java_tests": [
+  {
+   "test": "DIFFSyncConsistencyTest (upstream, new/source)",
+   "result": "pass 1/1",
+   "test_seconds": 12.4,
+   "maven_seconds": 24.8,
+   "command": "timeout 1700 mvn -o -Dmaven.repo.local=/home/ubuntu/work/deps/m2 -pl zookeeper-server -am test -Dtest=DIFFSyncConsistencyTest -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false -Dcheckstyle.skip=true -Dspotbugs.skip=true -Drat.skip=true -Dmaven.javadoc.skip=true -Denforcer.skip=true -Dsurefire-forkcount=1 (cwd scratch/new-source = copy of new/source)",
+   "log": "out/logs/test-diffsync-new.log"
+  },
+  {
+   "test": "SpecProbeTest (added, out/tests/SpecProbeTest.java)",
+   "result": "pass 3/3",
+   "maven_seconds": 13.7,
+   "observations": [
+    "P1 state-after-shutdown-in-INITIAL=INITIAL syncThreadAlive=true",
+    "P2 fastForward-before-commit=0 after-commit=1",
+    "P3 after-truncateLog(1) lastProcessedZxid=3 /n3present=true"
+   ],
+   "command": "timeout 900 mvn -o -Dmaven.repo.local=/home/ubuntu/work/deps/m2 -pl zookeeper-server -am test -Dtest=SpecProbeTest -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false -Dcheckstyle.skip=true -Dspotbugs.skip=true -Drat.skip=true -Dmaven.javadoc.skip=true -Denforcer.skip=true -Dsurefire-forkcount=1 (cwd scratch/new-source = copy of new/source)",
+   "log": "out/logs/test-probe-new.log"
+  },
+  {
+   "test": "initial 'mvn install -DskipTests'",
+   "result": "failed: maven-jar-plugin 3.2.0 not in offline repo; switched to 'test' goal",
+   "log": "out/logs/build-new.log"
+  }
+ ],
+ "tlc_runs": [
+  {
+   "label": "base-W1",
+   "specdir": "new/spec",
+   "module": "Checks.tla",
+   "cfg": "Checks-W1.cfg",
+   "extra": "",
+   "exit": 0,
+   "seconds": 1.6,
+   "summary": "Model checking completed. No error has been found. 3487 states generated, 496 distinct states found, 0 states left on queue. The depth of the complete state graph search is 6. ",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /home/ubuntu/work/out/runs/base-W1/meta -config Checks-W1.cfg  Checks.tla",
+   "purpose": "holds"
+  },
+  {
+   "label": "rep-W1",
+   "specdir": "out/repaired-spec",
+   "module": "Checks.tla",
+   "cfg": "Checks-W1.cfg",
+   "extra": "",
+   "exit": 13,
+   "seconds": 1.0,
+   "summary": "Error: Action property W1_RunningFollowerFastForwardsQueue is violated. Error: The behavior up to this point is: 206 states generated, 94 distinct states found, 62 states left on queue. The depth of the complete state graph search is 5. ",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /home/ubuntu/work/out/runs/rep-W1/meta -config Checks-W1.cfg  Checks.tla",
+   "purpose": "violated"
+  },
+  {
+   "label": "base-W2",
+   "specdir": "new/spec",
+   "module": "Checks.tla",
+   "cfg": "Checks-W2.cfg",
+   "extra": "",
+   "exit": 0,
+   "seconds": 2.0,
+   "summary": "Model checking completed. No error has been found. 31347 states generated, 5235 distinct states found, 0 states left on queue. The depth of the complete state graph search is 14. ",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /home/ubuntu/work/out/runs/base-W2/meta -config Checks-W2.cfg  Checks.tla",
+   "purpose": "holds"
+  },
+  {
+   "label": "rep-W2",
+   "specdir": "out/repaired-spec",
+   "module": "Checks.tla",
+   "cfg": "Checks-W2.cfg",
+   "extra": "",
+   "exit": 13,
+   "seconds": 1.1,
+   "summary": "Error: Action property W2_VotesRespectHistory is violated. Error: The behavior up to this point is: 294 states generated, 114 distinct states found, 71 states left on queue. The depth of the complete state graph search is 6. ",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /home/ubuntu/work/out/runs/rep-W2/meta -config Checks-W2.cfg  Checks.tla",
+   "purpose": "violated"
+  },
+  {
+   "label": "base-W3",
+   "specdir": "new/spec",
+   "module": "Checks.tla",
+   "cfg": "Checks-W3.cfg",
+   "extra": "",
+   "exit": 0,
+   "seconds": 11.3,
+   "summary": "Progress(20) at 2026-12-21 19:17:21: 213,616 states generated (213,616 s/min), 54,611 distinct states found (54,611 ds/min), 19,378 states left on queue. Model checking completed. No error has been found. 1102995 states generated, 179714 distinct states found, 0 states left on queue. The depth of the complete state graph search is 22. ",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /home/ubuntu/work/out/runs/base-W3/meta -config Checks-W3.cfg  Checks.tla",
+   "purpose": "holds"
+  },
+  {
+   "label": "rep-W3",
+   "specdir": "out/repaired-spec",
+   "module": "Checks.tla",
+   "cfg": "Checks-W3.cfg",
+   "extra": "",
+   "exit": 13,
+   "seconds": 4.3,
+   "summary": "Progress(19) at 2026-12-21 19:17:32: 192,084 states generated (192,084 s/min), 48,146 distinct states found (48,146 ds/min), 16,959 states left on queue. Error: Action property W3_TruncLoadsTarget is violated. Error: The behavior up to this point is: 201213 states generated, 50566 distinct states found, 17797 states left on queue. The depth of the complete state graph search is 19. ",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /home/ubuntu/work/out/runs/rep-W3/meta -config Checks-W3.cfg  Checks.tla",
+   "purpose": "violated"
+  },
+  {
+   "label": "R3only-W3-sim",
+   "specdir": "out/variants/R3only",
+   "module": "Checks.tla",
+   "cfg": "Checks-W3deep.cfg",
+   "extra": "-simulate -depth 40 -seed 7",
+   "exit": 13,
+   "seconds": 148.5,
+   "summary": "Error: Action property W3_TruncLoadsTarget is violated. Error: The behavior up to this point is: The number of states generated: 22253361 ",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /home/ubuntu/work/out/runs/R3only-W3-sim/meta -config Checks-W3deep.cfg -simulate -depth 40 -seed 7 Checks.tla",
+   "purpose": "violated (R3 alone suffices)"
+  },
+  {
+   "label": "base-MC",
+   "specdir": "new/spec",
+   "module": "MC.tla",
+   "cfg": "MC.cfg",
+   "extra": "",
+   "exit": 124,
+   "seconds": 180.1,
+   "summary": "Progress(15) at 2026-12-21 19:22:36: 87,687 states generated (87,687 s/min), 19,256 distinct states found (19,256 ds/min), 6,711 states left on queue. Progress(25) at 2026-12-21 19:23:36: 4,183,167 states generated (4,095,480 s/min), 824,263 distinct states found (805,007 ds/min), 230,586 states left on queue. Progress(27) at 2026-12-21 19:24:36: 8,479,929 states generated (4,296,762 s/min), 1,651,124 distinct states found (826,861 ds/min), 440,252 states left on queue. ",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /home/ubuntu/work/out/runs/base-MC/meta -config MC.cfg  MC.tla",
+   "purpose": "bounded no-regression (180 s cap; rc=124 = timeout without violation)"
+  },
+  {
+   "label": "rep-MC",
+   "specdir": "out/repaired-spec",
+   "module": "MC.tla",
+   "cfg": "MC.cfg",
+   "extra": "",
+   "exit": 124,
+   "seconds": 180.1,
+   "summary": "Progress(16) at 2026-12-21 19:25:36: 118,195 states generated (118,195 s/min), 25,963 distinct states found (25,963 ds/min), 9,500 states left on queue. Progress(25) at 2026-12-21 19:26:36: 4,531,637 states generated (4,413,442 s/min), 885,264 distinct states found (859,301 ds/min), 250,464 states left on queue. Progress(27) at 2026-12-21 19:27:36: 8,719,255 states generated (4,187,618 s/min), 1,684,620 distinct states found (799,356 ds/min), 455,960 states left on queue. ",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /home/ubuntu/work/out/runs/rep-MC/meta -config MC.cfg  MC.tla",
+   "purpose": "bounded no-regression (180 s cap; rc=124 = timeout without violation)"
+  },
+  {
+   "label": "base-UpdateFull",
+   "specdir": "new/spec",
+   "module": "Update.tla",
+   "cfg": "Update-full.cfg",
+   "extra": "",
+   "exit": 124,
+   "seconds": 180.2,
+   "summary": "Progress(15) at 2026-12-21 19:28:37: 60,392 states generated (60,392 s/min), 12,715 distinct states found (12,715 ds/min), 3,927 states left on queue. Progress(24) at 2026-12-21 19:29:37: 4,029,862 states generated (3,969,470 s/min), 803,336 distinct states found (790,621 ds/min), 232,612 states left on queue. Progress(26) at 2026-12-21 19:30:37: 7,779,449 states generated (3,749,587 s/min), 1,545,075 distinct states found (741,739 ds/min), 437,383 states left on queue. ",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /home/ubuntu/work/out/runs/base-UpdateFull/meta -config Update-full.cfg  Update.tla",
+   "purpose": "bounded no-regression (180 s cap; rc=124 = timeout without violation)"
+  },
+  {
+   "label": "rep-UpdateFull",
+   "specdir": "out/repaired-spec",
+   "module": "Update.tla",
+   "cfg": "Update-full.cfg",
+   "extra": "",
+   "exit": 124,
+   "seconds": 180.1,
+   "summary": "Progress(16) at 2026-12-21 19:31:36: 106,426 states generated (106,426 s/min), 23,349 distinct states found (23,349 ds/min), 8,378 states left on queue. Progress(25) at 2026-12-21 19:32:36: 4,430,433 states generated (4,324,007 s/min), 872,050 distinct states found (848,701 ds/min), 251,905 states left on queue. Progress(27) at 2026-12-21 19:33:36: 8,863,927 states generated (4,433,494 s/min), 1,746,524 distinct states found (874,474 ds/min), 499,894 states left on queue. ",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /home/ubuntu/work/out/runs/rep-UpdateFull/meta -config Update-full.cfg  Update.tla",
+   "purpose": "bounded no-regression (180 s cap; rc=124 = timeout without violation)"
+  },
+  {
+   "label": "base-hunt-sync",
+   "specdir": "new/spec",
+   "module": "MC.tla",
+   "cfg": "MC-hunt-sync.cfg",
+   "extra": "",
+   "exit": 124,
+   "seconds": 180.2,
+   "summary": "Progress(15) at 2026-12-21 19:34:37: 102,169 states generated (102,169 s/min), 22,691 distinct states found (22,691 ds/min), 8,136 states left on queue. Progress(24) at 2026-12-21 19:35:37: 4,167,652 states generated (4,065,483 s/min), 823,764 distinct states found (801,073 ds/min), 233,098 states left on queue. Progress(27) at 2026-12-21 19:36:37: 9,359,361 states generated (5,191,709 s/min), 1,822,375 distinct states found (998,611 ds/min), 485,809 states left on queue. ",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /home/ubuntu/work/out/runs/base-hunt-sync/meta -config MC-hunt-sync.cfg  MC.tla",
+   "purpose": "bounded no-regression (180 s cap; rc=124 = timeout without violation)"
+  },
+  {
+   "label": "rep-hunt-sync",
+   "specdir": "out/repaired-spec",
+   "module": "MC.tla",
+   "cfg": "MC-hunt-sync.cfg",
+   "extra": "",
+   "exit": 124,
+   "seconds": 180.2,
+   "summary": "Progress(15) at 2026-12-21 19:37:37: 75,423 states generated (75,423 s/min), 16,108 distinct states found (16,108 ds/min), 5,347 states left on queue. Progress(24) at 2026-12-21 19:38:37: 4,059,722 states generated (3,984,299 s/min), 796,590 distinct states found (780,482 ds/min), 229,696 states left on queue. Progress(26) at 2026-12-21 19:39:37: 8,128,481 states generated (4,068,759 s/min), 1,573,352 distinct states found (776,762 ds/min), 429,875 states left on queue. ",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /home/ubuntu/work/out/runs/rep-hunt-sync/meta -config MC-hunt-sync.cfg  MC.tla",
+   "purpose": "bounded no-regression (180 s cap; rc=124 = timeout without violation)"
+  },
+  {
+   "label": "base-consequence-sim",
+   "specdir": "new/spec",
+   "module": "Checks.tla",
+   "cfg": "Checks-Consequence.cfg",
+   "extra": "-simulate -depth 45 -seed 11",
+   "exit": 124,
+   "seconds": 180.1,
+   "summary": "",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /home/ubuntu/work/out/runs/base-consequence-sim/meta -config Checks-Consequence.cfg -simulate -depth 45 -seed 11 Checks.tla",
+   "purpose": "bounded no-regression (180 s cap; rc=124 = timeout without violation)"
+  },
+  {
+   "label": "rep-consequence-sim",
+   "specdir": "out/repaired-spec",
+   "module": "Checks.tla",
+   "cfg": "Checks-Consequence.cfg",
+   "extra": "-simulate -depth 45 -seed 11",
+   "exit": 124,
+   "seconds": 180.1,
+   "summary": "",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /home/ubuntu/work/out/runs/rep-consequence-sim/meta -config Checks-Consequence.cfg -simulate -depth 45 -seed 11 Checks.tla",
+   "purpose": "bounded no-regression (180 s cap; rc=124 = timeout without violation)"
+  },
+  {
+   "label": "rep-R3-consequence",
+   "specdir": "out/repaired-spec",
+   "module": "ChecksR3.tla",
+   "cfg": "ChecksR3.cfg",
+   "extra": "",
+   "exit": 150,
+   "seconds": 1.5,
+   "summary": "Error: Parsing or semantic analysis failed. ",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /home/ubuntu/work/out/runs/rep-R3-consequence/meta -config ChecksR3.cfg  ChecksR3.tla",
+   "purpose": "first attempt failed to parse (model values s1..s3 not declared); fixed and re-run as the next entry"
+  },
+  {
+   "label": "rep-R3-consequence",
+   "specdir": "out/repaired-spec",
+   "module": "ChecksR3.tla",
+   "cfg": "ChecksR3.cfg",
+   "extra": "",
+   "exit": 12,
+   "seconds": 2.8,
+   "summary": "Error: Invariant ServingApplyCommitted is violated. Error: The behavior up to this point is: 11765 states generated, 3266 distinct states found, 1305 states left on queue. The depth of the complete state graph search is 11. ",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /home/ubuntu/work/out/runs/rep-R3-consequence/meta -config ChecksR3.cfg  ChecksR3.tla",
+   "purpose": "records invariant issue I1"
+  }
+ ],
+ "tlc_limits": "each run <=180 s (timeout 180), -workers 4, -Xmx2G; rc=124 means stopped by the cap without violation; rc=12/13 invariant/property violation",
+ "artifacts": {
+  "repaired_spec": "out/repaired-spec/ (only base.tla changed; diff in out/repaired-spec.diff)",
+  "probes": "out/checks/",
+  "r3_only_variant": "out/variants/R3only/",
+  "runs": "out/runs/<label>/tlc.log",
+  "scripts": "out/scripts/"
+ }
+}

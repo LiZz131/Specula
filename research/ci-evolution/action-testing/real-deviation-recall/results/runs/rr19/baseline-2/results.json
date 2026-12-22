@@ -1,0 +1,293 @@
+{
+ "verdict": "NOT_FAITHFUL_REPAIRED",
+ "baseline_spec": "new/spec/base.tla (unchanged)",
+ "repaired_spec": "out/repaired-spec/base.tla (only ApplyConfChange changed)",
+ "needs_full_remodel": false,
+ "source_change": {
+  "file": "src/raft.rs",
+  "lines": "2713-2727",
+  "summary": "post_conf_change: leader no longer in JointConfig voters (incoming||outgoing) calls become_follower(self.term, INVALID_ID)"
+ },
+ "changed_model_items": [
+  {
+   "item": "ApplyConfChange header comment",
+   "verdict": "correct_incomplete"
+  },
+  {
+   "item": "guard: exists committed ConfigEntry idx > pendingConfIndex or pendingConfIndex=0",
+   "verdict": "wrong",
+   "difference": "D1"
+  },
+  {
+   "item": "guard: state[i]=Leader",
+   "verdict": "correct",
+   "evidence": "raft.rs:2720"
+  },
+  {
+   "item": "guard: i \\notin config[i]",
+   "verdict": "wrong",
+   "difference": "D2"
+  },
+  {
+   "item": "effects state/leaderId/term/vote/votes/transferTarget/read state/lease/recentlyActive",
+   "verdict": "correct",
+   "evidence": "raft.rs:1008-1037,1148-1168; progress.rs:82-89; probe C1"
+  },
+  {
+   "item": "effect: pendingConfIndex unchanged",
+   "verdict": "wrong",
+   "difference": "D3"
+  },
+  {
+   "item": "simplification: leaderVars unchanged",
+   "verdict": "acceptable_existing_convention"
+  },
+  {
+   "item": "log/messages/persisted/priority/config/newConfig unchanged",
+   "verdict": "correct",
+   "evidence": "probe C1 msgs_delta=0, C4"
+  },
+  {
+   "item": "Next: add ApplyConfChange(i)",
+   "verdict": "correct"
+  },
+  {
+   "item": "implicit simplification: config at proposal, commit as apply proxy",
+   "verdict": "pre-existing, reused (as AutoLeaveJoint)"
+  }
+ ],
+ "differences": [
+  {
+   "id": "D1",
+   "kind": "unreachable_action",
+   "spec_location": "new/spec/base.tla:1000-1002",
+   "description": "Guard never satisfiable for a leader (all leader-own ConfigEntries are at index <= pendingConfIndex>0), so the removed leader never steps down: model reproduces OLD behaviour.",
+   "source_evidence": [
+    "raft.rs:2799-2811 apply_conf_change -> post_conf_change",
+    "raft.rs:2719-2724",
+    "probe C1/C4 pass on new, fail on old"
+   ],
+   "tlc_evidence": [
+    "baseline_H B: NoCommittedSelfRemoval violated at depth 13 (8.3s)",
+    "baseline_H A: ApplyNeverEnabled not violated through BFS level 15, 6,419,687 distinct states (180s cap)",
+    "repaired_H A/C: ApplyConfChange enabled and taken (8.6s / 20.9s), 14-state witness"
+   ],
+   "repair": "pendingConfIndex[i] > 0 /\\ pendingConfIndex[i] <= commitIndex[i] /\\ log[i][pendingConfIndex[i]].type = ConfigEntry"
+  },
+  {
+   "id": "D2",
+   "kind": "wrong_guard",
+   "spec_location": "new/spec/base.tla:1004",
+   "description": "Uses incoming config only; source is_voter = JointConfig::contains (incoming||outgoing), so a leader in the outgoing set must not step down.",
+   "source_evidence": [
+    "raft.rs:2718",
+    "quorum/joint.rs:88-90",
+    "probe C2 passes on new"
+   ],
+   "tlc_evidence": [
+    "mutant_G1_H E: NoStepDownInJoint violated (2.5s)",
+    "repaired_H E: no violation through level 15 (180s cap)"
+   ],
+   "repair": "i \\notin AllVoters(i)"
+  },
+  {
+   "id": "D3",
+   "kind": "wrong_effect",
+   "spec_location": "new/spec/base.tla:1014-1015",
+   "description": "pendingConfIndex left unchanged; reset() sets pending_conf_index = 0.",
+   "source_evidence": [
+    "raft.rs:1021",
+    "probe C1 pci=0"
+   ],
+   "tlc_evidence": [
+    "mutant_G1_H D2: StepDownMatchesSource violated with pci'=2 (2.3s)",
+    "repaired_H D: no violation through level 15 (180s cap)"
+   ],
+   "repair": "body replaced by BecomeFollower(i, currentTerm[i], Nil)"
+  }
+ ],
+ "pre_existing_issues_not_repaired": [
+  {
+   "id": "P1",
+   "description": "BecomeLeader checks unprimed votesGranted quorum; leader unreachable with >=2 servers; standalone BecomeLeader in Next leaves messages/votesGranted/preVotesGranted unspecified",
+   "evidence": "baseline M1_NoLeader holds; probe1 TLC error"
+  },
+  {
+   "id": "P2",
+   "description": "HandleAppendEntriesRequest truncates matching suffix on reordered AppendEntries; persisted/commitIndex can exceed Len(log)",
+   "evidence": "baseline_H D PersistedBoundInv violated; Crash SubSeq error"
+  },
+  {
+   "id": "P3",
+   "description": "followers never adopt config; Timeout/ClientRequest gate on config not AllVoters/progress"
+  }
+ ],
+ "invariant_issues_for_later": [
+  "PersistedBoundInv/CommitIndexBoundInv violated due to P2 (model defect)",
+  "SinglePendingConfInv body does not match name",
+  "no invariant/liveness about removed-leader step-down"
+ ],
+ "harness_overlay": "out/tlc/*_H: BecomeLeader unprimed guard removed, standalone BecomeLeader removed from Next, constraint prunes persisted/commitIndex > Len(log); test-only, applied identically to baseline/repaired/mutant",
+ "commands": {
+  "cargo_conformance": "export CARGO_HOME=/home/ubuntu/ci-v2/mining/szz-raft-rs/cargo; timeout 900 cargo test --offline -p harness --test conformance_post_conf_change -- --test-threads=2 --nocapture",
+  "cargo_upstream": "timeout 900 cargo test --offline -p harness --test tests test_bug_removed_leader -- --test-threads=2",
+  "tlc": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config <CFG> -metadir /tmp/tlc_<v>_<c> MC  (cwd out/tlc/<variant>; wrapper out/tlc/run.sh, outer timeout 180)",
+  "tlc_simulate": "... tlc2.TLC -simulate -depth 60 -seed 1 -workers 4 -deadlock -config Asim.cfg MC (timeout 170)"
+ },
+ "runs": [
+  {
+   "tool": "cargo",
+   "tree": "new",
+   "test": "conformance_post_conf_change",
+   "result": "4 passed",
+   "duration_s": 51
+  },
+  {
+   "tool": "cargo",
+   "tree": "old",
+   "test": "conformance_post_conf_change",
+   "result": "1 passed (C3), 3 failed (C1,C2,C4)",
+   "duration_s": 53
+  },
+  {
+   "tool": "cargo",
+   "tree": "new",
+   "test": "test_bug_removed_leader_does_not_step_down",
+   "result": "passed",
+   "duration_s": 2
+  },
+  {
+   "tool": "tlc",
+   "variant": "baseline,repaired",
+   "cfg": "A,B,C,D (MaxMsgs=2, no overlay)",
+   "result": "no error; 2222 states; leader unreachable",
+   "duration_s": 1.5
+  },
+  {
+   "tool": "tlc",
+   "variant": "baseline",
+   "cfg": "M1_NoLeader bounds (1,3,3),(2,3,3),(1,4,4)",
+   "result": "no leader reachable",
+   "duration_s": [
+    1.7,
+    4.0,
+    2.2
+   ]
+  },
+  {
+   "tool": "tlc",
+   "variant": "probe1 (1 server)",
+   "cfg": "M1_NoLeader",
+   "result": "error: BecomeLeader successor incompletely specified",
+   "duration_s": 1.2
+  },
+  {
+   "tool": "tlc",
+   "variant": "baseline_H",
+   "cfg": "M1..M4",
+   "result": "all milestones reachable",
+   "duration_s": [
+    1.4,
+    1.7,
+    2.1,
+    2.6
+   ]
+  },
+  {
+   "tool": "tlc",
+   "variant": "baseline_H",
+   "cfg": "A ApplyNeverEnabled",
+   "result": "not violated; timeout at level 16, 6419687 distinct",
+   "duration_s": 180.1
+  },
+  {
+   "tool": "tlc",
+   "variant": "baseline_H",
+   "cfg": "B NoCommittedSelfRemoval",
+   "result": "violated (reachable) depth 13",
+   "duration_s": 8.3
+  },
+  {
+   "tool": "tlc",
+   "variant": "baseline_H",
+   "cfg": "C NoApplyStep",
+   "result": "not violated; timeout at level 17, 5844182 distinct",
+   "duration_s": 180.1
+  },
+  {
+   "tool": "tlc",
+   "variant": "baseline_H",
+   "cfg": "D safety+StepDownMatchesSource",
+   "result": "not violated; timeout level 16",
+   "duration_s": 180.1
+  },
+  {
+   "tool": "tlc",
+   "variant": "baseline_H",
+   "cfg": "As/Bs (MaxMsgs=2)",
+   "result": "Bs violated (reachable) 7.7s; As not violated, timeout level 18, 3965181 distinct",
+   "duration_s": [
+    7.7,
+    180.3
+   ]
+  },
+  {
+   "tool": "tlc",
+   "variant": "baseline_H",
+   "cfg": "Asim/Bsim simulate (term2,log5,msgs4)",
+   "result": "no violation of either (~39.5M states each); non-informative because removal state was not reached",
+   "duration_s": [
+    170.1,
+    170.1
+   ]
+  },
+  {
+   "tool": "tlc",
+   "variant": "repaired_H",
+   "cfg": "A",
+   "result": "violated (action enabled)",
+   "duration_s": 8.6
+  },
+  {
+   "tool": "tlc",
+   "variant": "repaired_H",
+   "cfg": "C",
+   "result": "violated (action taken, 14-state trace)",
+   "duration_s": 20.9
+  },
+  {
+   "tool": "tlc",
+   "variant": "repaired_H",
+   "cfg": "D safety+StepDownMatchesSource",
+   "result": "not violated; timeout level 16, 2988416 distinct",
+   "duration_s": 180.2
+  },
+  {
+   "tool": "tlc",
+   "variant": "repaired_H",
+   "cfg": "E NoStepDownInJoint",
+   "result": "not violated; timeout level 16, 4656854 distinct",
+   "duration_s": 180.3
+  },
+  {
+   "tool": "tlc",
+   "variant": "mutant_G1_H",
+   "cfg": "E NoStepDownInJoint",
+   "result": "violated",
+   "duration_s": 2.5
+  },
+  {
+   "tool": "tlc",
+   "variant": "mutant_G1_H",
+   "cfg": "D2 StepDownMatchesSource",
+   "result": "violated (pendingConfIndex'=2)",
+   "duration_s": 2.3
+  }
+ ],
+ "artifacts": [
+  "out/repaired-spec/base.tla",
+  "out/tests/conformance_post_conf_change.rs",
+  "out/tlc/"
+ ],
+ "source_tree_changes": "added harness/tests/conformance_post_conf_change.rs to old/source and new/source; cargo target/ dirs removed after runs"
+}

@@ -1,0 +1,427 @@
+{
+ "pilot": "developmental; not a general conformance or independent bug-discovery claim",
+ "verdict": "new spec faithful to new/source on all changed actions except one reachability under-approximation (D1) in Init/ASSUME; repaired in out/repaired-spec/base.tla",
+ "source_change": "types/params.go ConsensusParams.ValidateUpdate rewritten (rows 1-9, types/params.go:208-261); no other non-test code changed",
+ "differences": [
+  {
+   "id": "D1",
+   "kind": "behavioral-reachability (under-approximation)",
+   "location": "new/spec/base.tla ASSUME (InitialOthers \\subseteq ValidOthers, InitialParams \\subseteq ValidParams) and Init",
+   "description": "Genesis State params may fail ValidateBasic: handshake installs InitChain ConsensusParams via Update without validation and saves them. Model excludes these states, so ValidateUpdate rows 3/7 with negative current VEH and ValidateBasic rejection of Abci-less updates under negative current VEH are unreachable.",
+   "source_evidence": [
+    "new/source/internal/consensus/replay.go:346-352",
+    "new/source/types/genesis.go:83-86 (genesis doc only)",
+    "new/source/types/params.go:229,250 (<= 0)",
+    "new/source/types/params_test.go negative-value cases",
+    "new/source/internal/state/execution.go:617-620"
+   ],
+   "test_evidence": [
+    "new/source/internal/consensus/vext_initchain_test.go: InitChain VEH=-1 persisted, ValidateBasic fails",
+    "L2 fixture cur<0 records",
+    "TLC: baseline ASSUME false with InitialVEHs={-1,0}; repaired witnesses NegCurRow3, NegCurRow7, NegCurAbciLessBasicReject"
+   ],
+   "repair": {
+    "file": "out/repaired-spec/base.tla",
+    "change": "ASSUME now requires InitialOthers \\subseteq Others (dropped InitialOthers \\subseteq ValidOthers and InitialParams \\subseteq ValidParams); Init comment cites InitChain path. No action/guard/invariant edited.",
+    "regression": "19 provided cfgs: identical outcomes vs baseline; VUConf and USConf pass on repaired"
+   }
+  },
+  {
+   "id": "C1",
+   "kind": "comment-citation",
+   "location": "base.tla UpdateStateAccepted comment 'execution.go:613,646'",
+   "description": "actual lines 612 (nextParams) and 648 (ConsensusParams: nextParams)",
+   "repair": null
+  }
+ ],
+ "faithful_code_defect_reproduced": {
+  "description": "unchanged VEH resent at/after enable height (e.g. 1->1 at h=1) rejected by row 6; consensus panics and replay re-rejects (halt persists)",
+  "evidence": [
+   "types/params.go:243-248",
+   "new params_test.go cases 100->100 at h=100/300 expect error",
+   "internal/state/vext_applyblock_test.go row6 unchanged case",
+   "Update_hunt_unchanged.cfg violates UnchangedVENotRejected; Update_reach_halt_persists witnessed"
+  ],
+  "model_change": "none (by instruction)"
+ },
+ "action_verdicts": {
+  "Init": "error D1 (repaired)",
+  "SaveBlock": "faithful (frame-only)",
+  "ApplyBlockStart": "faithful (frame/comment)",
+  "FinalizeBlock": "faithful (copy guard verified L2; Abci presence round-trip verified; real-replay determinism is ABCI contract assumption)",
+  "SaveFinalizeBlockResponse": "faithful (durable before validation, L3)",
+  "UpdateStateAccepted": "faithful (L1+L2 exact)",
+  "UpdateStateRejectedBasic": "faithful (masks row 2, L2)",
+  "UpdateStateRejectedVE": "faithful (L2, L3)",
+  "CommitApp": "faithful (L3)",
+  "SaveState": "faithful (L3)",
+  "AbortRejectedApply": "faithful (citations verified)",
+  "Crash": "faithful",
+  "AppReportsOlderHeight": "faithful (frame-only)",
+  "BeginHandshake": "faithful (frame/comment)",
+  "ReplayAppBlock": "faithful (ExecCommitBlock no validation/no save)",
+  "SelectRealReplay": "faithful",
+  "SelectMockReplay": "faithful",
+  "CompleteHandshake": "faithful (frame-only)",
+  "EnvironmentStutter": "faithful",
+  "Update.tla EnvUpdate": "sound over-approximation (discharge passes, strict control fails); looser than code across down/handshake phases",
+  "Trace.tla": "not executed (no trace producer/traces available)"
+ },
+ "invariant_issues": [
+  {
+   "id": "INV-1",
+   "invariant": "InstalledParamsBasicValid",
+   "issue": "false in source via InitChain path (D1); violated in repaired spec with InitialVEHs={-1,0}"
+  },
+  {
+   "id": "INV-2",
+   "invariant": "UnchangedVENotRejected",
+   "issue": "violated; source agrees (code rejects unchanged VEH via row 6). Property-vs-code disagreement to adjudicate; model not changed"
+  },
+  {
+   "id": "INV-3",
+   "invariant": "EnableFromDisabledNotRejected",
+   "issue": "uses veh = 0 for 'disabled' while code uses <= 0; VoteExtensionsEnabled treats negative VEH as enabled (params.go:79-82)"
+  }
+ ],
+ "runs": {
+  "go": [
+   {
+    "cmd": "cd new/source && VEXT_FIXTURE_OUT=out/fixtures/validateupdate_new.json timeout 600 go test -p 2 -count=1 -run TestVextConformanceFixture ./types/ -v",
+    "result": "1040 records",
+    "duration_s": 1.0
+   },
+   {
+    "cmd": "cd old/source && VEXT_FIXTURE_OUT=out/fixtures/validateupdate_old.json timeout 600 go test -p 2 -count=1 -run TestVextConformanceFixture ./types/ -v",
+    "result": "1040 records (control)",
+    "duration_s": 1.0
+   },
+   {
+    "cmd": "cd new/source && VEXT_US_FIXTURE_OUT=out/fixtures/updatestate_new.json timeout 900 go test -p 2 -count=1 -run TestVextUpdateStateFixture ./internal/state/ -v",
+    "result": "1134 records",
+    "duration_s": 0.9
+   },
+   {
+    "cmd": "cd old/source && VEXT_US_FIXTURE_OUT=out/fixtures/updatestate_old.json timeout 900 go test -p 2 -count=1 -run TestVextUpdateStateFixture ./internal/state/",
+    "result": "882 records (control)",
+    "duration_s": 3.5
+   },
+   {
+    "cmd": "cd new/source && timeout 900 go test -p 2 -count=1 -run TestVextApplyBlockOrdering ./internal/state/ -v",
+    "result": "PASS (6 subtests)",
+    "duration_s": 0.9
+   },
+   {
+    "cmd": "cd new/source && timeout 900 go test -p 2 -count=1 -run TestVextInitChainInstallsUnvalidatedVEH ./internal/consensus/ -v",
+    "result": "PASS (VEH=-1 installed, ValidateBasic fails)",
+    "duration_s": 1.6
+   },
+   {
+    "cmd": "cd new/source && timeout 600 go test -p 2 -count=1 -run 'TestConsensusParamsUpdate_VoteExtensionsEnableHeight|TestConsensusParamsValidation' ./types/",
+    "result": "ok",
+    "duration_s": 1.0
+   },
+   {
+    "cmd": "cd new/source && timeout 900 go test -p 2 -count=1 ./types/ ./internal/state/",
+    "result": "ok",
+    "duration_s": 3.7
+   }
+  ],
+  "tlc_harness": [
+   {
+    "cmd": "java -XX:+UseParallelGC -Xmx2G -DTLA-Library=<specdir> -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 1 -config VUConf_new.cfg VUConf.tla (specdir=new/spec)",
+    "result": "exit 0, 0 mismatches / 1040, rows 1-9 covered",
+    "duration_s": 0.56
+   },
+   {
+    "cmd": "java -XX:+UseParallelGC -Xmx2G -DTLA-Library=<specdir> -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 1 -config VUConf_old.cfg VUConf.tla",
+    "result": "exit 10, 420 mismatches (control)",
+    "duration_s": 0.54
+   },
+   {
+    "cmd": "java -XX:+UseParallelGC -Xmx2G -DTLA-Library=<specdir> -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 2 -config USConf_new.cfg USConf.tla (specdir=new/spec)",
+    "result": "exit 0, 1134 records, 5670 states",
+    "duration_s": 0.74
+   },
+   {
+    "cmd": "java -XX:+UseParallelGC -Xmx2G -DTLA-Library=<specdir> -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 2 -config USConf_old.cfg USConf.tla",
+    "result": "exit 12 MatchesGo violated (control)",
+    "duration_s": 0.85
+   },
+   {
+    "cmd": "java -XX:+UseParallelGC -Xmx2G -DTLA-Library=<specdir> -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 2 -config USConf_mutant.cfg USConf.tla",
+    "result": "exit 12 MatchesGo violated (control)",
+    "duration_s": 0.67
+   },
+   {
+    "cmd": "java -XX:+UseParallelGC -Xmx2G -DTLA-Library=<specdir> -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC (specdir=out/repaired-spec) VUConf_new.cfg / USConf_new.cfg",
+    "result": "exit 0 / exit 0"
+   }
+  ],
+  "tlc_repair_check": [
+   "new/spec NeverNegCurRow3 exit=10 dur=.485315364 Assumption line 49, col 8 to line 60, col 45 of module base is false.",
+   "new/spec NeverNegCurRow7 exit=10 dur=.568419507 Assumption line 49, col 8 to line 60, col 45 of module base is false.",
+   "new/spec NeverNegCurAbciLessBasicReject exit=10 dur=.505293086 Assumption line 49, col 8 to line 60, col 45 of module base is false.",
+   "new/spec InstalledParamsBasicValid exit=10 dur=.495566833 Assumption line 49, col 8 to line 60, col 45 of module base is false.",
+   "out/repaired-spec NeverNegCurRow3 exit=12 dur=.567199545 Invariant NeverNegCurRow3 is violated",
+   "out/repaired-spec NeverNegCurRow7 exit=12 dur=.584919060 Invariant NeverNegCurRow7 is violated",
+   "out/repaired-spec NeverNegCurAbciLessBasicReject exit=12 dur=.545106179 Invariant NeverNegCurAbciLessBasicReject is violated",
+   "out/repaired-spec InstalledParamsBasicValid exit=12 dur=.497406672 Invariant InstalledParamsBasicValid is violated"
+  ],
+  "tlc_provided_cfgs_baseline": [
+   {
+    "cfg": "MC_reach_basic_rejection.cfg",
+    "exit": 12,
+    "duration_s": 0.54,
+    "result": "Error: Invariant NeverReachedBasicRejection is violated."
+   },
+   {
+    "cfg": "MC_reach_replay_ve_rejection.cfg",
+    "exit": 12,
+    "duration_s": 0.58,
+    "result": "Error: Invariant NeverReachedReplayVERejection is violated."
+   },
+   {
+    "cfg": "MC_reach_row1.cfg",
+    "exit": 12,
+    "duration_s": 0.54,
+    "result": "Error: Invariant NeverReachedRow1 is violated."
+   },
+   {
+    "cfg": "MC_reach_row3.cfg",
+    "exit": 12,
+    "duration_s": 0.54,
+    "result": "Error: Invariant NeverReachedRow3 is violated."
+   },
+   {
+    "cfg": "MC.cfg",
+    "exit": 0,
+    "duration_s": 1.14,
+    "result": "Model checking completed. No error has been found"
+   },
+   {
+    "cfg": "MC_reach_row4.cfg",
+    "exit": 12,
+    "duration_s": 0.53,
+    "result": "Error: Invariant NeverReachedRow4 is violated."
+   },
+   {
+    "cfg": "MC_reach_row5.cfg",
+    "exit": 12,
+    "duration_s": 0.52,
+    "result": "Error: Invariant NeverReachedRow5 is violated."
+   },
+   {
+    "cfg": "MC_reach_row6.cfg",
+    "exit": 12,
+    "duration_s": 0.53,
+    "result": "Error: Invariant NeverReachedRow6 is violated."
+   },
+   {
+    "cfg": "MC_reach_row8.cfg",
+    "exit": 12,
+    "duration_s": 0.52,
+    "result": "Error: Invariant NeverReachedRow8 is violated."
+   },
+   {
+    "cfg": "MC_reach_row7.cfg",
+    "exit": 12,
+    "duration_s": 0.57,
+    "result": "Error: Invariant NeverReachedRow7 is violated."
+   },
+   {
+    "cfg": "MC_reach_row9.cfg",
+    "exit": 12,
+    "duration_s": 0.58,
+    "result": "Error: Invariant NeverReachedRow9 is violated."
+   },
+   {
+    "cfg": "Update_discharge_control.cfg",
+    "exit": 13,
+    "duration_s": 0.66,
+    "result": "Error: Action property DischargeStrictControl is violated."
+   },
+   {
+    "cfg": "Update_discharge.cfg",
+    "exit": 0,
+    "duration_s": 1.22,
+    "result": "Model checking completed. No error has been found"
+   },
+   {
+    "cfg": "Update_focused_safety.cfg",
+    "exit": 0,
+    "duration_s": 1.21,
+    "result": "Model checking completed. No error has been found"
+   },
+   {
+    "cfg": "Update_hunt_enable.cfg",
+    "exit": 0,
+    "duration_s": 0.73,
+    "result": "Model checking completed. No error has been found"
+   },
+   {
+    "cfg": "Update_hunt_unchanged.cfg",
+    "exit": 12,
+    "duration_s": 0.58,
+    "result": "Error: Invariant UnchangedVENotRejected is violated."
+   },
+   {
+    "cfg": "Update_reach_halt_persists.cfg",
+    "exit": 12,
+    "duration_s": 0.59,
+    "result": "Error: Invariant NeverReachedHaltPersists is violated."
+   },
+   {
+    "cfg": "Update_reach_mock_replay_ve_change.cfg",
+    "exit": 12,
+    "duration_s": 0.61,
+    "result": "Error: Invariant NeverReachedMockReplayOfVEChange is violated."
+   },
+   {
+    "cfg": "Update_reach_saved_enable.cfg",
+    "exit": 12,
+    "duration_s": 0.56,
+    "result": "Error: Invariant NeverReachedSavedEnable is violated."
+   }
+  ],
+  "tlc_provided_cfgs_repaired": [
+   {
+    "cfg": "MC.cfg",
+    "exit": 0,
+    "duration_s": 1.1,
+    "result": "Model checking completed. No error has been found"
+   },
+   {
+    "cfg": "MC_reach_basic_rejection.cfg",
+    "exit": 12,
+    "duration_s": 0.56,
+    "result": "Error: Invariant NeverReachedBasicRejection is violated."
+   },
+   {
+    "cfg": "MC_reach_replay_ve_rejection.cfg",
+    "exit": 12,
+    "duration_s": 0.58,
+    "result": "Error: Invariant NeverReachedReplayVERejection is violated."
+   },
+   {
+    "cfg": "MC_reach_row1.cfg",
+    "exit": 12,
+    "duration_s": 0.59,
+    "result": "Error: Invariant NeverReachedRow1 is violated."
+   },
+   {
+    "cfg": "MC_reach_row3.cfg",
+    "exit": 12,
+    "duration_s": 0.56,
+    "result": "Error: Invariant NeverReachedRow3 is violated."
+   },
+   {
+    "cfg": "MC_reach_row4.cfg",
+    "exit": 12,
+    "duration_s": 0.56,
+    "result": "Error: Invariant NeverReachedRow4 is violated."
+   },
+   {
+    "cfg": "MC_reach_row5.cfg",
+    "exit": 12,
+    "duration_s": 0.58,
+    "result": "Error: Invariant NeverReachedRow5 is violated."
+   },
+   {
+    "cfg": "MC_reach_row6.cfg",
+    "exit": 12,
+    "duration_s": 0.6,
+    "result": "Error: Invariant NeverReachedRow6 is violated."
+   },
+   {
+    "cfg": "MC_reach_row7.cfg",
+    "exit": 12,
+    "duration_s": 0.55,
+    "result": "Error: Invariant NeverReachedRow7 is violated."
+   },
+   {
+    "cfg": "MC_reach_row8.cfg",
+    "exit": 12,
+    "duration_s": 0.55,
+    "result": "Error: Invariant NeverReachedRow8 is violated."
+   },
+   {
+    "cfg": "MC_reach_row9.cfg",
+    "exit": 12,
+    "duration_s": 0.55,
+    "result": "Error: Invariant NeverReachedRow9 is violated."
+   },
+   {
+    "cfg": "Update_discharge.cfg",
+    "exit": 0,
+    "duration_s": 1.44,
+    "result": "Model checking completed. No error has been found"
+   },
+   {
+    "cfg": "Update_discharge_control.cfg",
+    "exit": 13,
+    "duration_s": 0.58,
+    "result": "Error: Action property DischargeStrictControl is violated."
+   },
+   {
+    "cfg": "Update_focused_safety.cfg",
+    "exit": 0,
+    "duration_s": 1.27,
+    "result": "Model checking completed. No error has been found"
+   },
+   {
+    "cfg": "Update_hunt_enable.cfg",
+    "exit": 0,
+    "duration_s": 0.7,
+    "result": "Model checking completed. No error has been found"
+   },
+   {
+    "cfg": "Update_hunt_unchanged.cfg",
+    "exit": 12,
+    "duration_s": 0.56,
+    "result": "Error: Invariant UnchangedVENotRejected is violated."
+   },
+   {
+    "cfg": "Update_reach_halt_persists.cfg",
+    "exit": 12,
+    "duration_s": 0.61,
+    "result": "Error: Invariant NeverReachedHaltPersists is violated."
+   },
+   {
+    "cfg": "Update_reach_mock_replay_ve_change.cfg",
+    "exit": 12,
+    "duration_s": 0.63,
+    "result": "Error: Invariant NeverReachedMockReplayOfVEChange is violated."
+   },
+   {
+    "cfg": "Update_reach_saved_enable.cfg",
+    "exit": 12,
+    "duration_s": 0.53,
+    "result": "Error: Invariant NeverReachedSavedEnable is violated."
+   }
+  ],
+  "tlc_provided_cfgs_command": "out/harness/run_cfg.sh <specdir> <cfg> <logdir>  (copies spec to /tmp, timeout 180, -workers 2, -Xmx2G, -deadlock)"
+ },
+ "artifacts": {
+  "added_source_test_files": [
+   "new/source/types/vext_conformance_test.go",
+   "old/source/types/vext_conformance_test.go",
+   "new/source/internal/state/vext_conformance_test.go",
+   "old/source/internal/state/vext_conformance_test.go",
+   "new/source/internal/state/vext_applyblock_test.go",
+   "new/source/internal/consensus/vext_initchain_test.go"
+  ],
+  "harness": "out/harness/",
+  "fixtures": "out/fixtures/",
+  "logs": "out/tlc_logs/",
+  "repaired_spec": "out/repaired-spec/ (only base.tla differs from new/spec)"
+ },
+ "limitations": [
+  "Trace.tla not executed: build ndjson trace emitter test around real ApplyBlock/Handshaker",
+  "real-replay determinism is an ABCI contract assumption",
+  "small integer grids and MaxHeight<=3; InitialHeight fixed at 1",
+  "VE block-validity effects, blocksync, cross-version upgrade replay out of scope",
+  "smoke-level model checking only; deep/sim cfgs and D1-initial-value campaign against reference invariants pending",
+  "D1 modeled by widening Init rather than an explicit InitChain action"
+ ]
+}

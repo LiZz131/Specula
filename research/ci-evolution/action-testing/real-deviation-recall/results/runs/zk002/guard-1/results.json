@@ -1,0 +1,408 @@
+{
+ "pilot": "ZooKeeper old->new update (Learner NEWLEADER: startupWithoutServing + logRequest before ACK; startServing after UPTODATE)",
+ "baseline_spec": "new/spec (unchanged)",
+ "repaired_spec": "out/repaired-spec (only base.tla differs; REPAIR.diff)",
+ "invariants_edited": false,
+ "overall_verdict": "New spec faithfully models the update's changed learner path (6 directly affected actions confirmed by source probes); one source-backed behavioral error found and repaired in a changed action (BeginElection follower fast-forward ordering); three further divergences recorded as over-approximations/compensating simplifications.",
+ "differences": [
+  {
+   "id": "D1",
+   "action": "BeginElection",
+   "status": "repaired",
+   "repair_id": "R1",
+   "model_behavior": "RUNNING step-down replays entire flushed queue into data tree (documented ABSTRACTION)",
+   "code_behavior": "Follower: LZK.shutdown calls ZKS.shutdown (fastForwardDataBase, ZKS:845) before syncProcessor.shutdown (LZK:168); data tree may miss records that later become durable. Leader: PRP:94-98 flushes first.",
+   "repair": "For role=following choose replay prefix n in Len(durable)..Len(queued) (FastForwardReplayUpTo/FastForwardPrefixes); leader unchanged.",
+   "source_evidence": [
+    "LearnerZooKeeperServer.java:155-173",
+    "ZooKeeperServer.java:803-851",
+    "ProposalRequestProcessor.java:94-98",
+    "probe D (new+old): dataTreeZxid=0, logged=[0x100000001]"
+   ],
+   "tlc_evidence": [
+    "rep-R1Witness violated depth 25",
+    "base-R1Witness not violated through depth 32 (timeout)",
+    "rep-UC2crash: crash-free LeaderCompleteness counterexample"
+   ]
+  },
+  {
+   "id": "D2",
+   "action": "SendNewLeaderAck/ReceiveNewLeaderAck/FsyncOne",
+   "status": "not repaired (model over-approximates; code defect, liveness)",
+   "code_behavior": "SRP proposal ACK can precede NEWLEADER ACK; LH reads it as NEWLEADER ACK, Leader.waitForNewLeaderAck drops mismatched zxid without addAck; real NEWLEADER ACK ignored by processAck (counter 0).",
+   "model_behavior": "nlack is a separate message always counted unless dropped; code outcome reachable only via DropMessage (MaxDrop budget).",
+   "source_evidence": [
+    "probe C new: firstReply=ACK 0x100000001, secondReply=ACK 0x100000000; old: NEWLEADER ACK first",
+    "LearnerHandler.java:611-624",
+    "Leader.java:1547-1587",
+    "Leader.java:988"
+   ]
+  },
+  {
+   "id": "D3",
+   "action": "FsyncOne / LogSyncProposal (leaked SRP in INITIAL)",
+   "status": "not repaired (compensating simplifications; precise repair needs new state => TypeOK edit, deferred)",
+   "code_behavior": "Leaked SRP ACKs go to old Learner's closed socket; new session re-appends duplicates (FileTxnLog.append warns only) and ACKs them.",
+   "model_behavior": "Leaked fsync ACK sent to current leaderOf; LogSyncProposal dedupes.",
+   "source_evidence": [
+    "probe A: leakedAckTargetIsOldLearner=true, leakedSrpLogged=[P1,P2] after shutdown",
+    "FileTxnLog.java:270-282",
+    "ZooKeeperServer.java:784-786"
+   ]
+  },
+  {
+   "id": "D4",
+   "action": "ReceiveCommit/CommitSyncPacket/ReceiveSyncCommit",
+   "status": "not repaired (minor, pre-existing, reachability not checked)",
+   "code_behavior": "Mismatched commit: FZK System.exit (FZK:106) / empty pending warn-skip (FZK:99) / Learner SNAP-TRUNC warn-ignore (L:656-664)",
+   "model_behavior": "step blocked"
+  }
+ ],
+ "action_verdicts": {
+  "PersistCurrentEpoch": "OK",
+  "ClearSyncMode": "OK (probe A boundary)",
+  "StartupWithoutServing": "OK (probe A boundary)",
+  "LogSyncProposal": "OK* (probes A,B; dedupe simplification D3)",
+  "SendNewLeaderAck": "OK, faithfully reproduces ACK-before-fsync defect (probe A boundary); D2",
+  "StartServing": "OK (probe B)",
+  "BeginElection": "FIXED R1 (INITIAL branch confirmed by probe A; RUNNING branch D1)",
+  "Crash": "OK",
+  "Restart": "OK",
+  "RestartElectionRound": "OK*",
+  "CastVote": "OK*",
+  "WinElection": "OK*",
+  "FollowLeader": "OK*",
+  "StartFollowing": "OK",
+  "StartLeading": "OK",
+  "LeaderProposeEpoch": "OK* (leadersByEpoch guard is carried-over abstraction)",
+  "LeaderPersistEpoch": "OK",
+  "LeaderStartSync": "OK",
+  "AcceptEpoch": "OK",
+  "SendAckEpoch": "OK",
+  "EnterSyncPhase": "OK",
+  "SyncDiff": "OK*",
+  "SyncTrunc": "OK*",
+  "SyncSnap": "OK* (documented SNAP over-approximation)",
+  "ReceiveSyncProposal": "OK*",
+  "ReceiveSyncCommit": "OK* (D4)",
+  "ReceiveNewLeaderAck": "OK* (D2)",
+  "CommitSyncPacket": "OK (probe B; D4)",
+  "EnterBroadcast": "OK",
+  "LeaderActivate": "OK",
+  "LeaderEnterBroadcast": "OK",
+  "Propose": "OK",
+  "ReceiveProposal": "OK",
+  "AppendOne": "OK",
+  "FsyncOne": "OK* (D3)",
+  "DeliverAck": "OK*",
+  "Commit": "OK",
+  "ReceiveCommit": "OK* (D4)",
+  "ApplyOne": "OK",
+  "TakeSnapshot": "OK",
+  "DropMessage": "OK",
+  "removed:FinishDiscovery,SelectSync,CompleteSync,LeaderBroadcast": "OK (refined)",
+  "removed:QueueLearnerProposal,ObserveCommit": "OK (old actions not code-backed)"
+ },
+ "invariant_issues_for_later": [
+  "I1 NoInitialStateFailure (primed) listed under INVARIANTS in Update-concrete2-A2*.cfg",
+  "I2 CommittedPersistedOnQuorum / LeaderCompleteness violated on both specs because code violates them; R1 adds crash-free path",
+  "I3 ApplyRequiresCommitCertificate weakened to ServingApplyCommitted (justified)",
+  "I4 precise D3 repair needs TypeOK change"
+ ],
+ "probe_test": {
+  "file": "out/runs/UpdateBoundaryProbeTest.java (copied into new/ and old/ source test trees)",
+  "result": {
+   "new": "4/4 pass",
+   "old": "4/4 pass"
+  },
+  "observations": {
+   "new": {
+    "C": {
+     "firstReply": "3:100000001",
+     "secondReply": "3:100000000"
+    },
+    "D": {
+     "beforeFail.heldInSyncQueue": "1",
+     "beforeFail.pending": "[100000001]",
+     "afterShutdown.zkState": "SHUTDOWN",
+     "afterShutdown.dataTreeZxid": "0",
+     "afterShutdown.logged": "[100000001]"
+    },
+    "B": {
+     "firstReply": "3:100000000",
+     "postNL.zkState": "INITIAL",
+     "postNL.pending": "[100000001, 100000002]",
+     "postNL.dataTreeZxid": "0",
+     "afterUptodate.replies": "[3:100000000]",
+     "afterUptodate.zkState": "RUNNING",
+     "afterUptodate.isRunning": "true",
+     "afterUptodate.setupCount": "1",
+     "afterUptodate.pending": "[100000003]",
+     "afterUptodate.dataTreeZxid": "100000002",
+     "afterUptodate.logged": "[100000001, 100000002, 100000003]",
+     "broadcast.dataTreeZxid": "100000003"
+    },
+    "A": {
+     "preNL.syncMode": "DIFF",
+     "preNL.currentEpoch": "0",
+     "preNL.hasSyncProcessor": "false",
+     "preNL.pending": "[]",
+     "firstReply.type": "3",
+     "firstReply.zxid": "100000000",
+     "atNLAck.syncMode": "NONE",
+     "atNLAck.currentEpoch": "1",
+     "atNLAck.zkState": "INITIAL",
+     "atNLAck.isRunning": "false",
+     "atNLAck.hasSyncProcessor": "true",
+     "atNLAck.pending": "[100000001, 100000002]",
+     "atNLAck.heldInSyncQueue": "2",
+     "atNLAck.loggedOnDisk": "[]",
+     "atNLAck.dataTreeZxid": "0",
+     "afterFail.followerThreadAlive": "false",
+     "afterShutdown.zkState": "INITIAL",
+     "afterShutdown.dataTreeZxid": "0",
+     "afterShutdown.syncThreadAlive": "true",
+     "leakedAckTargetIsOldLearner": "true",
+     "afterShutdown.leakedSrpLogged": "[100000001, 100000002]"
+    }
+   },
+   "old": {
+    "C": {
+     "firstReply": "3:100000000",
+     "secondReply": "3:100000000"
+    },
+    "D": {
+     "beforeFail.heldInSyncQueue": "1",
+     "beforeFail.pending": "[100000001]",
+     "afterShutdown.zkState": "SHUTDOWN",
+     "afterShutdown.dataTreeZxid": "0",
+     "afterShutdown.logged": "[100000001]"
+    },
+    "B": {
+     "firstReply": "3:100000000",
+     "postNL.zkState": "INITIAL",
+     "postNL.pending": "[]",
+     "postNL.dataTreeZxid": "0",
+     "afterUptodate.replies": "[3:100000000]",
+     "afterUptodate.zkState": "RUNNING",
+     "afterUptodate.isRunning": "true",
+     "afterUptodate.setupCount": "1",
+     "afterUptodate.pending": "[100000003]",
+     "afterUptodate.dataTreeZxid": "100000002",
+     "afterUptodate.logged": "[100000001, 100000002, 100000003]",
+     "broadcast.dataTreeZxid": "100000003"
+    },
+    "A": {
+     "preNL.syncMode": "DIFF",
+     "preNL.currentEpoch": "0",
+     "preNL.hasSyncProcessor": "false",
+     "preNL.pending": "[]",
+     "firstReply.type": "3",
+     "firstReply.zxid": "100000000",
+     "atNLAck.syncMode": "DIFF",
+     "atNLAck.currentEpoch": "1",
+     "atNLAck.zkState": "INITIAL",
+     "atNLAck.isRunning": "false",
+     "atNLAck.hasSyncProcessor": "false",
+     "atNLAck.pending": "[]",
+     "atNLAck.heldInSyncQueue": "0",
+     "atNLAck.loggedOnDisk": "[]",
+     "atNLAck.dataTreeZxid": "0",
+     "afterFail.followerThreadAlive": "false",
+     "afterShutdown.zkState": "INITIAL",
+     "afterShutdown.dataTreeZxid": "0",
+     "afterShutdown.syncThreadAlive": "false",
+     "afterShutdown.loggedOnDisk": "[]"
+    }
+   }
+  }
+ },
+ "runs": [
+  {
+   "name": "base-canary-diffack",
+   "rc": 12,
+   "duration_s": 82,
+   "spec": "baseline",
+   "cfg": "MC-canary-CanaryDiffAckBeforeFsync.cfg",
+   "result": "canary reachable (expected)",
+   "distinct": 513778,
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcwork/<log> -config <cfg> -noGenerateSpecTE <Module>  (wrapped: timeout 180, see out/runs/tlc.sh)",
+   "timed_out": false
+  },
+  {
+   "name": "mvn-new-UpdateBoundaryProbeTest",
+   "rc": 1,
+   "duration_s": 41,
+   "command": "timeout 900 mvn -o -B -Dmaven.repo.local=/home/ubuntu/work/deps/m2 -pl zookeeper-server -am test -Dtest=UpdateBoundaryProbeTest -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=false -Dsurefire-forkcount=1 -Dcheckstyle.skip=true -Dspotbugs.skip=true -Drat.skip=true  (see out/runs/mvn-probe.sh)"
+  },
+  {
+   "name": "mvn-old-UpdateBoundaryProbeTest",
+   "rc": 1,
+   "duration_s": 41,
+   "command": "timeout 900 mvn -o -B -Dmaven.repo.local=/home/ubuntu/work/deps/m2 -pl zookeeper-server -am test -Dtest=UpdateBoundaryProbeTest -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=false -Dsurefire-forkcount=1 -Dcheckstyle.skip=true -Dspotbugs.skip=true -Drat.skip=true  (see out/runs/mvn-probe.sh)"
+  },
+  {
+   "name": "mvn-old-UpdateBoundaryProbeTest",
+   "rc": 0,
+   "duration_s": 45,
+   "command": "timeout 900 mvn -o -B -Dmaven.repo.local=/home/ubuntu/work/deps/m2 -pl zookeeper-server -am test -Dtest=UpdateBoundaryProbeTest -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=false -Dsurefire-forkcount=1 -Dcheckstyle.skip=true -Dspotbugs.skip=true -Drat.skip=true  (see out/runs/mvn-probe.sh)"
+  },
+  {
+   "name": "mvn-new-UpdateBoundaryProbeTest",
+   "rc": 0,
+   "duration_s": 45,
+   "command": "timeout 900 mvn -o -B -Dmaven.repo.local=/home/ubuntu/work/deps/m2 -pl zookeeper-server -am test -Dtest=UpdateBoundaryProbeTest -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=false -Dsurefire-forkcount=1 -Dcheckstyle.skip=true -Dspotbugs.skip=true -Drat.skip=true  (see out/runs/mvn-probe.sh)"
+  },
+  {
+   "name": "mvn-new-UpdateBoundaryProbeTest",
+   "rc": 0,
+   "duration_s": 53,
+   "command": "timeout 900 mvn -o -B -Dmaven.repo.local=/home/ubuntu/work/deps/m2 -pl zookeeper-server -am test -Dtest=UpdateBoundaryProbeTest -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=false -Dsurefire-forkcount=1 -Dcheckstyle.skip=true -Dspotbugs.skip=true -Drat.skip=true  (see out/runs/mvn-probe.sh)"
+  },
+  {
+   "name": "mvn-old-UpdateBoundaryProbeTest",
+   "rc": 0,
+   "duration_s": 54,
+   "command": "timeout 900 mvn -o -B -Dmaven.repo.local=/home/ubuntu/work/deps/m2 -pl zookeeper-server -am test -Dtest=UpdateBoundaryProbeTest -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=false -Dsurefire-forkcount=1 -Dcheckstyle.skip=true -Dspotbugs.skip=true -Drat.skip=true  (see out/runs/mvn-probe.sh)"
+  },
+  {
+   "name": "rep-R1Witness",
+   "rc": 13,
+   "duration_s": 57,
+   "spec": "repaired",
+   "cfg": "out/runs/r1check/R1Witness.cfg (pilot)",
+   "result": "R1Prop violated at depth 25 (repair reachable)",
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcwork/<log> -config <cfg> -noGenerateSpecTE <Module>  (wrapped: timeout 180, see out/runs/tlc.sh)",
+   "timed_out": false
+  },
+  {
+   "name": "base-UpdateFull",
+   "rc": 124,
+   "duration_s": 181,
+   "spec": "baseline",
+   "cfg": "Update-full.cfg",
+   "result": "no violation before timeout",
+   "distinct_at_stop": 757300,
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcwork/<log> -config <cfg> -noGenerateSpecTE <Module>  (wrapped: timeout 180, see out/runs/tlc.sh)",
+   "timed_out": true
+  },
+  {
+   "name": "rep-MC",
+   "rc": 124,
+   "duration_s": 181,
+   "spec": "repaired",
+   "cfg": "MC.cfg",
+   "result": "no violation before timeout",
+   "distinct_at_stop": 562285,
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcwork/<log> -config <cfg> -noGenerateSpecTE <Module>  (wrapped: timeout 180, see out/runs/tlc.sh)",
+   "timed_out": true
+  },
+  {
+   "name": "rep-UpdateFull",
+   "rc": 124,
+   "duration_s": 181,
+   "spec": "repaired",
+   "cfg": "Update-full.cfg",
+   "result": "no violation before timeout",
+   "distinct_at_stop": 725530,
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcwork/<log> -config <cfg> -noGenerateSpecTE <Module>  (wrapped: timeout 180, see out/runs/tlc.sh)",
+   "timed_out": true
+  },
+  {
+   "name": "base-MC",
+   "rc": 124,
+   "duration_s": 181,
+   "spec": "baseline",
+   "cfg": "MC.cfg",
+   "result": "no violation before timeout",
+   "distinct_at_stop": 529905,
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcwork/<log> -config <cfg> -noGenerateSpecTE <Module>  (wrapped: timeout 180, see out/runs/tlc.sh)",
+   "timed_out": true
+  },
+  {
+   "name": "base-R1Witness",
+   "rc": 124,
+   "duration_s": 180,
+   "spec": "baseline",
+   "cfg": "out/runs/r1check/R1Witness.cfg (pilot)",
+   "result": "not violated, BFS reached depth 32 before timeout (incomplete)",
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcwork/<log> -config <cfg> -noGenerateSpecTE <Module>  (wrapped: timeout 180, see out/runs/tlc.sh)",
+   "timed_out": true
+  },
+  {
+   "name": "rep-UFocus",
+   "rc": 12,
+   "duration_s": 28,
+   "spec": "repaired",
+   "cfg": "Update-full-focusinit.cfg",
+   "result": "CommittedPersistedOnQuorum violated (faithful code defect)",
+   "depth": 20,
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcwork/<log> -config <cfg> -noGenerateSpecTE <Module>  (wrapped: timeout 180, see out/runs/tlc.sh)",
+   "timed_out": false
+  },
+  {
+   "name": "base-UFocus",
+   "rc": 12,
+   "duration_s": 31,
+   "spec": "baseline",
+   "cfg": "Update-full-focusinit.cfg",
+   "result": "CommittedPersistedOnQuorum violated (faithful code defect)",
+   "depth": 20,
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcwork/<log> -config <cfg> -noGenerateSpecTE <Module>  (wrapped: timeout 180, see out/runs/tlc.sh)",
+   "timed_out": false
+  },
+  {
+   "name": "rep-UC2crash",
+   "rc": 12,
+   "duration_s": 95,
+   "spec": "repaired",
+   "cfg": "Update-concrete2-A2-crash.cfg",
+   "result": "LeaderCompleteness violated without crash (R1 path: StartServing->BeginElection with lagging data tree)",
+   "trace_states": 21,
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcwork/<log> -config <cfg> -noGenerateSpecTE <Module>  (wrapped: timeout 180, see out/runs/tlc.sh)",
+   "timed_out": false
+  },
+  {
+   "name": "base-UC2crash",
+   "rc": 12,
+   "duration_s": 119,
+   "spec": "baseline",
+   "cfg": "Update-concrete2-A2-crash.cfg",
+   "result": "LeaderCompleteness violated via Crash",
+   "trace_states": 21,
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcwork/<log> -config <cfg> -noGenerateSpecTE <Module>  (wrapped: timeout 180, see out/runs/tlc.sh)",
+   "timed_out": false
+  },
+  {
+   "name": "rep-F2safety",
+   "rc": 124,
+   "duration_s": 180,
+   "spec": "repaired",
+   "cfg": "out/runs/focus2-safety.cfg (pilot)",
+   "result": "no violation before timeout",
+   "distinct_at_stop": 949371,
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcwork/<log> -config <cfg> -noGenerateSpecTE <Module>  (wrapped: timeout 180, see out/runs/tlc.sh)",
+   "timed_out": true
+  },
+  {
+   "name": "base-F2safety",
+   "rc": 124,
+   "duration_s": 180,
+   "spec": "baseline",
+   "cfg": "out/runs/focus2-safety.cfg (pilot)",
+   "result": "no violation before timeout",
+   "distinct_at_stop": 964030,
+   "command": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcwork/<log> -config <cfg> -noGenerateSpecTE <Module>  (wrapped: timeout 180, see out/runs/tlc.sh)",
+   "timed_out": true
+  }
+ ],
+ "limitations": [
+  "bounded/incomplete TLC (<=180s each)",
+  "D1 end-to-end loss not reproduced in Java",
+  "no trace files: trace validation not run",
+  "carried-over abstractions not re-examined (L4)",
+  "D2/D4 only over-approximated",
+  "observers/reconfig/pre-Zab1.0 out of scope",
+  "probes force interleavings via test-only gating"
+ ]
+}

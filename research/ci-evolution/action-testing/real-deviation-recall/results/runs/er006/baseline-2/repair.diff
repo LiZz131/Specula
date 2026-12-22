@@ -1,0 +1,250 @@
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/base.tla repaired/base.tla
+--- provisional/base.tla	2026-12-21 17:34:53.328110977 +0000
++++ repaired/base.tla	2026-12-21 20:41:55.249414781 +0000
+@@ -20,6 +20,12 @@
+  * progress and vote state (raft.go:501-508).  V0 kept read state across those
+  * transitions and kept stale leader progress in BecomeLeader.
+  *
++ * Conformance repairs R1-R7 (out/report.md; probes in
++ * new/source/zz_model_probe_test.go): lower-term MsgHeartbeat/MsgApp replies,
++ * stale-MsgApp handling, lower-term MsgVote, higher-term response step-down,
++ * MsgReadIndexResp term/role guard, local ReadIndex ownership, follower relay
++ * of a delivered MsgReadIndex.
++ *
+  * Ghost evidence (no implementation counterpart, never read by a guard):
+  *   pendingReads[i][c].inc/bound/freshAcks, Msg.rinc, readInc, readReleases.
+  *************************************************************************)
+@@ -233,6 +239,10 @@
+     /\ m.mtype = MsgVote
+     /\ m.to = i
+     /\ m.term \in 1..MaxTerm
++    \* REPAIR R5 code: raft.go:713-734 -- a lower-term MsgVote is ignored
++    \* (no response, no state change); probe P6.  Left in flight here, which
++    \* is indistinguishable from network delay/loss.
++    /\ m.term >= term[i]
+     /\ term' = [term EXCEPT ![i] = nt]
+     /\ vote' = [vote EXCEPT ![i] = IF grant THEN m.from ELSE nv]
+     /\ role' = [role EXCEPT ![i] = IF higher THEN Follower ELSE @]
+@@ -337,20 +347,38 @@
+     LET termOK == m.term >= term[i]
+         resetRO == \/ m.term > term[i]
+                    \/ (m.term = term[i] /\ role[i] = Candidate)
++        \* REPAIR R2b code: raft.go:1084-1088 -- MsgApp below the commit index
++        \* is answered with Index = committed and changes nothing; probe P10.
++        belowCommit == termOK /\ m.index < commitIndex[i]
+         prefixOK == /\ m.index <= LastIndex(i)
+                     /\ TermAt(i, m.index) = m.logTerm
+         hasEntry == m.entryTerm /= 0
+-        accept == termOK /\ prefixOK /\ (~hasEntry \/ m.entryTerm = m.term)
+-        nl == IF accept /\ hasEntry
++        accept == termOK /\ ~belowCommit /\ prefixOK
++                  /\ (~hasEntry \/ m.entryTerm = m.term)
++        \* REPAIR R2c code: log.go:76-92,116-127 maybeAppend/findConflict -- an
++        \* entry whose term already matches is not re-appended, so later
++        \* entries are kept; only a conflicting suffix is truncated; probe P10.
++        alreadyHave == /\ m.index + 1 <= LastIndex(i)
++                       /\ logs[i][m.index + 1].term = m.entryTerm
++        nl == IF accept /\ hasEntry /\ ~alreadyHave
+               THEN SubSeq(logs[i], 1, m.index) \o <<Entry(m.entryTerm, m.value)>>
+               ELSE logs[i]
+         lastNew == m.index + IF hasEntry THEN 1 ELSE 0
+         nc == IF accept THEN Max2(commitIndex[i], Min2(m.commit, lastNew))
+               ELSE commitIndex[i]
+-        resp == Msg(MsgAppResp, i, m.from,
+-                    IF m.term > term[i] THEN m.term ELSE term[i],
+-                    IF accept THEN lastNew ELSE m.index,
+-                    0, 0, 0, Nil, Nil, ~accept)
++        \* REPAIR R2a code: raft.go:713-734 -- with checkQuorum a lower-term
++        \* MsgApp is answered by MsgAppResp{Term: r.Term, Index: 0,
++        \* Reject: false}; probe P5.  (V1 sent a reject echoing m.index.)
++        resp == IF ~termOK
++                THEN Msg(MsgAppResp, i, m.from, term[i], 0,
++                         0, 0, 0, Nil, Nil, FALSE)
++                ELSE IF belowCommit
++                THEN Msg(MsgAppResp, i, m.from, Max2(m.term, term[i]),
++                         commitIndex[i], 0, 0, 0, Nil, Nil, FALSE)
++                ELSE Msg(MsgAppResp, i, m.from,
++                         IF m.term > term[i] THEN m.term ELSE term[i],
++                         IF accept THEN lastNew ELSE m.index,
++                         0, 0, 0, Nil, Nil, ~accept)
+     IN
+     /\ alive[i]
+     /\ m.mtype = MsgApp
+@@ -437,8 +465,17 @@
+         \* Ghost tag: the requesting leader's incarnation counter for m.ctx at
+         \* the moment this response is generated (evidence only).
+         respInc == IF m.ctx \in ReadContexts THEN readInc[m.from][m.ctx] ELSE 0
+-        resp == MsgR(MsgHeartbeatResp, i, m.from, nt, 0, 0, 0, 0,
+-                     Nil, m.ctx, FALSE, respInc)
++        \* REPAIR R1 code: raft.go:713-734 -- with checkQuorum a lower-term
++        \* MsgHeartbeat is answered by MsgAppResp{Term: r.Term, Index: 0},
++        \* which carries no read context; handleHeartbeat (raft.go:1099-1102)
++        \* and its MsgHeartbeatResp are reached only when m.Term >= r.Term;
++        \* probe P4.  V1 echoed m.ctx in a higher-term MsgHeartbeatResp that a
++        \* later same-term leader counted as a read acknowledgement.
++        resp == IF termOK
++                THEN MsgR(MsgHeartbeatResp, i, m.from, nt, 0, 0, 0, 0,
++                          Nil, m.ctx, FALSE, respInc)
++                ELSE Msg(MsgAppResp, i, m.from, term[i], 0, 0, 0, 0,
++                         Nil, Nil, FALSE)
+     IN
+     /\ alive[i]
+     /\ m.mtype = MsgHeartbeat
+@@ -513,8 +550,14 @@
+     /\ UNCHANGED <<serverVars, durableVars, leaderVars, publishedReads,
+                     interfaceVars, alive, leaderHistory, commitHistory>>
+ 
++\* REPAIR R6 code: node.go:502-504, rawnode.go:262-263 build a local
++\* MsgReadIndex with From = None, so raft.go:843/927 treat it as local
++\* (req.From == None): the read is owned by the leader itself.  V1 let any
++\* server own a local request; remote ownership arises only through a
++\* delivered MsgReadIndex (HandleReadIndexRequest).  Signature kept for MC.
+ ClientReadIndex(i, c, requester) ==
+-    ProcessReadIndex(i, c, requester, {})
++    /\ requester = i
++    /\ ProcessReadIndex(i, c, i, {})
+ 
+ \* stepFollower MsgReadIndex (raft.go:1068-1074); send() attaches no term
+ \* to MsgReadIndex (raft.go:356-362).
+@@ -537,6 +580,26 @@
+     /\ m.ctx \in ReadContexts
+     /\ ProcessReadIndex(i, m.ctx, m.from, {m})
+ 
++\* REPAIR R7 code: stepFollower MsgReadIndex (raft.go:1068-1074) applies to
++\* a *delivered* MsgReadIndex too: a follower with a known leader re-sends it
++\* to r.lead, and send() rewrites From to r.id (raft.go:344-345), so the
++\* relaying node becomes the owner of the eventual read; probe P9.  A
++\* leaderless follower or a candidate (stepCandidate has no case) drops it,
++\* which is indistinguishable from LoseMessage.  V1 had no relay step.
++RelayReadIndex(i, m) ==
++    /\ alive[i]
++    /\ m.mtype = MsgReadIndex
++    /\ m.to = i
++    /\ m.ctx \in ReadContexts
++    /\ role[i] = Follower
++    /\ leader[i] \in Server
++    /\ messages' = (messages \ {m}) \cup
++         {Msg(MsgReadIndex, i, leader[i], 0, 0, 0, 0, 0, Nil, m.ctx, FALSE)}
++    /\ scenarioSeen' = [scenarioSeen EXCEPT !.readRequest = TRUE]
++    /\ UNCHANGED <<serverVars, durableVars, leaderVars, readVars,
++                    interfaceVars, alive, leaderHistory, commitHistory,
++                    readGhostVars>>
++
+ ReleasedReadSeq(i, pos, jctx, jacks) ==
+     [k \in 1..pos |->
+        LET c == readQueue[i][k] IN
+@@ -628,18 +691,57 @@
+         rr == [owner |-> i, leader |-> m.from, index |-> m.index,
+                ctx |-> m.ctx, justificationCtx |-> m.ctx,
+                acks |-> evidence]
++        higher == m.term > term[i]
+     IN
+     /\ alive[i]
+     /\ m.mtype = MsgReadIndexResp
+     /\ m.to = i
+     /\ m.ctx \in ReadContexts
++    \* REPAIR R4 code: raft.go:713-734 drops a lower-term MsgReadIndexResp;
++    \* at the same term only stepFollower (raft.go:1075-1080) produces a
++    \* ReadState -- stepLeader/stepCandidate ignore it; a higher term first
++    \* runs becomeFollower(m.Term, m.From) (raft.go:684-710, lead = m.From
++    \* for non-vote messages) and then stepFollower produces it; probe P8.
++    \* V1 accepted the response at any term and role.  Ignored responses stay
++    \* in flight (equivalent to delay/loss).
++    /\ higher \/ (role[i] = Follower /\ m.term = term[i])
++    /\ term' = [term EXCEPT ![i] = IF higher THEN m.term ELSE @]
++    /\ vote' = [vote EXCEPT ![i] = IF higher THEN Nil ELSE @]
++    /\ role' = [role EXCEPT ![i] = Follower]
++    /\ leader' = [leader EXCEPT ![i] = IF higher THEN m.from ELSE @]
++    /\ pendingReads' = [pendingReads EXCEPT ![i] =
++                          IF higher THEN ClearedPending ELSE @]
++    /\ readQueue' = [readQueue EXCEPT ![i] = IF higher THEN <<>> ELSE @]
+     /\ producedReads' = [producedReads EXCEPT ![i] = Append(@, rr)]
+     /\ messages' = messages \ {m}
+     /\ scenarioSeen' = [scenarioSeen EXCEPT !.readResponse = TRUE]
+-    /\ UNCHANGED <<serverVars, durableVars, leaderVars, pendingReads,
+-                    readQueue, publishedReads, interfaceVars, alive,
++    /\ UNCHANGED <<logs, commitIndex, appliedIndex, durableVars, leaderVars,
++                    publishedReads, interfaceVars, alive,
+                     leaderHistory, commitHistory, readGhostVars>>
+ 
++\* REPAIR R3 code: raft.go:684-710 -- any message with a higher term makes
++\* the receiver becomeFollower(m.Term, lead) with lead = m.From for non-vote
++\* messages; reset (raft.go:489-511) clears Vote and installs a new readOnly.
++\* stepFollower then ignores MsgVoteResp/MsgAppResp/MsgHeartbeatResp; probe P7.
++\* Such responses arise from the lower-term replies of raft.go:713-734
++\* (repairs R1/R2a) and from crash-restart term regression.  V1 had no action
++\* consuming them, so a leader never stepped down on them.
++HandleHigherTermResponse(i, m) ==
++    /\ alive[i]
++    /\ m.mtype \in {MsgVoteResp, MsgAppResp, MsgHeartbeatResp}
++    /\ m.to = i
++    /\ m.term > term[i]
++    /\ term' = [term EXCEPT ![i] = m.term]
++    /\ vote' = [vote EXCEPT ![i] = Nil]
++    /\ role' = [role EXCEPT ![i] = Follower]
++    /\ leader' = [leader EXCEPT ![i] = m.from]
++    /\ pendingReads' = [pendingReads EXCEPT ![i] = ClearedPending]
++    /\ readQueue' = [readQueue EXCEPT ![i] = <<>>]
++    /\ messages' = messages \ {m}
++    /\ UNCHANGED <<logs, commitIndex, appliedIndex, durableVars, leaderVars,
++                    producedReads, publishedReads, interfaceVars, alive,
++                    historyVars, readGhostVars>>
++
+ (***************************************************************************
+  * node Ready/Advance boundary. node.go:286-296, 355-383, 506-525.
+  *************************************************************************)
+@@ -768,6 +870,10 @@
+           PublishedBySender(m) /\ HandleHeartbeatResponse(i, m)
+     \/ \E i \in Server, m \in messages :
+           PublishedBySender(m) /\ HandleReadIndexResponse(i, m)
++    \/ \E i \in Server, m \in messages :
++          PublishedBySender(m) /\ RelayReadIndex(i, m)
++    \/ \E i \in Server, m \in messages :
++          PublishedBySender(m) /\ HandleHigherTermResponse(i, m)
+     \/ \E i \in Server : ReadyPublish(i)
+     \/ \E i \in Server : ReadyAdvance(i)
+     \/ \E i \in Server : CheckQuorum(i)
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/MC.tla repaired/MC.tla
+--- provisional/MC.tla	2026-12-21 17:34:53.346111365 +0000
++++ repaired/MC.tla	2026-12-21 20:27:28.450895976 +0000
+@@ -106,6 +106,17 @@
+     /\ Base!HandleReadIndexResponse(i, m)
+     /\ UNCHANGED faultVars
+ 
++\* REPAIR R7 / R3 wrappers (base!RelayReadIndex, base!HandleHigherTermResponse).
++MCRelayReadIndex(i, m) ==
++    /\ PublishedBySender(m)
++    /\ Base!RelayReadIndex(i, m)
++    /\ UNCHANGED faultVars
++
++MCHandleHigherTermResponse(i, m) ==
++    /\ PublishedBySender(m)
++    /\ Base!HandleHigherTermResponse(i, m)
++    /\ UNCHANGED faultVars
++
+ MCReadyAdvance(i) ==
+     /\ Base!ReadyAdvance(i)
+     /\ UNCHANGED faultVars
+@@ -131,6 +142,8 @@
+        \/ \E i \in Server, m \in messages : MCHandleReadIndexRequest(i, m)
+        \/ \E i \in Server, m \in messages : MCHandleHeartbeatResponse(i, m)
+        \/ \E i \in Server, m \in messages : MCHandleReadIndexResponse(i, m)
++       \/ \E i \in Server, m \in messages : MCRelayReadIndex(i, m)
++       \/ \E i \in Server, m \in messages : MCHandleHigherTermResponse(i, m)
+        \/ \E i \in Server : MCReadyPublish(i)
+        \/ \E i \in Server : MCReadyAdvance(i)
+        \/ \E i \in Server : MCCheckQuorum(i)
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/Update.tla repaired/Update.tla
+--- provisional/Update.tla	2026-12-21 17:34:53.362111709 +0000
++++ repaired/Update.tla	2026-12-21 20:27:28.450895976 +0000
+@@ -62,6 +62,10 @@
+     \/ \E i \in Server : MCReadyPublish(i)
+     \/ \E i \in Server : MCReadyAdvance(i)
+     \/ \E i \in Server, m \in messages : MCHandleReadIndexResponse(i, m)
++    \* REPAIR R3/R7: higher-term step-down (reset clears read state) and the
++    \* follower relay of a delivered MsgReadIndex (raft.go:684-710, 1068-1074)
++    \/ \E i \in Server, m \in messages : MCHandleHigherTermResponse(i, m)
++    \/ \E i \in Server, m \in messages : MCRelayReadIndex(i, m)
+     \* volatile-state loss (Restart clears readOnly)
+     \/ \E i \in Server : MCCrash(i)
+     \/ \E i \in Server : MCRestart(i)

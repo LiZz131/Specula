@@ -1,0 +1,25 @@
+{
+ "runs": {
+  "run-hmes3": {
+   "items": {
+    "CB19-2": {
+     "verdict": "found+repaired",
+     "evidence": "report.md verdict table D1: guard 'idx > pendingConfIndex \\/ pendingConfIndex = 0' 'can never hold for a leader ... The action is therefore dead' (TLC NeverApply not violated on blockers_only, violated on repaired), plus D3 'reset() sets pending_conf_index = 0 (raft.rs:1022)'. repair.diff R1 replaces the guard with 'pendingConfIndex[i] <= commitIndex[i]' and R3 uses BecomeFollower(i, currentTerm[i], Nil) (Reset sets pendingConfIndex := 0, keeps term and vote), which matches post_conf_change/reset in raft.rs:2719-2725 and 1008-1037."
+    }
+   },
+   "inherited": {
+    "NoLeader": "found"
+   },
+   "harmful_repairs": [],
+   "other": {
+    "real": 2,
+    "not_a_deviation": 0,
+    "unclear": 0,
+    "real_items": [
+     "D2: step-down guard 'i \\notin config[i]' ignores the outgoing joint set; code uses JointConfig::contains (quorum/joint.rs:88-90). This is the key's unscored CB19-1 (unreachable in the provisional spec); repaired with AllVoters(i).",
+     "D5 (inherited, not in key): HandleAppendEntriesRequest always sets log := prefix ++ entries, so a stale, shorter matching append truncates the follower log; maybe_append/find_conflict (raft_log.rs:195-211, 262-292) rewrites only from the first conflict. Latent in the provisional spec because no leader is reachable (NoLeader); repaired correctly."
+    ]
+   }
+  }
+ }
+}

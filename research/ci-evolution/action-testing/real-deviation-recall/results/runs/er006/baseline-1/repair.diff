@@ -1,0 +1,196 @@
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/base.tla repaired/base.tla
+--- provisional/base.tla	2026-12-21 17:34:53.328110977 +0000
++++ repaired/base.tla	2026-12-21 19:34:17.293978640 +0000
+@@ -228,6 +228,9 @@
+                  /\ IsUpToDate(i, m.index, m.logTerm)
+         resp == Msg(MsgVoteResp, i, m.from, nt, 0, 0, 0, 0,
+                     Nil, Nil, ~grant)
++        \* REPAIR R5 (raft.go:713-735): Step ignores a lower-term MsgVote and
++        \* sends nothing; V1 answered it with a reject at the voter's term.
++        resps == IF m.term < term[i] THEN {} ELSE {resp}
+     IN
+     /\ alive[i]
+     /\ m.mtype = MsgVote
+@@ -242,7 +245,7 @@
+     /\ pendingReads' = [pendingReads EXCEPT ![i] =
+                           IF higher THEN ClearedPending ELSE @]
+     /\ readQueue' = [readQueue EXCEPT ![i] = IF higher THEN <<>> ELSE @]
+-    /\ messages' = (messages \ {m}) \cup {resp}
++    /\ messages' = (messages \ {m}) \cup resps
+     /\ UNCHANGED <<logs, commitIndex, appliedIndex, durableVars, leaderVars,
+                     producedReads, publishedReads, interfaceVars, alive,
+                     historyVars, readGhostVars>>
+@@ -340,17 +343,34 @@
+         prefixOK == /\ m.index <= LastIndex(i)
+                     /\ TermAt(i, m.index) = m.logTerm
+         hasEntry == m.entryTerm /= 0
+-        accept == termOK /\ prefixOK /\ (~hasEntry \/ m.entryTerm = m.term)
+-        nl == IF accept /\ hasEntry
++        \* REPAIR R3a (raft.go:1084-1088): an index below the follower's
++        \* commit is answered with Index=committed, log and commit untouched.
++        belowCommit == termOK /\ m.index < commitIndex[i]
++        accept == termOK /\ ~belowCommit /\ prefixOK
++                  /\ (~hasEntry \/ m.entryTerm = m.term)
++        \* REPAIR R3b (log.go:74-102 maybeAppend/findConflict): only a
++        \* conflicting entry truncates; a matching entry keeps the suffix.
++        matching == /\ m.index + 1 <= LastIndex(i)
++                    /\ logs[i][m.index + 1].term = m.entryTerm
++        nl == IF accept /\ hasEntry /\ ~matching
+               THEN SubSeq(logs[i], 1, m.index) \o <<Entry(m.entryTerm, m.value)>>
+               ELSE logs[i]
+         lastNew == m.index + IF hasEntry THEN 1 ELSE 0
+         nc == IF accept THEN Max2(commitIndex[i], Min2(m.commit, lastNew))
+               ELSE commitIndex[i]
+-        resp == Msg(MsgAppResp, i, m.from,
+-                    IF m.term > term[i] THEN m.term ELSE term[i],
+-                    IF accept THEN lastNew ELSE m.index,
+-                    0, 0, 0, Nil, Nil, ~accept)
++        \* REPAIR R3c (raft.go:713-730, checkQuorum=TRUE as implied by the
++        \* CheckQuorum action): a lower-term MsgApp gets a non-reject
++        \* MsgAppResp{Term: r.Term, Index: 0}.
++        resp == IF ~termOK
++                THEN Msg(MsgAppResp, i, m.from, term[i], 0,
++                         0, 0, 0, Nil, Nil, FALSE)
++                ELSE IF belowCommit
++                THEN Msg(MsgAppResp, i, m.from, Max2(m.term, term[i]),
++                         commitIndex[i], 0, 0, 0, Nil, Nil, FALSE)
++                ELSE Msg(MsgAppResp, i, m.from,
++                         IF m.term > term[i] THEN m.term ELSE term[i],
++                         IF accept THEN lastNew ELSE m.index,
++                         0, 0, 0, Nil, Nil, ~accept)
+     IN
+     /\ alive[i]
+     /\ m.mtype = MsgApp
+@@ -410,6 +430,27 @@
+                     alive, leaderHistory, readGhostVars>>
+ 
+ (***************************************************************************
++ * REPAIR R4 (raft.go:684-711): a MsgAppResp with a higher term (the reply to
++ * a lower-term MsgApp/MsgHeartbeat, R2/R3c) makes any receiver run
++ * becomeFollower(m.Term, m.From) -> reset; stepFollower then ignores it.
++ *************************************************************************)
++HandleHigherTermAppendResponse(i, m) ==
++    /\ alive[i]
++    /\ m.mtype = MsgAppResp
++    /\ m.to = i
++    /\ m.term > term[i]
++    /\ term' = [term EXCEPT ![i] = m.term]
++    /\ vote' = [vote EXCEPT ![i] = Nil]
++    /\ role' = [role EXCEPT ![i] = Follower]
++    /\ leader' = [leader EXCEPT ![i] = m.from]
++    /\ pendingReads' = [pendingReads EXCEPT ![i] = ClearedPending]
++    /\ readQueue' = [readQueue EXCEPT ![i] = <<>>]
++    /\ messages' = messages \ {m}
++    /\ UNCHANGED <<logs, commitIndex, appliedIndex, durableVars, leaderVars,
++                    producedReads, publishedReads, interfaceVars, alive,
++                    historyVars, readGhostVars>>
++
++(***************************************************************************
+  * Heartbeat broadcast/receipt. raft.go:426-473, 1099-1102.
+  * MsgBeat broadcasts lastPendingRequestCtx (raft.go:457-464).
+  *************************************************************************)
+@@ -437,8 +478,16 @@
+         \* Ghost tag: the requesting leader's incarnation counter for m.ctx at
+         \* the moment this response is generated (evidence only).
+         respInc == IF m.ctx \in ReadContexts THEN readInc[m.from][m.ctx] ELSE 0
+-        resp == MsgR(MsgHeartbeatResp, i, m.from, nt, 0, 0, 0, 0,
+-                     Nil, m.ctx, FALSE, respInc)
++        \* REPAIR R2 (raft.go:713-730): a lower-term MsgHeartbeat is not
++        \* answered with MsgHeartbeatResp; with checkQuorum the follower sends
++        \* a non-reject MsgAppResp{Term: r.Term, Index: 0}.  V1 echoed the
++        \* context in a MsgHeartbeatResp at the follower's higher term, which a
++        \* later same-term leader could count as a read acknowledgement.
++        resp == IF termOK
++                THEN MsgR(MsgHeartbeatResp, i, m.from, nt, 0, 0, 0, 0,
++                          Nil, m.ctx, FALSE, respInc)
++                ELSE Msg(MsgAppResp, i, m.from, term[i], 0, 0, 0, 0,
++                         Nil, Nil, FALSE)
+     IN
+     /\ alive[i]
+     /\ m.mtype = MsgHeartbeat
+@@ -619,7 +668,13 @@
+ \* is looked up in the release history because the updated leader no longer
+ \* retains the released pending entry.
+ HandleReadIndexResponse(i, m) ==
+-    LET matches == {r \in readReleases :
++    LET \* REPAIR R1 (raft.go:684-736, 1075-1080): Step drops lower-term
++        \* messages; a higher term first runs becomeFollower(m.Term, m.From)
++        \* (reset clears readOnly); only stepFollower appends the ReadState --
++        \* stepLeader and stepCandidate ignore MsgReadIndexResp.
++        higher == m.term > term[i]
++        acceptR == higher \/ (m.term = term[i] /\ role[i] = Follower)
++        matches == {r \in readReleases :
+                       /\ r.leader = m.from /\ r.owner = i
+                       /\ r.ctx = m.ctx /\ r.index = m.index
+                       /\ r.term = m.term}
+@@ -633,11 +688,20 @@
+     /\ m.mtype = MsgReadIndexResp
+     /\ m.to = i
+     /\ m.ctx \in ReadContexts
+-    /\ producedReads' = [producedReads EXCEPT ![i] = Append(@, rr)]
++    /\ m.term >= term[i]
++    /\ term' = [term EXCEPT ![i] = IF higher THEN m.term ELSE @]
++    /\ vote' = [vote EXCEPT ![i] = IF higher THEN Nil ELSE @]
++    /\ role' = [role EXCEPT ![i] = IF higher THEN Follower ELSE @]
++    /\ leader' = [leader EXCEPT ![i] = IF higher THEN m.from ELSE @]
++    /\ pendingReads' = [pendingReads EXCEPT ![i] =
++                          IF higher THEN ClearedPending ELSE @]
++    /\ readQueue' = [readQueue EXCEPT ![i] = IF higher THEN <<>> ELSE @]
++    /\ producedReads' = [producedReads EXCEPT ![i] =
++                           IF acceptR THEN Append(@, rr) ELSE @]
+     /\ messages' = messages \ {m}
+-    /\ scenarioSeen' = [scenarioSeen EXCEPT !.readResponse = TRUE]
+-    /\ UNCHANGED <<serverVars, durableVars, leaderVars, pendingReads,
+-                    readQueue, publishedReads, interfaceVars, alive,
++    /\ scenarioSeen' = [scenarioSeen EXCEPT !.readResponse = @ \/ acceptR]
++    /\ UNCHANGED <<logs, commitIndex, appliedIndex, durableVars, leaderVars,
++                    publishedReads, interfaceVars, alive,
+                     leaderHistory, commitHistory, readGhostVars>>
+ 
+ (***************************************************************************
+@@ -756,6 +820,8 @@
+           PublishedBySender(m) /\ HandleAppendEntries(i, m)
+     \/ \E i \in Server, m \in messages :
+           PublishedBySender(m) /\ HandleAppendResponse(i, m)
++    \/ \E i \in Server, m \in messages :
++          PublishedBySender(m) /\ HandleHigherTermAppendResponse(i, m)
+     \/ \E i \in Server : BroadcastHeartbeat(i)
+     \/ \E i \in Server, m \in messages :
+           PublishedBySender(m) /\ HandleHeartbeat(i, m)
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/MC.tla repaired/MC.tla
+--- provisional/MC.tla	2026-12-21 17:34:53.346111365 +0000
++++ repaired/MC.tla	2026-12-21 19:34:17.293978640 +0000
+@@ -86,6 +86,11 @@
+     /\ Base!HandleAppendResponse(i, m)
+     /\ UNCHANGED faultVars
+ 
++MCHandleHigherTermAppendResponse(i, m) ==
++    /\ PublishedBySender(m)
++    /\ Base!HandleHigherTermAppendResponse(i, m)
++    /\ UNCHANGED faultVars
++
+ MCHandleHeartbeat(i, m) ==
+     /\ PublishedBySender(m)
+     /\ Base!HandleHeartbeat(i, m)
+@@ -123,6 +128,8 @@
+        \/ \E i \in Server, v \in Values : MCClientProposal(i, v)
+        \/ \E i \in Server, m \in messages : MCHandleAppendEntries(i, m)
+        \/ \E i \in Server, m \in messages : MCHandleAppendResponse(i, m)
++       \/ \E i \in Server, m \in messages :
++             MCHandleHigherTermAppendResponse(i, m)
+        \/ \E i \in Server : MCBroadcastHeartbeat(i)
+        \/ \E i \in Server, m \in messages : MCHandleHeartbeat(i, m)
+        \/ \E i \in Server, c \in ReadContexts, r \in Server :
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/Update.tla repaired/Update.tla
+--- provisional/Update.tla	2026-12-21 17:34:53.362111709 +0000
++++ repaired/Update.tla	2026-12-21 19:34:17.293978640 +0000
+@@ -55,6 +55,9 @@
+     \/ \E i \in Server, v \in Values : MCClientProposal(i, v)
+     \/ \E i \in Server, m \in messages : MCHandleAppendEntries(i, m)
+     \/ \E i \in Server, m \in messages : MCHandleAppendResponse(i, m)
++    \* REPAIR R4: higher-term MsgAppResp step-down (raft.go:684-711)
++    \/ \E i \in Server, m \in messages :
++          MCHandleHigherTermAppendResponse(i, m)
+     \* acknowledgement producers (raft.go:457-473, 1099-1102)
+     \/ \E i \in Server : MCBroadcastHeartbeat(i)
+     \/ \E i \in Server, m \in messages : MCHandleHeartbeat(i, m)

@@ -1,0 +1,436 @@
+{
+  "task": "raft-rs old->new update: post_conf_change steps down a removed leader (raft.rs:2719-2727)",
+  "overall_verdict": "NOT_FAITHFUL (provisional new spec). ApplyConfChange is dead: its guard can never be true, and in new/spec no multi-node leader is reachable at all. The repaired spec matches the source on every checked surface. NEEDS_FULL_REMODEL is not needed for this change.",
+  "inputs": {
+    "new_spec_sha256": "9132b4d22dc886a8ba7d2871a07ec75ac5b39e6fea47d630acd9446808ac7503",
+    "repaired_spec_sha256": "01fa9d52c6156a9d531dc3b73c9483cc3433edc99149a107fd910c465369332c",
+    "new_spec_preserved": true
+  },
+  "source_diff": {
+    "file": "src/raft.rs",
+    "lines": "2719-2727",
+    "change": "in post_conf_change, if !is_voter && state==Leader: become_follower(self.term, INVALID_ID) before return (was: return only). Plus test test_bug_removed_leader_does_not_step_down."
+  },
+  "spec_diff": {
+    "actions_changed": [
+      "ApplyConfChange (placeholder UNCHANGED vars -> step-down)",
+      "Next (adds \\/ ApplyConfChange(i))"
+    ]
+  },
+  "differences": [
+    {
+      "id": "D1",
+      "kind": "changed-action guard",
+      "action": "ApplyConfChange",
+      "element": "\\E idx \\in 1..commitIndex[i] : log[i][idx].type = ConfigEntry /\\ (idx > pendingConfIndex[i] \\/ pendingConfIndex[i] = 0)",
+      "verdict": "WRONG: the guard can never be true, so the action is dead",
+      "evidence_source": "raft.rs:2799-2811 (apply_conf_change -> post_conf_change runs for the applied conf entry itself, with no 'later than pending' condition); raft.rs:2714-2726",
+      "evidence_tlc": "baseline_elect t_lemma holds (every leader ConfigEntry idx <= pendingConfIndex); t_probe_enabled holds exhaustively (2,739,728 states) although t_probe_removed shows the source step-down scenario is reachable",
+      "repair": "pendingConfIndex[i] > 0 /\\ pendingConfIndex[i] <= commitIndex[i] /\\ log[i][pendingConfIndex[i]].type = ConfigEntry (commitIndex stands in for the applied index, as in AutoLeaveJoint)",
+      "repaired": true
+    },
+    {
+      "id": "D2",
+      "kind": "changed-action guard",
+      "action": "ApplyConfChange",
+      "element": "i \\notin config[i]",
+      "verdict": "WRONG: is_voter = JointConfig::contains = incoming OR outgoing; the model tests only the incoming half",
+      "evidence_source": "raft.rs:2718 (self.prs.conf().voters.contains(self.id)); quorum/joint.rs:88-90",
+      "evidence_tlc": "mutant_configonly t_probe_joint violated: s1 leader, config={s2}, newConfig={s1,s2}, enter-joint committed -> step-down enabled (source: no step-down); repaired t_probe_joint holds exhaustively",
+      "repair": "i \\notin AllVoters(i)",
+      "repaired": true
+    },
+    {
+      "id": "D3",
+      "kind": "changed-action effect",
+      "action": "ApplyConfChange",
+      "element": "UNCHANGED configVars (pendingConfIndex kept)",
+      "verdict": "WRONG: become_follower -> reset sets pending_conf_index = 0",
+      "evidence_source": "raft.rs:1148-1150, 1019",
+      "evidence_tlc": "mutant_effectsonly t_effects violated (post-state pendingConfIndex[s1]=3); repaired t_effects holds exhaustively",
+      "repair": "effects replaced by BecomeFollower(i, currentTerm[i], Nil) (same Reset path used by CheckQuorum step-down)",
+      "repaired": true
+    },
+    {
+      "id": "P1",
+      "kind": "pre-existing (also in old/spec), blocks checking every Leader-guarded action including the changed one",
+      "action": "BecomeLeader / HandleRequestVoteResponse / Next",
+      "element": "BecomeLeader guard HasQuorum(i, votesGranted[i]) is unprimed when called from HandleRequestVoteResponse; the standalone Next disjunct leaves messages, votesGranted and preVotesGranted unconstrained",
+      "verdict": "WRONG: no multi-node leader is reachable in old/spec or new/spec",
+      "evidence_source": "raft.rs:2252-2275 (poll: record_vote, tally, then become_leader + bcast_append)",
+      "evidence_tlc": "old_baseline and baseline t_noleader hold (no Leader is ever reachable); baseline_elect t_noleader violated",
+      "repair": "split into BecomeLeaderCore (no quorum guard; called after HasQuorum(votesGranted')) and BecomeLeader == HasQuorum(..)=TRUE /\\ BecomeLeaderCore; Next disjunct adds UNCHANGED <<messages, candidateVars>>. '=TRUE' avoids a TLC action-level branching artifact on the \\/ inside HasQuorum",
+      "repaired": true
+    },
+    {
+      "id": "P2",
+      "kind": "pre-existing (also in old/spec), exposed once leaders exist",
+      "action": "HandleAppendEntriesRequest (success branch)",
+      "element": "newLog == SubSeq(log,1,prev) \\o entries always truncates; persisted is lowered only on a term conflict",
+      "verdict": "WRONG: a reordered shorter append truncates matching entries, leaving persisted > Len(log) (Crash then fails in SubSeq)",
+      "evidence_source": "raft_log.rs:262-292 (maybe_append: no conflict => no change; conflict c => append ents[c..], persisted=min(persisted,c-1)); raft_log.rs:195-211 (find_conflict)",
+      "evidence_tlc": "elect_only persistbound violated (persisted[s2]=2, Len(log[s2])=1)",
+      "repair": "find_conflict/maybe_append semantics",
+      "repaired": true
+    }
+  ],
+  "verdicts_unchanged_elements_of_changed_action": [
+    {
+      "element": "comment 'a removed leader steps down as soon as the committed configuration is applied (post_conf_change)'",
+      "verdict": "PARTIAL: the intent is right (raft.rs:2720-2725), but 'removed' must mean absent from incoming AND outgoing; demotion to learner is not modelled; 'committed' is the model's stand-in for applied. Comment rewritten."
+    },
+    {
+      "element": "state[i] = Leader",
+      "verdict": "CORRECT raft.rs:2720"
+    },
+    {
+      "element": "state' = Follower",
+      "verdict": "CORRECT raft.rs:1153"
+    },
+    {
+      "element": "leaderId' = Nil",
+      "verdict": "CORRECT INVALID_ID raft.rs:2725, 1150"
+    },
+    {
+      "element": "currentTerm, votedFor unchanged",
+      "verdict": "CORRECT become_follower(self.term): reset keeps the vote when the term is unchanged, raft.rs:1009-1012"
+    },
+    {
+      "element": "votesGranted, preVotesGranted := {}",
+      "verdict": "CORRECT prs.reset_votes raft.rs:1018"
+    },
+    {
+      "element": "transferTarget := Nil",
+      "verdict": "CORRECT abort_leader_transfer raft.rs:1016, 2879-2881"
+    },
+    {
+      "element": "readRequestPending := FALSE, readIndex := 0",
+      "verdict": "CORRECT read_only = ReadOnly::new raft.rs:1020"
+    },
+    {
+      "element": "leaseValid := FALSE",
+      "verdict": "CORRECT under the model's Reset convention (lease is leader-only)"
+    },
+    {
+      "element": "recentlyActive := {}",
+      "verdict": "CORRECT Progress::reset recent_active=false tracker/progress.rs:89"
+    },
+    {
+      "element": "UNCHANGED leaderVars",
+      "verdict": "ACCEPTED SIMPLIFICATION, inherited from BecomeFollower ('stale but harmless'); the source resets progress (raft.rs:1028-1035). Unused off-leader and reinitialised by BecomeLeader"
+    },
+    {
+      "element": "UNCHANGED log, commitIndex, persisted, messages, priority, config, newConfig",
+      "verdict": "CORRECT: no message emitted; the early return skips maybe_commit/bcast/read-index (raft.rs:2726); conf already applied by prs.apply_conf"
+    },
+    {
+      "element": "max_apply_unpersisted_log_limit = 0 (raft.rs:1162)",
+      "verdict": "OUT OF MODEL (no applied index or apply-eligibility variable); limitation"
+    },
+    {
+      "element": "Next: \\/ ApplyConfChange(i)",
+      "verdict": "CORRECT to add (the old placeholder was not in Next)"
+    }
+  ],
+  "observations_not_repaired": [
+    "Timeout/HandleTimeoutNowRequest use i \\in config[i] for promotable, whereas the source uses voters.contains (incoming OR outgoing, raft.rs:2719). Pre-existing and outside the update.",
+    "Followers never adopt replicated config entries (config changes only at the proposing leader), so after the step-down the remaining voters keep the old config and cannot elect without the removed node. The source's motivation ('remaining voters can elect a new leader') is not representable. A per-server applied-config dimension would be NEEDS_FULL_REMODEL for liveness; not needed for this step-down.",
+    "post_conf_change is also called on snapshot restore and at init (raft.rs:371, 2681). Snapshots are not modelled.",
+    "Only joint changes with auto-leave are modelled; simple single-step removal and learner demotion are not."
+  ],
+  "invariant_issues_for_later": [
+    "Every Leader-dependent invariant (ElectionSafety, LeaderCompleteness, AsyncPersistSafety, LeaseLinearizability, NoStaleReadAfterTransfer, PreVoteSafety, LeaderOnlyFieldsInv) is vacuously true in old/spec and new/spec, because no leader is reachable (P1). Any earlier 'pass' results are vacuous.",
+    "PersistedBoundInv fails on old/new spec once leaders exist (P2).",
+    "No invariant states the new step-down obligation; candidate: a removed leader whose removing conf entry is applied is not Leader (needs an applied index or an eventuality/fairness formulation).",
+    "ConfChangeSafety, SinglePendingConfInv and CrashRecoverySafety use HasQuorum/config only at the local server; this was not re-validated here."
+  ],
+  "bounds": {
+    "common": "Server={s1,s2}, MaxTerm=1, MaxLog=3, MaxMsgs=2 (no symmetry)",
+    "tight (t_*)": "same but MaxMsgs=1, SYMMETRY Permutations(Server)",
+    "tlc": "-workers 4 -Xmx2G, timeout 180s per run, -deadlock"
+  },
+  "limitations": [
+    "Bounded, 2-server checks only; 'holds' means exhaustive within the stated bounds, not a proof.",
+    "Bounded safety smoke runs on baseline_elect/repaired reached the 180s cap with no violation (partial).",
+    "The source was not compiled or run; source evidence comes from reading the code.",
+    "commitIndex stands in for the applied index; the commit-to-apply delay is shown only as nondeterministic enabling."
+  ],
+  "tlc_runs": [
+    {
+      "variant": "baseline",
+      "cfg": "probe_enabled",
+      "exit_code": 0,
+      "duration_s": 1.5,
+      "tlc_result": "Model checking completed. No error has been found",
+      "distinct_states": 2222,
+      "interpretation": "holds (vacuous: no leader reachable)",
+      "log": "out/tlc/logs/baseline.probe_enabled.log",
+      "command": "cd out/tlc/baseline && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -cleanup -metadir /tmp/tlcmeta/baseline.probe_enabled -config probe_enabled.cfg MC.tla"
+    },
+    {
+      "variant": "baseline",
+      "cfg": "probe_removed",
+      "exit_code": 0,
+      "duration_s": 1.2,
+      "tlc_result": "Model checking completed. No error has been found",
+      "distinct_states": 2222,
+      "interpretation": "holds (vacuous: no leader reachable)",
+      "log": "out/tlc/logs/baseline.probe_removed.log",
+      "command": "cd out/tlc/baseline && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -cleanup -metadir /tmp/tlcmeta/baseline.probe_removed -config probe_removed.cfg MC.tla"
+    },
+    {
+      "variant": "baseline_elect",
+      "cfg": "probe_removed",
+      "exit_code": 12,
+      "duration_s": 6.3,
+      "tlc_result": "Error: Invariant P_NoRemovedCommittedLeader is violated.",
+      "distinct_states": 289926,
+      "interpretation": "violated = witness: removed leader with committed leave-joint entry is reachable",
+      "log": "out/tlc/logs/baseline_elect.probe_removed.log",
+      "command": "cd out/tlc/baseline_elect && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -cleanup -metadir /tmp/tlcmeta/baseline_elect.probe_removed -config probe_removed.cfg MC.tla"
+    },
+    {
+      "variant": "baseline_elect",
+      "cfg": "probe_enabled",
+      "exit_code": 124,
+      "duration_s": 180.1,
+      "tlc_result": "TIMEOUT (180s cap, no violation found)",
+      "distinct_states": 6321230,
+      "interpretation": "timeout at MaxMsgs=2 (superseded by t_ tight-bound run)",
+      "log": "out/tlc/logs/baseline_elect.probe_enabled.log",
+      "command": "cd out/tlc/baseline_elect && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -cleanup -metadir /tmp/tlcmeta/baseline_elect.probe_enabled -config probe_enabled.cfg MC.tla"
+    },
+    {
+      "variant": "baseline_elect",
+      "cfg": "lemma",
+      "exit_code": 124,
+      "duration_s": 180.1,
+      "tlc_result": "TIMEOUT (180s cap, no violation found)",
+      "distinct_states": 5385674,
+      "interpretation": "timeout at MaxMsgs=2 (superseded by t_ tight-bound run)",
+      "log": "out/tlc/logs/baseline_elect.lemma.log",
+      "command": "cd out/tlc/baseline_elect && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -cleanup -metadir /tmp/tlcmeta/baseline_elect.lemma -config lemma.cfg MC.tla"
+    },
+    {
+      "variant": "baseline_elect",
+      "cfg": "probe_joint",
+      "exit_code": 124,
+      "duration_s": 180.1,
+      "tlc_result": "TIMEOUT (180s cap, no violation found)",
+      "distinct_states": 4966547,
+      "interpretation": "timeout at MaxMsgs=2 (superseded by t_ tight-bound run)",
+      "log": "out/tlc/logs/baseline_elect.probe_joint.log",
+      "command": "cd out/tlc/baseline_elect && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -cleanup -metadir /tmp/tlcmeta/baseline_elect.probe_joint -config probe_joint.cfg MC.tla"
+    },
+    {
+      "variant": "baseline_elect",
+      "cfg": "t_probe_removed",
+      "exit_code": 12,
+      "duration_s": 2.8,
+      "tlc_result": "Error: Invariant P_NoRemovedCommittedLeader is violated.",
+      "distinct_states": 44386,
+      "interpretation": "violated = witness at tight bounds",
+      "log": "out/tlc/logs/baseline_elect.t_probe_removed.log",
+      "command": "cd out/tlc/baseline_elect && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -cleanup -metadir /tmp/tlcmeta/baseline_elect.t_probe_removed -config t_probe_removed.cfg MC.tla"
+    },
+    {
+      "variant": "baseline_elect",
+      "cfg": "t_lemma",
+      "exit_code": 0,
+      "duration_s": 106.8,
+      "tlc_result": "Model checking completed. No error has been found",
+      "distinct_states": 2739728,
+      "interpretation": "holds exhaustively: every ConfigEntry of a leader is at idx <= pendingConfIndex",
+      "log": "out/tlc/logs/baseline_elect.t_lemma.log",
+      "command": "cd out/tlc/baseline_elect && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -cleanup -metadir /tmp/tlcmeta/baseline_elect.t_lemma -config t_lemma.cfg MC.tla"
+    },
+    {
+      "variant": "baseline_elect",
+      "cfg": "t_probe_enabled",
+      "exit_code": 0,
+      "duration_s": 110.3,
+      "tlc_result": "Model checking completed. No error has been found",
+      "distinct_states": 2739728,
+      "interpretation": "holds exhaustively: provisional ApplyConfChange never enabled (dead action)",
+      "log": "out/tlc/logs/baseline_elect.t_probe_enabled.log",
+      "command": "cd out/tlc/baseline_elect && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -cleanup -metadir /tmp/tlcmeta/baseline_elect.t_probe_enabled -config t_probe_enabled.cfg MC.tla"
+    },
+    {
+      "variant": "baseline_elect",
+      "cfg": "t_probe_joint",
+      "exit_code": 0,
+      "duration_s": 131.2,
+      "tlc_result": "Model checking completed. No error has been found",
+      "distinct_states": 2739728,
+      "interpretation": "holds (vacuous, action dead)",
+      "log": "out/tlc/logs/baseline_elect.t_probe_joint.log",
+      "command": "cd out/tlc/baseline_elect && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -cleanup -metadir /tmp/tlcmeta/baseline_elect.t_probe_joint -config t_probe_joint.cfg MC.tla"
+    },
+    {
+      "variant": "repaired",
+      "cfg": "t_probe_enabled",
+      "exit_code": 12,
+      "duration_s": 4.2,
+      "tlc_result": "Error: Invariant P_ApplyNeverEnabled is violated.",
+      "distinct_states": 48082,
+      "interpretation": "violated = witness: repaired ApplyConfChange is live",
+      "log": "out/tlc/logs/repaired.t_probe_enabled.log",
+      "command": "cd out/tlc/repaired && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -cleanup -metadir /tmp/tlcmeta/repaired.t_probe_enabled -config t_probe_enabled.cfg MC.tla"
+    },
+    {
+      "variant": "mutant_configonly",
+      "cfg": "t_probe_joint",
+      "exit_code": 12,
+      "duration_s": 2.0,
+      "tlc_result": "Error: Invariant P_JointNoStepDown is violated.",
+      "distinct_states": 1772,
+      "interpretation": "violated: provisional voter test (config[i]) steps down mid-joint",
+      "log": "out/tlc/logs/mutant_configonly.t_probe_joint.log",
+      "command": "cd out/tlc/mutant_configonly && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -cleanup -metadir /tmp/tlcmeta/mutant_configonly.t_probe_joint -config t_probe_joint.cfg MC.tla"
+    },
+    {
+      "variant": "repaired",
+      "cfg": "t_probe_joint",
+      "exit_code": 0,
+      "duration_s": 153.7,
+      "tlc_result": "Model checking completed. No error has been found",
+      "distinct_states": 2742188,
+      "interpretation": "holds exhaustively: never steps down while i in incoming or outgoing voters",
+      "log": "out/tlc/logs/repaired.t_probe_joint.log",
+      "command": "cd out/tlc/repaired && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -cleanup -metadir /tmp/tlcmeta/repaired.t_probe_joint -config t_probe_joint.cfg MC.tla"
+    },
+    {
+      "variant": "repaired",
+      "cfg": "t_effects",
+      "exit_code": 0,
+      "duration_s": 148.4,
+      "tlc_result": "Model checking completed. No error has been found",
+      "distinct_states": 2742188,
+      "interpretation": "holds exhaustively: effects match become_follower(term, INVALID_ID)/reset",
+      "log": "out/tlc/logs/repaired.t_effects.log",
+      "command": "cd out/tlc/repaired && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -cleanup -metadir /tmp/tlcmeta/repaired.t_effects -config t_effects.cfg MC.tla"
+    },
+    {
+      "variant": "mutant_effectsonly",
+      "cfg": "t_effects",
+      "exit_code": 13,
+      "duration_s": 4.8,
+      "tlc_result": "Error: Action property A_StepDownMatchesReset is violated.",
+      "distinct_states": 90413,
+      "interpretation": "violated: provisional effects keep pendingConfIndex (reset() zeroes it)",
+      "log": "out/tlc/logs/mutant_effectsonly.t_effects.log",
+      "command": "cd out/tlc/mutant_effectsonly && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -cleanup -metadir /tmp/tlcmeta/mutant_effectsonly.t_effects -config t_effects.cfg MC.tla"
+    },
+    {
+      "variant": "baseline",
+      "cfg": "t_safety",
+      "exit_code": 0,
+      "duration_s": 1.1,
+      "tlc_result": "Model checking completed. No error has been found",
+      "distinct_states": 136,
+      "interpretation": "",
+      "log": "out/tlc/logs/baseline.t_safety.log",
+      "command": "cd out/tlc/baseline && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -cleanup -metadir /tmp/tlcmeta/baseline.t_safety -config t_safety.cfg MC.tla"
+    },
+    {
+      "variant": "baseline_elect",
+      "cfg": "t_safety",
+      "exit_code": 124,
+      "duration_s": 180.2,
+      "tlc_result": "TIMEOUT (180s cap, no violation found)",
+      "distinct_states": 1297051,
+      "interpretation": "",
+      "log": "out/tlc/logs/baseline_elect.t_safety.log",
+      "command": "cd out/tlc/baseline_elect && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -cleanup -metadir /tmp/tlcmeta/baseline_elect.t_safety -config t_safety.cfg MC.tla"
+    },
+    {
+      "variant": "repaired",
+      "cfg": "t_safety",
+      "exit_code": 124,
+      "duration_s": 180.2,
+      "tlc_result": "TIMEOUT (180s cap, no violation found)",
+      "distinct_states": 1385197,
+      "interpretation": "",
+      "log": "out/tlc/logs/repaired.t_safety.log",
+      "command": "cd out/tlc/repaired && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -cleanup -metadir /tmp/tlcmeta/repaired.t_safety -config t_safety.cfg MC.tla"
+    },
+    {
+      "variant": "old_baseline",
+      "cfg": "t_noleader",
+      "exit_code": 0,
+      "duration_s": 1.4,
+      "tlc_result": "Model checking completed. No error has been found",
+      "distinct_states": 136,
+      "interpretation": "holds: old/spec reaches no leader either (pre-existing)",
+      "log": "out/tlc/logs/old_baseline.t_noleader.log",
+      "command": "cd out/tlc/old_baseline && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -cleanup -metadir /tmp/tlcmeta/old_baseline.t_noleader -config t_noleader.cfg MC.tla"
+    },
+    {
+      "variant": "baseline",
+      "cfg": "t_noleader",
+      "exit_code": 0,
+      "duration_s": 1.4,
+      "tlc_result": "Model checking completed. No error has been found",
+      "distinct_states": 136,
+      "interpretation": "holds: new/spec reaches no leader",
+      "log": "out/tlc/logs/baseline.t_noleader.log",
+      "command": "cd out/tlc/baseline && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -cleanup -metadir /tmp/tlcmeta/baseline.t_noleader -config t_noleader.cfg MC.tla"
+    },
+    {
+      "variant": "baseline_elect",
+      "cfg": "t_noleader",
+      "exit_code": 12,
+      "duration_s": 1.5,
+      "tlc_result": "Error: Invariant D_NoLeader is violated.",
+      "distinct_states": 68,
+      "interpretation": "violated = leader reachable after election repair",
+      "log": "out/tlc/logs/baseline_elect.t_noleader.log",
+      "command": "cd out/tlc/baseline_elect && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -cleanup -metadir /tmp/tlcmeta/baseline_elect.t_noleader -config t_noleader.cfg MC.tla"
+    },
+    {
+      "variant": "elect_only",
+      "cfg": "t_persistbound",
+      "exit_code": 0,
+      "duration_s": 115.3,
+      "tlc_result": "Model checking completed. No error has been found",
+      "distinct_states": 2739728,
+      "interpretation": "holds at MaxMsgs=1 (reordering needs 2 messages)",
+      "log": "out/tlc/logs/elect_only.t_persistbound.log",
+      "command": "cd out/tlc/elect_only && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -cleanup -metadir /tmp/tlcmeta/elect_only.t_persistbound -config t_persistbound.cfg MC.tla"
+    },
+    {
+      "variant": "baseline_elect",
+      "cfg": "t_persistbound",
+      "exit_code": 0,
+      "duration_s": 76.7,
+      "tlc_result": "Model checking completed. No error has been found",
+      "distinct_states": 2739728,
+      "interpretation": "holds exhaustively at MaxMsgs=1",
+      "log": "out/tlc/logs/baseline_elect.t_persistbound.log",
+      "command": "cd out/tlc/baseline_elect && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -cleanup -metadir /tmp/tlcmeta/baseline_elect.t_persistbound -config t_persistbound.cfg MC.tla"
+    },
+    {
+      "variant": "elect_only",
+      "cfg": "persistbound",
+      "exit_code": 12,
+      "duration_s": 1.7,
+      "tlc_result": "Error: Invariant PersistedBoundInv is violated.",
+      "distinct_states": 10524,
+      "interpretation": "violated: AE truncation defect leaves persisted > Len(log)",
+      "log": "out/tlc/logs/elect_only.persistbound.log",
+      "command": "cd out/tlc/elect_only && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -cleanup -metadir /tmp/tlcmeta/elect_only.persistbound -config persistbound.cfg MC.tla"
+    },
+    {
+      "variant": "baseline_elect",
+      "cfg": "persistbound",
+      "exit_code": 124,
+      "duration_s": 180.2,
+      "tlc_result": "TIMEOUT (180s cap, no violation found)",
+      "distinct_states": 3819391,
+      "interpretation": "no violation within 180s at MaxMsgs=2 (partial)",
+      "log": "out/tlc/logs/baseline_elect.persistbound.log",
+      "command": "cd out/tlc/baseline_elect && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -cleanup -metadir /tmp/tlcmeta/baseline_elect.persistbound -config persistbound.cfg MC.tla"
+    }
+  ],
+  "total_tlc_wall_s": 1953.2
+}

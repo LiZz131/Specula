@@ -1,0 +1,404 @@
+{
+ "pilot": "ZooKeeper ZOOKEEPER-3911 learner-sync update: new/spec vs new/source conformance",
+ "verdict": "new/spec is largely faithful to the update (NEWLEADER-time logging, INITIAL startup, ACK-before-durable, packetsNotCommitted clear -> NPE) but has 4 source-backed behavioural differences; 3 repaired (D1,D2,D4), 1 recorded unrepaired (D3).",
+ "differences": [
+  {
+   "id": "D1",
+   "severity": "high (update-introduced interaction)",
+   "actions": [
+    "LearnerAckNewLeader",
+    "FsyncOne",
+    "LeaderReceiveNewLeaderAck",
+    "LeaderQueueUpToDate"
+   ],
+   "summary": "Proposal ACK from the SyncRequestProcessor started by startupWithoutServing can precede the NEWLEADER ACK on the learner->leader stream. LearnerHandler reads it as the NEWLEADER ACK; waitForNewLeaderAck rejects the zxid without counting the learner and returns; the handler still waits for startup and sends UPTODATE; the real NEWLEADER ACK is then dropped by processAck (counter 0). The early proposal ACK is never processed. The model always produced a countable nlack and required s \\in nlAcked for UPTODATE.",
+   "source_evidence": [
+    "Learner.java:748-760 (logRequest of packetsNotCommitted before writePacket(ACK newLeaderZxid))",
+    "FollowerZooKeeperServer.java:76-77 (SyncRequestProcessor -> SendAckRequestProcessor)",
+    "SendAckRequestProcessor.processRequest -> learner.writePacket",
+    "LearnerHandler.java:611-648",
+    "Leader.java:1547-1565 waitForNewLeaderAck zxid mismatch -> return",
+    "Leader.java:988-995 processAck ignores counter-0 zxid"
+   ],
+   "test_evidence": "SpecConformanceProbeTest.proposalAckCanPrecedeNewLeaderAck: writes=[..., SyncThread:0:ACK 100000001, learner-thread:ACK 100000000]; leader-side first packet zxid=0x100000001 (learner thread delayed 1.5s = legal scheduling). proposalAckRaceNoInjection (3000-txn DIFF, no delay): NEWLEADER ACK came first in this run (race not observed naturally).",
+   "repair": "R1: new variable hfirst \\in {none,early,read}; FsyncOne in syncStage nlStarted marks the first ACK 'early' and does not emit it; new action LeaderReceiveEarlyAck (handler consumes it, not counted); LearnerAckNewLeader emits no countable nlack after an early ACK; LeaderQueueUpToDate allows s \\in nlAcked \\/ hfirst='read'; ClearSessionOf/SelectSync reset hfirst.",
+   "model_evidence": [
+    "rep-canary-earlyack",
+    "rep-canary-uncounted"
+   ],
+   "repaired": true
+  },
+  {
+   "id": "D2",
+   "severity": "medium",
+   "actions": [
+    "BeginElection",
+    "LearnerAbort (ExitHist RUNNING branch)"
+   ],
+   "summary": "A RUNNING follower's shutdown fast-forwards the data tree from the log as written so far BEFORE syncProcessor.shutdown flushes the queued requests; the tree (getLastLoggedZxid) can therefore lag the durable log. Model set recovered := queued.",
+   "source_evidence": [
+    "LearnerZooKeeperServer.java:155-174 (super.shutdown() then syncProcessor.shutdown())",
+    "ZooKeeperServer.java:803-855 (fastForwardDataBase in shutdown(false))",
+    "SyncRequestProcessor.shutdown (join then flush)",
+    "leader: PrepRequestProcessor.shutdown -> ProposalRequestProcessor.shutdown -> syncProcessor.shutdown precedes fast-forward"
+   ],
+   "test_evidence": "SpecConformanceProbeTest.runningFollowerShutdownFastForwardsBeforeFlush: diskBefore=0x100000001 treeAfterShutdown=0x100000001 diskAfterShutdown=0x100000002 (flushDelay widened window).",
+   "repair": "R2: ExitHist follower branch: durable,appended := queued; recovered := FastForward(applied, SubSeq(appended,1,k)) for some k in Len(durable)..Len(appended); leader branch unchanged.",
+   "model_evidence": [
+    "rep-canary-runexit (witness depth 21)",
+    "base-canary-runexit (no such state to level ~31)"
+   ],
+   "repaired": true
+  },
+  {
+   "id": "D3",
+   "severity": "low in configured bounds (needs >=2 txns)",
+   "actions": [
+    "LearnerCommitAfterUpToDate",
+    "LearnerAbort",
+    "ReceiveCommit"
+   ],
+   "summary": "(a) FollowerZooKeeperServer.commit matches against pendingTxns (only requests logged in this session); the model uses proposed[Len(committed)+1], which can contain a divergent pre-session log tail, giving a spurious UNMATCHED_COMMIT and missing the real continue path. (b) A real head mismatch calls ServiceUtils.requestSystemExit (System.exit = process death, no shutdown flush); the model maps it to syncStage 'failed' -> LearnerAbort (role exit keeping volatile state). ReceiveCommit mismatch likewise exits in code but is merely disabled in the model.",
+   "source_evidence": [
+    "FollowerZooKeeperServer.java:82-113 (logRequest adds pendingTxns; commit head check -> requestSystemExit)",
+    "ServiceUtils.java:41-43,73 (System.exit)"
+   ],
+   "test_evidence": "none (code reading only)",
+   "repair": "not repaired: needs a pendingTxns variable and a crash-style exit action; recorded for next stage",
+   "repaired": false
+  },
+  {
+   "id": "D4",
+   "severity": "low",
+   "actions": [
+    "TakeSnapshot"
+   ],
+   "summary": "Since the update, request processors (incl. SyncRequestProcessor, which takes background snapshots via shouldSnapshot) run in State.INITIAL; the new guard zkState='running' forbids that snapshot. The tree in INITIAL is the synchronised tree (recovered).",
+   "source_evidence": [
+    "SyncRequestProcessor.run/shouldSnapshot (no state check)",
+    "ZooKeeperServer.takeSnapshot",
+    "ZooKeeperServer.startupWithServerState(INITIAL) sets up processors"
+   ],
+   "test_evidence": "none (code reading only)",
+   "repair": "R3: TakeSnapshot guard zkState \\in {initial,running}, snapshot' := DbPos(s); Update!EnvUpdate rely updated to match (discharge re-checked to depth 18).",
+   "repaired": true
+  }
+ ],
+ "confirmed_model_claims_by_test": [
+  {
+   "claim": "LearnerCommit NPE branch (COMMIT after NEWLEADER with empty packetsNotCommitted)",
+   "test": "commitAfterNewLeaderThrowsNpe",
+   "observed": "java.lang.NullPointerException"
+  },
+  {
+   "claim": "ExitHist INITIAL branch: shutdown no-op, no fast-forward, sync processor keeps running",
+   "test": "exitFromInitialDoesNotFastForward",
+   "observed": "running=false tree=0x0 disk=0x100000001 syncProcessorAlive=true"
+  },
+  {
+   "claim": "LearnerStartupWithoutServing: State INITIAL with processors",
+   "test": "exitFromInitialDoesNotFastForward / proposalAckCanPrecedeNewLeaderAck",
+   "observed": "SyncThread ACK before UPTODATE"
+  }
+ ],
+ "invariant_issues_for_later": [
+  "TypeOK does not type the new variable hfirst (add hfirst \\in [Server -> HandlerFirst]); not edited per stage rules.",
+  "MCTypeOK fixes the `seen` alphabet, so the R1 canary uses a state predicate (NotEarlyAckReached) instead of a seen-mark.",
+  "LeaderBroadcast's 'orphaned log suffix' abstraction (durable := H when the log is longer than the tree) cannot be made faithful without violating PipelinePrefix (durable must be a prefix of proposed): in code the suffix stays in the log and is replayed on restart; after D2/INITIAL exits a leader's tree can lag its log (ZooKeeperServer.loadData reuses the initialized tree).",
+  "EpochHistoryRecoverable and NoSyncException are violated in both baseline and repaired models by real code behaviour (exit after setCurrentEpoch; NPE) - they are defect detectors, not model errors.",
+  "NewLeaderAckDurable is expected to be violated by the real ACK-before-fsync behaviour; not reached within 175 s BFS."
+ ],
+ "java_commands": [
+  {
+   "cmd": "timeout 900 mvn -o -Dmaven.repo.local=/home/ubuntu/work/deps/m2 -Dcheckstyle.skip -Dspotbugs.skip -Drat.skip -Dmaven.javadoc.skip -q -DskipTests install -pl zookeeper-server -am  (cwd new/source)",
+   "duration_s": 1.9,
+   "result": "failed offline (maven-jar-plugin deps missing); switched to test-compile/test"
+  },
+  {
+   "cmd": "timeout 900 mvn -o -Dmaven.repo.local=/home/ubuntu/work/deps/m2 -Dcheckstyle.skip -Dspotbugs.skip -Drat.skip -Dmaven.javadoc.skip -q test-compile -pl zookeeper-server -am  (cwd new/source)",
+   "duration_s": 8.6,
+   "result": "ok"
+  },
+  {
+   "cmd": "timeout 600 mvn -o -Dmaven.repo.local=/home/ubuntu/work/deps/m2 -Dcheckstyle.skip -Dspotbugs.skip -Drat.skip -Dmaven.javadoc.skip -DforkCount=1 -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false -Dtest=SpecConformanceProbeTest test -pl zookeeper-server -am  (cwd new/source)",
+   "duration_s": 13.2,
+   "result": "Tests run: 5, Failures: 0, Errors: 0"
+  }
+ ],
+ "added_test_file": "new/source/zookeeper-server/src/test/java/org/apache/zookeeper/server/quorum/SpecConformanceProbeTest.java",
+ "tlc_command_template": "java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/<label> -config <cfg> [extra] <module>   (outer: timeout 175; cwd = spec dir; wrapper scripts/tlc.sh)",
+ "tlc_runs": [
+  {
+   "label": "base-MC",
+   "dir": "new/spec",
+   "module": "MC",
+   "cfg": "MC.cfg",
+   "extra": "",
+   "duration_s": 175.1,
+   "outcome": "timeout (no violation; 5.9M states generated, BFS level 22) - convergence run not completable in budget",
+   "log": "out/tlc/base-MC.log"
+  },
+  {
+   "label": "base-canary-npe",
+   "dir": "new/spec",
+   "module": "Update",
+   "cfg": "Update-canary-npe.cfg",
+   "extra": "",
+   "duration_s": 137.6,
+   "outcome": "canary NotCommitAfterNewLeaderReached violated = witness (expected)",
+   "log": "out/tlc/base-canary-npe.log"
+  },
+  {
+   "label": "base-smoke16",
+   "dir": "out/baseline-check",
+   "module": "RepairCheck",
+   "cfg": "Repair-smoke.cfg (DepthBound 16)",
+   "extra": "",
+   "duration_s": 32.1,
+   "outcome": "pass; 213497 distinct states",
+   "log": "out/tlc/base-smoke16.log"
+  },
+  {
+   "label": "rep-smoke16",
+   "dir": "out/repaired-spec",
+   "module": "RepairCheck",
+   "cfg": "Repair-smoke.cfg (DepthBound 16)",
+   "extra": "",
+   "duration_s": 34.1,
+   "outcome": "pass; 213497 distinct states",
+   "log": "out/tlc/rep-smoke16.log"
+  },
+  {
+   "label": "rep-canary-earlyack",
+   "dir": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Repair-canary-earlyack.cfg",
+   "extra": "",
+   "duration_s": 42.2,
+   "outcome": "NotEarlyAckReached violated = witness of R1 path (depth 28)",
+   "log": "out/tlc/rep-canary-earlyack.log"
+  },
+  {
+   "label": "rep-canary-uncounted",
+   "dir": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Repair-canary-uncounted.cfg",
+   "extra": "",
+   "duration_s": 90.0,
+   "outcome": "NotUpToDateAfterUncountedAckReached violated = witness: late joiner serves after uncounted NEWLEADER ACK (depth 31)",
+   "log": "out/tlc/rep-canary-uncounted.log"
+  },
+  {
+   "label": "base-smoke18",
+   "dir": "out/baseline-check",
+   "module": "RepairCheck",
+   "cfg": "Repair-smoke.cfg (DepthBound 18)",
+   "extra": "",
+   "duration_s": 64.4,
+   "outcome": "pass; 432914 distinct states",
+   "log": "out/tlc/base-smoke18.log"
+  },
+  {
+   "label": "rep-smoke18",
+   "dir": "out/repaired-spec",
+   "module": "RepairCheck",
+   "cfg": "Repair-smoke.cfg (DepthBound 18)",
+   "extra": "",
+   "duration_s": 67.2,
+   "outcome": "pass; 432914 distinct states",
+   "log": "out/tlc/rep-smoke18.log"
+  },
+  {
+   "label": "base-hunt-npe",
+   "dir": "out/baseline-check",
+   "module": "Update",
+   "cfg": "Update-hunt-npe.cfg",
+   "extra": "",
+   "duration_s": 134.3,
+   "outcome": "NoSyncException violated (faithful reproduction of real NPE defect)",
+   "log": "out/tlc/base-hunt-npe.log"
+  },
+  {
+   "label": "rep-hunt-npe",
+   "dir": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-hunt-npe.cfg",
+   "extra": "",
+   "duration_s": 144.2,
+   "outcome": "NoSyncException violated (unchanged by repairs)",
+   "log": "out/tlc/rep-hunt-npe.log"
+  },
+  {
+   "label": "base-hunt-dur",
+   "dir": "out/baseline-check",
+   "module": "Update",
+   "cfg": "Update-hunt-dur.cfg",
+   "extra": "",
+   "duration_s": 175.1,
+   "outcome": "timeout, no violation found",
+   "log": "out/tlc/base-hunt-dur.log"
+  },
+  {
+   "label": "rep-hunt-dur",
+   "dir": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-hunt-dur.cfg",
+   "extra": "",
+   "duration_s": 175.1,
+   "outcome": "timeout, no violation found",
+   "log": "out/tlc/rep-hunt-dur.log"
+  },
+  {
+   "label": "base-sim",
+   "dir": "out/baseline-check",
+   "module": "Update",
+   "cfg": "Repair-sim.cfg",
+   "extra": "-simulate num=400000 -depth 80 -seed 7",
+   "duration_s": 13.4,
+   "outcome": "NoSyncException violated (known)",
+   "log": "out/tlc/base-sim.log"
+  },
+  {
+   "label": "rep-sim",
+   "dir": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Repair-sim.cfg",
+   "extra": "-simulate num=400000 -depth 80 -seed 7",
+   "duration_s": 13.5,
+   "outcome": "NoSyncException violated (known)",
+   "log": "out/tlc/rep-sim.log"
+  },
+  {
+   "label": "base-sim2",
+   "dir": "out/baseline-check",
+   "module": "Update",
+   "cfg": "Repair-sim2.cfg",
+   "extra": "-simulate num=400000 -depth 80 -seed 7",
+   "duration_s": 175.0,
+   "outcome": "timeout, no violation (~5.2M states, ~7.7k traces)",
+   "log": "out/tlc/base-sim2.log"
+  },
+  {
+   "label": "rep-sim2",
+   "dir": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Repair-sim2.cfg",
+   "extra": "-simulate num=400000 -depth 80 -seed 7",
+   "duration_s": 175.0,
+   "outcome": "timeout, no violation (~4.9M states, ~7.2k traces)",
+   "log": "out/tlc/rep-sim2.log"
+  },
+  {
+   "label": "base-hunt-epoch-nocrash",
+   "dir": "out/baseline-check",
+   "module": "Update",
+   "cfg": "Update-hunt-epoch-nocrash.cfg",
+   "extra": "",
+   "duration_s": 82.9,
+   "outcome": "EpochHistoryRecoverable violated (learner exits after setCurrentEpoch, before history installed)",
+   "log": "out/tlc/base-hunt-epoch-nocrash.log"
+  },
+  {
+   "label": "rep-hunt-epoch-nocrash",
+   "dir": "out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-hunt-epoch-nocrash.cfg",
+   "extra": "",
+   "duration_s": 88.5,
+   "outcome": "EpochHistoryRecoverable violated (same class)",
+   "log": "out/tlc/rep-hunt-epoch-nocrash.log"
+  },
+  {
+   "label": "base/rep-hunt-epoch-runexit*",
+   "dir": "out/*",
+   "module": "RepairCheck",
+   "cfg": "ACTION_CONSTRAINT variants (discarded)",
+   "extra": "",
+   "duration_s": 50.0,
+   "outcome": "INVALID isolation: TLC checks invariants on states cut by ACTION_CONSTRAINT; replaced by IsoSpec; cfgs removed",
+   "log": "out/tlc/base/rep-hunt-epoch-runexit*.log"
+  },
+  {
+   "label": "base-hunt-epoch-runexit2",
+   "dir": "out/baseline-check",
+   "module": "RepairCheck",
+   "cfg": "Repair-hunt-epoch-runexit2.cfg (IsoSpec)",
+   "extra": "",
+   "duration_s": 175.1,
+   "outcome": "timeout, no violation",
+   "log": "out/tlc/base-hunt-epoch-runexit2.log"
+  },
+  {
+   "label": "rep-hunt-epoch-runexit2",
+   "dir": "out/repaired-spec",
+   "module": "RepairCheck",
+   "cfg": "Repair-hunt-epoch-runexit2.cfg (IsoSpec)",
+   "extra": "",
+   "duration_s": 175.1,
+   "outcome": "timeout, no violation",
+   "log": "out/tlc/rep-hunt-epoch-runexit2.log"
+  },
+  {
+   "label": "base-sim-runexit",
+   "dir": "out/baseline-check",
+   "module": "RepairCheck",
+   "cfg": "Repair-sim-runexit.cfg (IsoSpec)",
+   "extra": "-simulate num=60000 -depth 70 -seed 11",
+   "duration_s": 175.0,
+   "outcome": "timeout, no violation",
+   "log": "out/tlc/base-sim-runexit.log"
+  },
+  {
+   "label": "rep-sim-runexit",
+   "dir": "out/repaired-spec",
+   "module": "RepairCheck",
+   "cfg": "Repair-sim-runexit.cfg (IsoSpec)",
+   "extra": "-simulate num=60000 -depth 70 -seed 11",
+   "duration_s": 175.1,
+   "outcome": "timeout, no violation",
+   "log": "out/tlc/rep-sim-runexit.log"
+  },
+  {
+   "label": "rep-canary-runexit",
+   "dir": "out/repaired-spec",
+   "module": "RepairCheck",
+   "cfg": "Repair-canary-runexit.cfg (IsoSpec)",
+   "extra": "",
+   "duration_s": 3.9,
+   "outcome": "NotShortTreeAfterRunningExit violated = witness of R2 path (depth 21)",
+   "log": "out/tlc/rep-canary-runexit.log"
+  },
+  {
+   "label": "base-canary-runexit",
+   "dir": "out/baseline-check",
+   "module": "RepairCheck",
+   "cfg": "Repair-canary-runexit.cfg (IsoSpec)",
+   "extra": "",
+   "duration_s": 175.1,
+   "outcome": "timeout at BFS level 32, no violation: the R2 state is unreachable in baseline up to level ~31",
+   "log": "out/tlc/base-canary-runexit.log"
+  },
+  {
+   "label": "base-discharge18",
+   "dir": "out/baseline-check",
+   "module": "RepairCheck",
+   "cfg": "Repair-discharge.cfg (DepthBound 18)",
+   "extra": "",
+   "duration_s": 46.6,
+   "outcome": "pass (DischargeContext)",
+   "log": "out/tlc/base-discharge18.log"
+  },
+  {
+   "label": "rep-discharge18",
+   "dir": "out/repaired-spec",
+   "module": "RepairCheck",
+   "cfg": "Repair-discharge.cfg (DepthBound 18)",
+   "extra": "",
+   "duration_s": 50.4,
+   "outcome": "pass (DischargeContext, with repaired EnvUpdate)",
+   "log": "out/tlc/rep-discharge18.log"
+  }
+ ],
+ "repaired_spec": "out/repaired-spec (diff vs baseline: out/repaired-spec.diff)",
+ "baseline_preserved": "new/spec unchanged (two TLC trace-explorer files written by a baseline run were deleted)"
+}

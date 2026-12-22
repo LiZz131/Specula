@@ -1,0 +1,171 @@
+{
+ "verdict": "provisional new spec not fully faithful; 2 source-backed repairs, 2 unrepresented code panics recorded",
+ "repaired_spec": "out/repaired-spec (only base.tla changed: TickElect, SendVoteRequest); invariants untouched",
+ "differences": [
+  {
+   "id": "R1",
+   "direction": "model allows step code refuses",
+   "action": "TickElect",
+   "evidence": "new/source/openraft/src/core/raft_core.rs:1988-1995 (old:1895)",
+   "repair": "add guard (MultiVoter(i, effectiveConfig[i]) \\/ ~candidateActive[i])",
+   "repaired": true,
+   "tlc": {
+    "baseline": "ProbeR1 violated, 7 distinct states",
+    "repaired": "no error, 66 distinct states, exhaustive"
+   }
+  },
+  {
+   "id": "R2",
+   "direction": "code takes step model refuses",
+   "action": "DoElect(stays=FALSE) via HandlePreVoteResponse -> SendVoteRequest",
+   "evidence": "engine_impl.rs:262-289,516-554; raft_core.rs:1385-1393,2339-2341; PROBE-2a",
+   "repair": "SendVoteRequest guard candidateActive[i] -> (candidateActive[i] \\/ ~InConfig(i, candidateConfig[i]))",
+   "repaired": true,
+   "tlc": {
+    "baseline_R2_reachable": "violated in 5s",
+    "repaired_R2Send": "witness in 12s",
+    "baseline_R2Send": "no witness within 180s (structurally excluded)"
+   }
+  },
+  {
+   "id": "D3",
+   "direction": "code panics; model continues",
+   "action": "HandlePreVoteResponse",
+   "evidence": "raft_core.rs:2066-2090 (leader-id-only filter); proposer/candidate.rs:105-107 expect; PROBE-1 panicked",
+   "repaired": false,
+   "reason": "implementation defect; not modelled into spec",
+   "tlc": "ProbeD3 reachable (17-state trace, 39s)"
+  },
+  {
+   "id": "D4",
+   "direction": "abstraction gap + code panic",
+   "action": "DoElect/RoleFrom for learner nodes",
+   "evidence": "raft_state/mod.rs:453-467 is_leading uses nodes.contains; PROBE-2b panicked",
+   "repaired": false,
+   "reason": "model lacks learner/removed distinction; panic is code defect"
+  },
+  {
+   "id": "D5",
+   "direction": "model refuses interleaving code allows (state-equivalent)",
+   "action": "HandlePreVoteRequest/HandlePreVoteResponse persistence guards",
+   "evidence": "raft_core.rs:1551-1562,1300-1320,2273-2300",
+   "repaired": false,
+   "reason": "commutation argument; not mechanically proven"
+  },
+  {
+   "id": "D6",
+   "direction": "assumption",
+   "action": "SendPreVoteRequest transport",
+   "evidence": "network/v2/network.rs default pre_vote synthesizes grant; network/vote_trait.rs",
+   "repaired": false
+  },
+  {
+   "id": "D7",
+   "direction": "declared timing over-approximation",
+   "action": "TickPreElect rate limit, enable_elect",
+   "evidence": "raft_core.rs:1975,2010-2024",
+   "repaired": false
+  },
+  {
+   "id": "F1",
+   "direction": "faithful reproduction of code defect",
+   "action": "HandleVoteResponse(establish_leader keeps pre_candidate)+HandlePreVoteResponse",
+   "evidence": "engine_impl.rs:855-881; PROBE-3",
+   "repaired": false,
+   "invariant_note": "Update!PreVoteNeverDemotesLeader (U4) / NoStalePreCandidateAtLeader (U5) expected violated by faithful model"
+  },
+  {
+   "id": "F2",
+   "direction": "faithful",
+   "action": "HandlePreVoteResponse stale same-leader-id grant",
+   "evidence": "PROBE-1b",
+   "repaired": false
+  }
+ ],
+ "faithful_actions": [
+  "DoElect (with R2)",
+  "ElectGuard",
+  "StartElection",
+  "PreElect",
+  "ExternalElect",
+  "ExternalPreElect",
+  "StartTransferElection",
+  "TickPreElect",
+  "SendPreVoteRequest",
+  "FinishPreVoteBroadcast",
+  "HandlePreVoteRequest",
+  "HandleVoteRequest",
+  "HandleVoteResponse",
+  "HandleAppendEntries",
+  "RefreshServerState",
+  "Restart",
+  "Init",
+  "LogLE"
+ ],
+ "runs": [
+  {
+   "cmd": "cd new/source && timeout 1200 cargo test --offline -p openraft --lib engine::tests -- --test-threads=2",
+   "duration_s": 24.3,
+   "result": "45 passed"
+  },
+  {
+   "cmd": "cd scratch/new-source && timeout 900 cargo test --offline -p openraft --lib engine::tests::probe -- --test-threads=2 --nocapture",
+   "duration_s": 10.1,
+   "result": "7 passed (PROBE-1, PROBE-2b panics caught as expected)"
+  },
+  {
+   "cmd": "cd out/tlc/baseline && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config MC.cfg MC.tla",
+   "duration_s": 180,
+   "result": "timeout, no violation, ~1.16M distinct states"
+  },
+  {
+   "cmd": "cd out/tlc/probes/baseline && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config R1.cfg Probe.tla",
+   "duration_s": 1,
+   "result": "ProbeR1 violated"
+  },
+  {
+   "cmd": "cd out/tlc/probes/repaired && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config R1.cfg Probe.tla",
+   "duration_s": 1,
+   "result": "no error (exhaustive)"
+  },
+  {
+   "cmd": "cd out/tlc/probes/baseline && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config D3.cfg Probe.tla",
+   "duration_s": 39,
+   "result": "ProbeD3 violated (reachable)"
+  },
+  {
+   "cmd": "cd out/tlc/probes/baseline && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config R2.cfg Probe.tla",
+   "duration_s": 5,
+   "result": "ProbeR2 violated (reachable)"
+  },
+  {
+   "cmd": "cd out/tlc/probes/baseline && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config R2Send.cfg Probe.tla",
+   "duration_s": 180,
+   "result": "timeout, no witness"
+  },
+  {
+   "cmd": "cd out/tlc/probes/repaired && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config R2Send.cfg Probe.tla",
+   "duration_s": 12,
+   "result": "ProbeR2Send violated (repair makes code behaviour reachable)"
+  },
+  {
+   "cmd": "cd out/tlc/baseline && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config MC-membership.cfg MC.tla",
+   "duration_s": 180,
+   "result": "timeout, no violation"
+  },
+  {
+   "cmd": "cd out/tlc/repaired && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config MC-membership.cfg MC.tla",
+   "duration_s": 180,
+   "result": "timeout, no violation"
+  }
+ ],
+ "limitations": [
+  "no complete model check (180s cap)",
+  "U4/U5 invariant decision pending",
+  "D3/D4 confirmed at engine level only",
+  "learner vs removed not modelled",
+  "D5 argument not mechanized",
+  "no trace validation harness",
+  "follower-side membership changes not modelled"
+ ]
+}

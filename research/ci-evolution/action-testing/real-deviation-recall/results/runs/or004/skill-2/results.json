@@ -1,0 +1,197 @@
+{
+ "pilot": "OpenRaft TransferLeader update: new/spec vs new/source conformance (developmental pilot)",
+ "baseline_spec": "new/spec (unchanged)",
+ "repaired_spec": "out/repaired-spec (only base.tla differs)",
+ "source_delta": [
+  "core/raft_core.rs:1190-1202 RaftMsg::TransferLeader handler",
+  "core/raft_msg/mod.rs TransferLeader variant",
+  "raft/mod.rs:645-703 Raft::transfer_leader API",
+  "utime.rs lease_enabled/disable_lease/touch",
+  "metrics doc/format only",
+  "tests t14_transfer_leader"
+ ],
+ "differences": [
+  {
+   "id": "D1",
+   "action": "base!ReceiveAppend (new action; used by MCFollowerAppend)",
+   "direction": "model misses a state change",
+   "summary": "Follower appending membership entries leaves committedMembershipIndex/committedConfigs unchanged; code's MembershipState::append sets committed := previous effective (or the 2nd-last membership in the batch).",
+   "evidence": [
+    "engine/handler/following_handler/mod.rs:219-243 (append_membership, last two memberships)",
+    "raft_state/membership_state/mod.rs:137-151 (append: self.committed = self.effective.clone())",
+    "engine/handler/following_handler/do_append_entries_test.rs one_membership_entry / three_membership_entries (passed)"
+   ],
+   "status": "repaired",
+   "repair": "ReceiveAppend sets committedMembershipIndex/committedConfigs to the 2nd-last membership entry of the suffix if >=2, else to the previous effective (effectiveIndex[n], configs[n]); removed them from UNCHANGED.",
+   "tlc_witness": "out/witness W_D1: baseline post-state committedMembershipIndex[2]=0 (code: 1); repaired reproduces code"
+  },
+  {
+   "id": "D2",
+   "action": "base!RejectVoteRequest (new action; Trace only, not in MCNext/Next)",
+   "direction": "code allows a step the model refuses",
+   "summary": "Model forbids lease-based rejection when the lease is disabled ('expired at once'); is_expired is strict (now > utime + lease), so a disabled lease is still unexpired at the instant of its last update/touch.",
+   "evidence": [
+    "utime.rs:142-146 is_expired",
+    "utime.rs:135-138 disable_lease (lease=0, last_update kept)",
+    "engine/engine_impl.rs:305-315"
+   ],
+   "status": "repaired",
+   "repair": "Lease disjunct becomes voteCommitted[n] (time abstracted). Behaviourally inert for MC state space (rejection is a stutter, not in MCNext); matters for trace replay.",
+   "tlc_witness": "out/witness W_D2: baseline action disabled, repaired enabled",
+   "severity": "low (timing boundary)"
+  },
+  {
+   "id": "D3",
+   "action": "base!Restart and base!RestartFromRecovered (changed for R4)",
+   "direction": "model misses a state change",
+   "summary": "Restarting as leader never appends the leader blank; become_leader appends a blank when the last log entry is not from this vote's leader id (Leader::new noop_log_id).",
+   "evidence": [
+    "engine/engine_impl.rs:152-170 startup -> update_internal_server_state",
+    "engine/handler/vote_handler/mod.rs:186-239 become_leader (233: last_log_id < noop_log_id)",
+    "proposer/leader.rs:94-106 noop_log_id",
+    "engine/tests/startup_test.rs test_startup_as_leader_without_logs (passed)"
+   ],
+   "status": "repaired",
+   "repair": "needBlank == last entry leader id # (vote term, n); append blank NewEntry(term,n,'blank',cfg,lrn), acceptedIndex+1, add AppendInputEntries; model bound needBlank => li < MaxIndex. Pre-existing in old spec as well.",
+   "tlc_witness": "out/witness W_D3: baseline acceptedIndex[1]=0 and no blank; repaired reproduces code"
+  },
+  {
+   "id": "D4",
+   "action": "base!ElectCore via TransferLeader(to=n) (and StartElection via ExternalCommand::Elect) on a current Leader; affects LeaderAppend guard voteCommitted[n] / entry term voteTerm[n]",
+   "direction": "model continues where code (debug) panics; in release code allows LeaderAppend that model refuses",
+   "summary": "elect() on a Leader keeps Engine.leader with the old committed vote while state.vote becomes a greater non-committed self vote. Debug build: RaftCore panics at engine_impl.rs:765 (leader_handler debug_assert) on the next runtime_loop iteration, after SaveVote/SendVote ran. Release: leader keeps appending with leader.committed_vote (leader_handler/mod.rs:71-81), which the model's LeaderAppend (requires voteCommitted, uses voteTerm) refuses.",
+   "evidence": [
+    "core/raft_core.rs:1194-1199",
+    "core/raft_core.rs:967 runtime_loop leader_handler()",
+    "engine/engine_impl.rs:759-770",
+    "pilot test tests/tests/pilot_transfer transfer_to_current_leader: Err(Panicked), backtrace leader_handler<-runtime_loop"
+   ],
+   "status": "not repaired (open)",
+   "reason": "Implementation defect path whose correct model depends on build profile (debug panic vs release continuation); existing property LeaderVoteNotSuperseded flags entry into this state. Needs a decision before repair."
+  },
+  {
+   "id": "D5",
+   "action": "base!ReceiveVoteResponseOther (new; Trace only)",
+   "direction": "model allows a step RaftCore refuses (only at RaftCore level)",
+   "summary": "Updates last_seen for any non-matching response even with no candidate; RaftCore drops VoteResponse unless does_vote_match(sender_vote) (a candidate with that vote exists). Faithful to Engine::handle_vote_resp, which is the boundary Trace.tla replays.",
+   "evidence": [
+    "core/raft_core.rs:1258-1260, 1524-1549 does_vote_match",
+    "engine/engine_impl.rs:357-367"
+   ],
+   "status": "not repaired",
+   "reason": "Faithful at the Engine boundary where it is used; must not be composed into a RaftCore-level Next without a candidate[n] guard."
+  },
+  {
+   "id": "D6",
+   "action": "MC layer (MCVoteResponse/MCNext)",
+   "direction": "code allows steps the model refuses",
+   "summary": "MC never delivers rejection VoteResponses or HigherVote notifications, so last_seen is never raised by responses (affects next election term). Pre-existing under-approximation.",
+   "evidence": [
+    "engine/engine_impl.rs:357-402",
+    "core/raft_core.rs:1264-1277"
+   ],
+   "status": "not repaired",
+   "reason": "pre-existing MC environment restriction; recorded as limitation"
+  },
+  {
+   "id": "D7",
+   "action": "base!ReceiveAppend / MCFollowerAppend",
+   "direction": "code allows steps the model refuses",
+   "summary": "No conflict truncation; MC requires the follower's whole log to be a prefix of the leader's, so a follower with a divergent suffix (e.g. after a transfer-elected leader) is never repaired by the new leader.",
+   "evidence": [
+    "engine/handler/following_handler/mod.rs:63-140 (first_conflicting_index, truncate_logs, ensure_log_consecutive)"
+   ],
+   "status": "not repaired",
+   "reason": "declared simplification in spec comment, not in model-scope.md; substantial modeling work"
+  },
+  {
+   "id": "D8",
+   "action": "base!TransferLeader (to = n)",
+   "direction": "bound artifact",
+   "summary": "Guard lastSeenTerm[n] < MaxTerm disables the whole handler at the term bound, including disable_lease.",
+   "status": "accepted as model bound"
+  },
+  {
+   "id": "D9",
+   "action": "MC!MCTransfer",
+   "direction": "environment restriction",
+   "summary": "`from` restricted to the receiver's own committed vote; the public API accepts any Vote (an uncommitted candidate vote that matches would also disable lease/elect). Base TransferLeader is general.",
+   "evidence": [
+    "raft/mod.rs:645-703"
+   ],
+   "status": "accepted as environment restriction; limitation"
+  }
+ ],
+ "faithful_verdicts": {
+  "ElectCore/StartElection": "faithful: term=last_seen.term+1, candidate created before update_vote, kept iff contained (is_leading), else become_following (Learner); Leased::update re-enables lease; SaveVote+SendVote; targets = effective voters minus self (engine_impl.rs:223-249, vote_handler 125-182, raft_core 1049-1062). StartElection guard IsVoter = union of tick (not Leader, voter, enable_elect) and ExternalCommand::Elect (voter).",
+  "TransferLeader": "faithful (except D4 post-state, D8 bound): only guard is exact Vote equality (raft_core.rs:1194); disable_lease then elect() for to==self without voter/leader guards; non-target only disables lease. API filter (raft/mod.rs:645-703) only drops messages the handler would ignore (fail => state.vote > from) and still sends on timeout, so no log-flush precondition is correct.",
+  "TransferLeaderIgnored": "faithful: mismatch => no state change.",
+  "PersistVote": "faithful: self VoteResponse for every SaveVote (raft_core 1669-1681) but only own non-committed vote can match does_vote_match; others are no-ops.",
+  "SendVoteRequests": "faithful: dsts captured at elect equal effective voters at immediate command execution.",
+  "ReceiveVoteRequest": "faithful: cand#n, ~c, LogId freshness >=, vote >=, last_seen monotone, update/SaveVote only if strictly greater else touch (keeps disabled lease), become_following role by voter; lease acceptance always possible under time abstraction.",
+  "RejectVoteRequest": "faithful after D2 repair; vote-rejection cannot raise last_seen (total order, last_seen>=vote).",
+  "ReceiveVoteResponse": "faithful: grant iff resp.vote == candidate vote; R3 panic for non-quorum target confirmed (pilot test transfer_to_learner_panics_core, candidate.rs:92); establish resets progress (Leader::new) and re-enables lease.",
+  "DropSelfVoteResponse": "faithful (does_vote_match against candidate).",
+  "ReceiveAppend": "faithful after D1 repair, modulo D7; vote update/touch, accept_io, membership/role recomputed (append_membership -> update_server_state_if_changed).",
+  "ReceiveAppendDirect": "faithful (delegates; data-only suffix).",
+  "LeaderAppend": "faithful for committed-vote leaders; guard voteCommitted/entry term diverge only in D4 state.",
+  "FlushLog": "faithful improvement (durable prefix up to submittedIndex).",
+  "SubmitLog/SendAppendSuccess/AcknowledgeReplication/DropStaleResponse/SaveCommit/ApplyCommitted": "frame-only changes; faithful to the same extent as the old spec.",
+  "Crash": "faithful: volatile sendVoteReq/selfRespPending dropped; in-flight network kept; lease reset deferred to Restart (Leased::new enabled, storage/helper.rs:160).",
+  "Restart/RestartFromRecovered": "R4 containment guard faithful (is_leader = contains && committed self vote); faithful after D3 repair. ~panicked guard is a modeling choice (dead Raft instance)."
+ },
+ "invariant_issues_for_later": [
+  "LeaderVoteNotSuperseded encodes D4 as a safety property while debug builds panic; consider modeling the panic (panicked) and checking NoCorePanic instead, after the build-profile decision.",
+  "NoCorePanic / ElectedLeaderWasVoter / ElectOnlyByVoter are expected to be violated by the real code (TransferLeader to a learner panics; confirmed by pilot test) - they are defect detectors, not model errors.",
+  "Repairs D1/D3 change follower committed membership and restart logs; MembershipOrder/TypeOK still consistent by construction, but no completed exhaustive rerun of Update_* campaigns was done."
+ ],
+ "commands": [
+  {
+   "cmd": "cargo test --offline -p tests --test pilot_transfer -- --test-threads=2 --nocapture (timeout 600)",
+   "dur_s": 4,
+   "result": "3 passed: learner target -> Fatal::Panicked (candidate.rs:92); leader target -> Fatal::Panicked (engine_impl.rs:765, debug); voter target becomes Leader"
+  },
+  {
+   "cmd": "RUST_BACKTRACE=1 cargo test --offline -p tests --test pilot_transfer transfer_to_current_leader -- --test-threads=2 --nocapture (timeout 300)",
+   "dur_s": 5,
+   "result": "panic in Engine::leader_handler from RaftCore::runtime_loop"
+  },
+  {
+   "cmd": "cargo test --offline -p openraft --lib -- --test-threads=2 startup_test do_append_entries_test handle_vote_req_test elect_test handle_vote_resp_test utime (timeout 900)",
+   "dur_s": 8,
+   "result": "20 passed"
+  },
+  {
+   "cmd": "cargo test --offline -p tests --test client_api t14_transfer_leader -- --test-threads=2 (timeout 600)",
+   "dur_s": 1,
+   "result": "1 passed"
+  },
+  {
+   "cmd": "out/witness/run_witness.sh {baseline,repaired} {D1,D2,D3}",
+   "dur_s": 0.7,
+   "result": "baseline: Code_D* not violated (D1/D3 action enabled, different post-state confirmed via Reached; D2 disabled); repaired: all Code_D* violated = reproduces code"
+  },
+  {
+   "cmd": "out/run_mc.sh new/spec MC.cfg (TLC -workers 4 -Xmx2G -deadlock, timeout 175)",
+   "dur_s": 175,
+   "result": "timeout; ~11.9M generated / 2.06M distinct, no violation; INCOMPLETE"
+  },
+  {
+   "cmd": "out/run_mc.sh out/repaired-spec MC.cfg (same)",
+   "dur_s": 175,
+   "result": "timeout; ~11.7M generated / 1.99M distinct, no violation; INCOMPLETE"
+  },
+  {
+   "cmd": "TLC Update.tla -config Update_canary_TransferElectedLeader.cfg (baseline and repaired, -workers 4, timeout 100)",
+   "dur_s": 13,
+   "result": "canary violated in both (transfer-elected leader reachable)"
+  }
+ ],
+ "artifacts_added": [
+  "new/source/tests/tests/pilot_transfer/main.rs (test file only)",
+  "new/source/target/ (cargo build output)",
+  "out/witness/",
+  "out/run_mc.sh",
+  "out/repaired-spec/"
+ ]
+}

@@ -1,0 +1,366 @@
+{
+ "pilot": "ZooKeeper ZOOKEEPER-3911 learner-sync update; developmental pilot",
+ "baseline_preserved": "new/spec (unchanged)",
+ "repaired_spec": "out/repaired-spec",
+ "invariants_edited": false,
+ "differences": [
+  {
+   "id": "D1",
+   "repair": "R1",
+   "update_introduced": true,
+   "actions": [
+    "FsyncOne",
+    "LearnerAckNewLeader",
+    "LeaderQueueUpToDate",
+    "LeaderReceiveNewLeaderAck"
+   ],
+   "direction": "both: model counts NEWLEADER ACK / proposal ACK the code drops; model refuses UPTODATE to an uncounted learner the code sends",
+   "source_evidence": [
+    "Learner.java:752-760",
+    "SendAckRequestProcessor.java:40-56",
+    "LearnerHandler.java:613-648",
+    "Leader.java:1547-1586",
+    "Leader.java:988-995"
+   ],
+   "probe": {
+    "test": "SpecProbeNewLeaderAckOrderTest",
+    "P1": "packets after NEWLEADER [ACK:0x100000001, ACK:0x100000000]",
+    "P2": "counted=false returnedAfterMs=0"
+   },
+   "repair_detail": "new var preNlAck; first non-stale ACK at syncStage=nlStarted with hstage=nl is swallowed; nlack suppressed; LeaderQueueUpToDate guard s \\in nlAcked[l] \\/ preNlAck[s]",
+   "witness": {
+    "repaired": "W1,W1b violated (simulation, ~3s)",
+    "baseline": "W1 not violated (60s simulation; structurally impossible)"
+   }
+  },
+  {
+   "id": "D6",
+   "repair": "R2",
+   "update_introduced": false,
+   "actions": [
+    "ExitHist",
+    "BeginElection",
+    "LearnerAbort"
+   ],
+   "direction": "model refuses code behaviour (follower tree shorter than queue after exit)",
+   "source_evidence": [
+    "LearnerZooKeeperServer.java:155-174",
+    "ZooKeeperServer.java:803-855",
+    "SyncRequestProcessor.java:254-271",
+    "ProposalRequestProcessor.java:94-97"
+   ],
+   "repair_detail": "follower: recovered' = some prefix L of queued with Len(L)>=Len(durable) (applied if not prefix); leader unchanged",
+   "witness": {
+    "repaired": "W2 violated (guided BFS, 2s)",
+    "baseline": "W2 holds, exhaustive guided BFS 1,486,184 states depth 98"
+   }
+  },
+  {
+   "id": "D5",
+   "repair": "R3",
+   "update_introduced": false,
+   "actions": [
+    "LearnerCommitAfterUpToDate",
+    "LearnerAbort"
+   ],
+   "direction": "model flushes/fast-forwards on UNMATCHED_TXN_COMMIT; code exits the JVM",
+   "source_evidence": [
+    "FollowerZooKeeperServer.java:98-113",
+    "ServiceUtils.java:41-74"
+   ],
+   "repair_detail": "mismatch branch applies CrashEffects(s) + records syncError",
+   "witness": {
+    "repaired": "not reached",
+    "baseline": "not reached"
+   }
+  },
+  {
+   "id": "D4",
+   "repair": "R4",
+   "update_introduced": false,
+   "actions": [
+    "LearnerLogPending",
+    "LearnerLogAfterUpToDate",
+    "LearnerCommitAfterUpToDate",
+    "ReceiveProposal",
+    "ReceiveCommit"
+   ],
+   "direction": "both: spurious UNMATCHED / blocked commit when persistent log has entries absent from pendingTxns",
+   "source_evidence": [
+    "FollowerZooKeeperServer.java:80-113",
+    "QuorumPeer.makeFollower (new FZKS per followLeader)"
+   ],
+   "repair_detail": "new var pend (per-session pendingTxns) appended at every logRequest, consumed by fzk.commit",
+   "witness": {
+    "repaired": "W4 not reached (150s guided sim)",
+    "baseline": "W4 not reached (150s guided sim)"
+   }
+  },
+  {
+   "id": "D2",
+   "repair": "R5",
+   "update_introduced": true,
+   "actions": [
+    "FsyncOne",
+    "BeginElectionCore",
+    "Crash"
+   ],
+   "direction": "model allows ACK delivery the code refuses (zombie processor after INITIAL exit)",
+   "source_evidence": [
+    "ZooKeeperServer.java:784-786",
+    "LearnerZooKeeperServer.java:156",
+    "Learner.java:850-866",
+    "SendAckRequestProcessor.java:40-56"
+   ],
+   "repair_detail": "new var staleLen; fsync of positions <= staleLen emits no ACK",
+   "witness": {
+    "repaired": "W5 violated (5s)"
+   }
+  },
+  {
+   "id": "D8",
+   "repair": "R6",
+   "update_introduced": false,
+   "actions": [
+    "SelectSync"
+   ],
+   "direction": "model tree = leader history after TRUNC; code reloads tree from disk",
+   "source_evidence": [
+    "ZKDatabase.java:599-611",
+    "FileTxnSnapLog.java:502-524"
+   ],
+   "repair_detail": "TRUNC recovered' = truncated durable",
+   "witness": {
+    "repaired": "W6 not reached (90s sim)"
+   }
+  },
+  {
+   "id": "D9",
+   "repair": "R7",
+   "update_introduced": true,
+   "actions": [
+    "TakeSnapshot",
+    "Update!EnvUpdate"
+   ],
+   "direction": "model refuses background snapshot in State.INITIAL",
+   "source_evidence": [
+    "SyncRequestProcessor.java run loop (shouldSnapshot)",
+    "ZooKeeperServer.java:518-531"
+   ],
+   "repair_detail": "guard zkState in {initial,running}; snapshot' = DbPos(s); EnvUpdate rely updated",
+   "witness": {
+    "repaired": "W7 violated (guided BFS depth 33)",
+    "baseline": "not violated through depth 38 (170s)"
+   }
+  },
+  {
+   "id": "D3",
+   "repair": null,
+   "update_introduced": false,
+   "actions": [
+    "LearnerLogPending",
+    "LearnerLogAfterUpToDate",
+    "ReceiveProposal"
+   ],
+   "direction": "model refuses re-ACK of a re-logged duplicate entry (LogAppend idempotence)",
+   "source_evidence": [
+    "FileTxnLog.java:270-300",
+    "SyncRequestProcessor.run",
+    "FollowerZooKeeperServer.java:82-89"
+   ],
+   "repair_detail": "unrepaired: needs duplicate-entry modelling; deferred"
+  }
+ ],
+ "faithful_code_defects": [
+  {
+   "action": "LearnerCommit",
+   "note": "NPE on empty packetsNotCommitted (Learner.java:645-646) is a reproduced code defect"
+  },
+  {
+   "action": "ExitHist",
+   "note": "shutdown no-op from INITIAL (canShutdown) reproduced"
+  },
+  {
+   "action": "LearnerAckNewLeader",
+   "note": "ACK sent before fsync despite update comment; reproduced"
+  }
+ ],
+ "invariant_issues_for_later": [
+  "PipelinePrefix snapshot clause weakened to running",
+  "SyncCompletionJustified requires running",
+  "TypeOK lacks preNlAck/pend/staleLen",
+  "NoSyncException/NewLeaderAckDurable expected to fail on faithful model (code defects)"
+ ],
+ "java": {
+  "probe": {
+   "command": "timeout 600 mvn -o -Dmaven.repo.local=/home/ubuntu/work/deps/m2 -Dcheckstyle.skip -Dspotbugs.skip -Drat.skip -Dowasp.skip -pl zookeeper-server -am test -Dtest=SpecProbeNewLeaderAckOrderTest -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=false -DforkCount=1 -DreuseForks=false",
+   "result": "2/2 pass",
+   "seconds": 11
+  },
+  "regression": {
+   "command": "same with -Dtest='Zab1_0Test,DIFFSyncConsistencyTest'",
+   "result": "13/13 pass",
+   "seconds": 31
+  },
+  "test_compile": {
+   "command": "timeout 900 mvn -o ... -pl zookeeper-server -am test-compile -DskipTests",
+   "result": "success",
+   "seconds": 6.9
+  },
+  "install_attempt": {
+   "result": "failed offline: maven-archiver/plexus-archiver not in deps (packaging not needed)"
+  }
+ },
+ "tlc": {
+  "command_template": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -config <cfg> [-simulate -depth N -seed S] <module>",
+  "durations": {
+   "base-MC": [
+    {
+     "rc": 124,
+     "seconds": 180.063190506
+    }
+   ],
+   "rep-MC": [
+    {
+     "rc": 124,
+     "seconds": 180.062025424
+    }
+   ],
+   "rep-w1b": [
+    {
+     "rc": 12,
+     "seconds": 2.714548125
+    }
+   ],
+   "rep-w1": [
+    {
+     "rc": 12,
+     "seconds": 2.828498509
+    }
+   ],
+   "rep-w2": [
+    {
+     "rc": 124,
+     "seconds": 90.048255351
+    }
+   ],
+   "rep-w5": [
+    {
+     "rc": 12,
+     "seconds": 5.07831725
+    }
+   ],
+   "rep-w6": [
+    {
+     "rc": 124,
+     "seconds": 90.055816538
+    }
+   ],
+   "rep-w7": [
+    {
+     "rc": 124,
+     "seconds": 90.040962278
+    }
+   ],
+   "rep-w4": [
+    {
+     "rc": 124,
+     "seconds": 90.053407048
+    }
+   ],
+   "rep-w0": [
+    {
+     "rc": 151,
+     "seconds": 0.235490368
+    },
+    {
+     "rc": 13,
+     "seconds": 0.830048894
+    }
+   ],
+   "rep-w2bfs": [
+    {
+     "rc": 124,
+     "seconds": 170.056513347
+    },
+    {
+     "rc": 0,
+     "seconds": 1.902269045
+    },
+    {
+     "rc": 13,
+     "seconds": 1.696369104
+    }
+   ],
+   "base-w2bfs": [
+    {
+     "rc": 0,
+     "seconds": 144.907151844
+    }
+   ],
+   "rep-w7bfs": [
+    {
+     "rc": 13,
+     "seconds": 50.134539533
+    }
+   ],
+   "base-w1": [
+    {
+     "rc": 124,
+     "seconds": 60.034803348
+    }
+   ],
+   "base-w7bfs": [
+    {
+     "rc": 124,
+     "seconds": 170.052436394
+    }
+   ],
+   "base-w4g": [
+    {
+     "rc": 124,
+     "seconds": 150.042560614
+    }
+   ],
+   "rep-w4g": [
+    {
+     "rc": 124,
+     "seconds": 150.043785878
+    }
+   ],
+   "rep-Update-focused": [
+    {
+     "rc": 124,
+     "seconds": 170.048282311
+    }
+   ],
+   "base-Update-focused": [
+    {
+     "rc": 124,
+     "seconds": 170.053212671
+    }
+   ],
+   "base-discharge-sim": [
+    {
+     "rc": 124,
+     "seconds": 90.037868737
+    }
+   ],
+   "rep-discharge-sim": [
+    {
+     "rc": 124,
+     "seconds": 90.048618905
+    }
+   ]
+  },
+  "notes": "rc 124 = 180s (or configured) timeout with no violation; rc 12/13 = canary invariant/action-property violated (witness); base-*=baseline copy, rep-*=repaired"
+ },
+ "limitations": [
+  "R3/R4/R6 not witnessed by TLC",
+  "D3 unrepaired",
+  "no full model-checking campaign (depth ~21-23)",
+  "atomic takeSnapshot+setCurrentEpoch, session tracker in INITIAL, zombie snapshots, TRUNC flush-on-close not modelled",
+  "Trace.tla not run (no traces supplied)",
+  "probe P1 forces race with injected delay"
+ ]
+}

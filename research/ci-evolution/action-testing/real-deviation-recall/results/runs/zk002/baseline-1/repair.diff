@@ -1,0 +1,147 @@
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/base.tla repaired/base.tla
+--- provisional/base.tla	2026-12-21 05:30:29.000000000 +0000
++++ repaired/base.tla	2026-12-21 18:01:25.400513372 +0000
+@@ -228,9 +228,10 @@
+ (* records of older epochs that its data tree never applied are skipped.     *)
+ FastForwardFloor(s) == IF role[s] = "leading" THEN currentEpoch[s]
+                        ELSE LastEpoch(applied[s])
+-FastForwardReplay(s) ==
+-    SelectSeq(queued[s], LAMBDA e : e \notin Range(applied[s])
+-                                    /\ e.epoch >= FastForwardFloor(s))
++FastForwardReplayOf(s, h) ==
++    SelectSeq(h, LAMBDA e : e \notin Range(applied[s])
++                            /\ e.epoch >= FastForwardFloor(s))
++FastForwardReplay(s) == FastForwardReplayOf(s, queued[s])
+ 
+ (* QP:1468-1495 a FOLLOWING/LEADING session ends: follower.shutdown() /      *)
+ (* leader.shutdown() then updateServerState -> setPeerState(LOOKING), which   *)
+@@ -238,9 +239,18 @@
+ (* Shutdown effects (LZK:155-173, ZKS:803-851):                              *)
+ (*  - canShutdown() (ZKS:784) holds only for RUNNING/ERROR.  Then processors   *)
+ (*    are drained (SRP:252-268 shutdown flushes) and zkDb.fastForwardDataBase *)
+-(*    replays the log into the data tree (ZKS:845).  ABSTRACTION: the model   *)
+-(*    performs the flush before the fast-forward; LZK shuts the sync processor *)
+-(*    down after ZKS.shutdown, see analysis-report "Abstractions".            *)
++(*    replays the log into the data tree (ZKS:845).                         *)
++(*    REPAIR R2 (replaces the baseline "flush before fast-forward"           *)
++(*    abstraction): the order differs by role.  Leader: ZKS:828              *)
++(*    firstProcessor.shutdown cascades to ProposalRequestProcessor ->         *)
++(*    SyncRequestProcessor.shutdown (flush) BEFORE ZKS:845 fast-forward, so   *)
++(*    every queued record is replayed.  Follower: LZK:162 super.shutdown()    *)
++(*    (fast-forward, ZKS:845) runs BEFORE LZK:168 syncProcessor.shutdown()    *)
++(*    (SRP:254-260 drains + flushes), and FileTxnIterator reads the log files, *)
++(*    so the data tree gains only records already flushed to the file: at   *)
++(*    least the fsynced prefix, at most the appended (buffered) prefix.      *)
++(*    The flush still makes the whole queue durable afterwards.  This is     *)
++(*    pre-existing code behavior (unchanged by the update).                  *)
+ (*  - In INITIAL (updated learner between NEWLEADER and UPTODATE) or before    *)
+ (*    startup, shutdown is skipped: no fast-forward (the data tree keeps its   *)
+ (*    pre-sync position) and a started SyncRequestProcessor is leaked: it     *)
+@@ -252,7 +262,11 @@
+     /\ IF zkState[s] = "RUNNING"
+        THEN /\ durable' = [durable EXCEPT ![s] = queued[s]]
+             /\ appended' = [appended EXCEPT ![s] = queued[s]]
+-            /\ applied' = [applied EXCEPT ![s] = @ \o FastForwardReplay(s)]
++            /\ IF role[s] = "following"
++               THEN \E n \in Len(durable[s])..Len(appended[s]) :
++                      applied' = [applied EXCEPT ![s] =
++                                    @ \o FastForwardReplayOf(s, SubSeq(appended[s], 1, n))]
++               ELSE applied' = [applied EXCEPT ![s] = @ \o FastForwardReplay(s)]
+        ELSE UNCHANGED <<durable, appended, applied>>
+     /\ role' = [role EXCEPT ![s] = "looking"]
+     /\ phase' = [phase EXCEPT ![s] = "election"]
+@@ -552,10 +566,9 @@
+                     nlAckSent, nlAcks, usedTxn, zkState, syncStarted, pending>>
+     /\ NoRollback
+ 
+-(* L:643-669 COMMIT during synchronization: applied in memory while         *)
+-(* writeToTxnLog is FALSE (SNAP/TRUNC before NEWLEADER), else recorded in    *)
+-(* packetsCommitted.                                                         *)
+-ReceiveSyncCommit(m) ==
++\* FIFO/legitimacy conditions shared by both COMMIT readers (unchanged from
++\* the baseline ReceiveSyncCommit guards).
++SyncCommitDeliverable(m) ==
+     LET s == m.to
+         l == m.from
+         e == EntryFor(m.id, m.epoch) IN
+@@ -566,6 +579,40 @@
+     /\ \A k \in 1..Len(committed[l]) :
+           (committed[l][k] = e) =>
+               \A j \in 1..(k - 1) : CommitKnown(s, committed[l][j])
++
++(* REPAIR R1 (source-backed, update-induced).                                *)
++(* L:643-646: case COMMIT: pif = packetsNotCommitted.peekFirst();            *)
++(*            if (pif.hdr.getZxid() == qp.getZxid() && ...)                  *)
++(* The updated NEWLEADER handler (L:752-757) clears packetsNotCommitted, so  *)
++(* a COMMIT read after the NEWLEADER ACK and before UPTODATE for a proposal  *)
++(* received before NEWLEADER (e.g. an outstanding proposal sent by          *)
++(* LH startForwarding to a learner joining a RUNNING leader) finds the       *)
++(* buffer empty and throws NullPointerException.  F:130-136 catches it,      *)
++(* closes the socket, and QP:1468-1495 shuts the follower down and returns   *)
++(* to LOOKING: exactly the BeginElection transition (the INITIAL-state       *)
++(* server is not shut down, LZK:155-159).  Witnessed on new/source by        *)
++(* NewLeaderWindowConformanceTest#testCommitBetweenNewLeaderAndUpToDate       *)
++(* (NPE at Learner.java:646); old/source completes the sync.                 *)
++(* This reproduces an implementation defect; it is not a protocol fix.      *)
++SyncCommitWithoutPending(m) ==
++    /\ SyncCommitDeliverable(m)
++    /\ syncBuf[m.to] = <<>>
++    /\ BeginElection(m.to)
++
++(* L:643-669 COMMIT during synchronization: applied in memory while         *)
++(* writeToTxnLog is FALSE (SNAP/TRUNC before NEWLEADER), else recorded in    *)
++(* packetsCommitted.                                                         *)
++ReceiveSyncCommit(m) ==
++    LET s == m.to
++        l == m.from
++        e == EntryFor(m.id, m.epoch) IN
++    /\ m \in messages /\ m.kind = "commit"
++    /\ SyncLoopOpen(s) /\ syncSource[s] = l
++    /\ SyncCommitDeliverable(m)
++    \* REPAIR R1: L:644-646 dereferences packetsNotCommitted.peekFirst()
++    \* before branching, so a COMMIT is processed normally only when that
++    \* buffer is non-empty (the empty case is SyncCommitWithoutPending).
++    /\ syncBuf[s] /= <<>>
+     /\ IF syncMode[s] \in {"SNAP", "TRUNC"} /\ ~syncJustified[s]
+        THEN /\ syncBuf[s] /= <<>> /\ Head(syncBuf[s]) = e
+             /\ applied' = [applied EXCEPT ![s] = Append(@, e)]
+@@ -1009,6 +1056,7 @@
+     \/ \E s \in Server : SyncSnap(s)
+     \/ \E m \in messages : ReceiveSyncProposal(m)
+     \/ \E m \in messages : ReceiveSyncCommit(m)
++    \/ \E m \in messages : SyncCommitWithoutPending(m)
+     \/ \E s \in Server : PersistCurrentEpoch(s)
+     \/ \E s \in Server : ClearSyncMode(s)
+     \/ \E s \in Server : StartupWithoutServing(s)
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/MC.tla repaired/MC.tla
+--- provisional/MC.tla	2026-12-21 05:30:29.000000000 +0000
++++ repaired/MC.tla	2026-12-21 17:42:33.136887835 +0000
+@@ -38,6 +38,8 @@
+ MCSyncSnap(s) == SyncSnap(s) /\ UNCHANGED counters
+ MCReceiveSyncProposal(m) == ReceiveSyncProposal(m) /\ UNCHANGED counters
+ MCReceiveSyncCommit(m) == ReceiveSyncCommit(m) /\ UNCHANGED counters
++\* REPAIR R1 (see base!SyncCommitWithoutPending)
++MCSyncCommitWithoutPending(m) == SyncCommitWithoutPending(m) /\ UNCHANGED counters
+ MCPersistCurrentEpoch(s) == PersistCurrentEpoch(s) /\ UNCHANGED counters
+ MCClearSyncMode(s) == ClearSyncMode(s) /\ UNCHANGED counters
+ MCStartupWithoutServing(s) == StartupWithoutServing(s) /\ UNCHANGED counters
+@@ -92,6 +94,7 @@
+     \/ \E s \in Server : MCSyncSnap(s)
+     \/ \E m \in messages : MCReceiveSyncProposal(m)
+     \/ \E m \in messages : MCReceiveSyncCommit(m)
++    \/ \E m \in messages : MCSyncCommitWithoutPending(m)
+     \/ \E s \in Server : MCPersistCurrentEpoch(s)
+     \/ \E s \in Server : MCClearSyncMode(s)
+     \/ \E s \in Server : MCStartupWithoutServing(s)
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/Update.tla repaired/Update.tla
+--- provisional/Update.tla	2026-12-21 05:30:29.000000000 +0000
++++ repaired/Update.tla	2026-12-21 17:42:33.136887835 +0000
+@@ -39,6 +39,8 @@
+     \/ \E s \in Server : MCLogSyncProposal(s)
+     \/ \E s \in Server : MCSendNewLeaderAck(s)
+     \/ \E s \in Server : MCStartServing(s)
++    \* REPAIR R1: L:643-646 NPE path made reachable by L:752-757 clear().
++    \/ \E m \in messages : MCSyncCommitWithoutPending(m)
+ 
+ (* Interaction actions kept concrete: producers of the sync buffer, the     *)
+ (* persistence consumer (SyncRequestProcessor), the NEWLEADER-quorum        *)

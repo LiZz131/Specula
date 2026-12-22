@@ -1,0 +1,367 @@
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/base.tla repaired/base.tla
+--- provisional/base.tla	2026-12-21 05:30:29.000000000 +0000
++++ repaired/base.tla	2026-12-21 17:47:38.391385843 +0000
+@@ -53,6 +53,13 @@
+     prepared, logPos, syncQueued, pending, durable,
+     memDb, memInit,
+     syncStage, syncBuf, syncCommits, syncPos, syncCut,
++    \* REPAIR R2: floor of the lastProcessedZxid carried by a SNAP packet
++    \* (LearnerHandler.java:563 -> Learner.java:583).  It is the leader's
++    \* epoch base (syncCut[leader]) only when the leader's server had already
++    \* started (Leader.java:1531, startZkServer); before that the leader sends
++    \* its loaded data-tree zxid (Leader.java:593; ZooKeeperServer.java:499-503),
++    \* represented by 0 here because memDb[f] already carries it.
++    syncSnapBase,
+     committed, applied, globalCommitted,
+     acks, durabilityEvidence, commitWitness, nextTxn,
+     snapshotBusy, snapshotImage, snapshotPublished,
+@@ -66,7 +73,7 @@
+ zabVars == <<epochAcks, newLeaderAcks, newLeaderReady, syncComplete>>
+ logVars == <<prepared, logPos, syncQueued, pending, durable>>
+ dbVars == <<memDb, memInit>>
+-syncVars == <<syncStage, syncBuf, syncCommits, syncPos, syncCut>>
++syncVars == <<syncStage, syncBuf, syncCommits, syncPos, syncCut, syncSnapBase>>
+ commitVars == <<committed, applied, globalCommitted, acks, durabilityEvidence,
+                 commitWitness, nextTxn>>
+ snapVars == <<snapshotBusy, snapshotImage, snapshotPublished, snapZ>>
+@@ -152,6 +159,7 @@
+     /\ syncCommits = [s \in Server |-> <<>>]
+     /\ syncPos = [s \in Server |-> 0]
+     /\ syncCut = [s \in Server |-> 0]
++    /\ syncSnapBase = [s \in Server |-> 0]
+     /\ committed = [s \in Server |-> <<>>]
+     /\ applied = [s \in Server |-> <<>>]
+     /\ globalCommitted = <<>>
+@@ -193,6 +201,7 @@
+     /\ syncCommits = [s \in Server |-> <<>>]
+     /\ syncPos = [s \in Server |-> 0]
+     /\ syncCut = [s \in Server |-> 0]
++    /\ syncSnapBase = [s \in Server |-> 0]
+     /\ committed = [s \in Server |-> <<>>]
+     /\ applied = [s \in Server |-> <<>>]
+     /\ globalCommitted = <<>>
+@@ -239,6 +248,7 @@
+     /\ syncCommits' = [syncCommits EXCEPT ![s] = <<>>]
+     /\ syncPos' = [syncPos EXCEPT ![s] = 0]
+     /\ syncCut' = [syncCut EXCEPT ![s] = 0]
++    /\ syncSnapBase' = [syncSnapBase EXCEPT ![s] = 0]
+     \* a new process has a fresh Leader object and election receive set
+     /\ electionVotes' = [electionVotes EXCEPT ![s] = {}]
+     /\ epochAcks' = [epochAcks EXCEPT ![s] = {}]
+@@ -259,8 +269,12 @@
+                    syncVars, commitVars, snapVars>>
+ 
+ \* QuorumPeer.shutdown sets running=false first (QuorumPeer.java:1538-1539);
+-\* the role objects then drain their SyncRequestProcessor (FlushTxnLog below
+-\* does not require running) and the process exits. Restart reloads disk.
++\* a leader then drains its SyncRequestProcessor (Leader.java:809,
++\* ProposalRequestProcessor.java:94-98); in the UPDATED code a follower does
++\* not (Learner.shutdown -> zk.shutdown(boolean) bypasses
++\* LearnerZooKeeperServer.shutdown(), see LearnerShutdown).  FlushTxnLog
++\* below does not require running, so any subset of the queue may still
++\* reach disk before the process exits. Restart reloads disk.
+ GracefulShutdown(s) ==
+     /\ s \in Server /\ running[s]
+     /\ running' = [running EXCEPT ![s] = FALSE]
+@@ -291,7 +305,7 @@
+     /\ epochAcks' = [epochAcks EXCEPT ![s] = {}]
+     /\ newLeaderAcks' = [newLeaderAcks EXCEPT ![s] = {}]
+     /\ UNCHANGED <<epochVars, electionRound,
+-                   prepared, logPos, durable, syncPos, syncCut, commitVars,
++                   prepared, logPos, durable, syncPos, syncCut, syncSnapBase, commitVars,
+                    snapshotImage, snapshotPublished, snapZ>>
+ 
+ -----------------------------------------------------------------------------
+@@ -316,29 +330,54 @@
+            \* a learner's server is RUNNING only after startServing
+            \* (Learner.java:767; ZooKeeperServer.java:677-680).
+            zkRunning == syncComplete[f]
+-           \* Running server: SyncRequestProcessor.shutdown drains and flushes
+-           \* (SyncRequestProcessor.java:254-270) before the zkDb branch.
+-           \* records handed to logRequest but not yet enqueued in the model are
+-           \* enqueued atomically by logRequest in the code, so they drain too
+-           drained == syncQueued[f] \o SubSeq(prepared[f], logPos[f] + 1, Len(prepared[f]))
+-           flushed == IF zkRunning
+-                      THEN durable[f] \o SelectSeq(drained,
++           \* Records handed to logRequest but not yet enqueued in the model are
++           \* enqueued atomically by logRequest in the code
++           \* (FollowerZooKeeperServer.java:82-90), so they are queued here.
++           unqueued == SelectSeq(SubSeq(prepared[f], logPos[f] + 1, Len(prepared[f])),
++                                 LAMBDA t : t \notin Elems(durable[f])
++                                            /\ t \notin Elems(syncQueued[f]))
++           queued == syncQueued[f] \o unqueued
++           \* REPAIR R1.  UPDATED code: Learner.shutdown calls
++           \* zk.shutdown(boolean), which FollowerZooKeeperServer /
++           \* LearnerZooKeeperServer do not override, so ZooKeeperServer.
++           \* shutdown(boolean) runs (ZooKeeperServer.java:803-855) and
++           \* LearnerZooKeeperServer.shutdown() -- the only caller of
++           \* syncProcessor.shutdown() (LearnerZooKeeperServer.java:155-173) --
++           \* is bypassed.  The SyncRequestProcessor (not in the firstProcessor
++           \* chain, FollowerZooKeeperServer.java:70-77) is neither drained nor
++           \* stopped: its thread keeps flushing queued records later
++           \* (FlushTxnLog is not guarded by running/role), or they are lost
++           \* on Crash.  Exact-OLD control: zk.shutdown() dispatches to
++           \* LearnerZooKeeperServer.shutdown(): super.shutdown() (fast-forward)
++           \* FIRST, then syncProcessor.shutdown() drains and flushes
++           \* (SyncRequestProcessor.java:254-270).
++           oldDrain == ~UpdateFullShutdownOnSnap /\ zkRunning
++           flushed == IF oldDrain
++                      THEN durable[f] \o SelectSeq(queued,
+                                  LAMBDA t : t \notin Elems(durable[f]))
+                       ELSE durable[f]
++           \* REPAIR R4 (exact-old control only): a SNAP exit before the
++           \* snapshot was fully read happens inside ZKDatabase.
++           \* deserializeSnapshot, whose first statement is clear()
++           \* (ZKDatabase.java:618-622; Learner.java:566-570), so the tree is
++           \* already empty and uninitialized even when shutdown keeps it.
++           oldSnapCleared == syncMode[f] = "SNAP" /\ syncStage[f] = "MODE"
+        IN
+        /\ durable' = [durable EXCEPT ![f] = flushed]
+-       /\ syncQueued' = [syncQueued EXCEPT ![f] =
+-                           IF zkRunning THEN <<>> ELSE @]
+-       /\ logPos' = [logPos EXCEPT ![f] = IF zkRunning THEN Len(prepared[f]) ELSE @]
++       /\ syncQueued' = [syncQueued EXCEPT ![f] = IF oldDrain THEN <<>> ELSE queued]
++       /\ logPos' = [logPos EXCEPT ![f] = Len(prepared[f])]
+        \* closeSocket() precedes zk.shutdown (Learner.java:859-865): records
+        \* flushed by the drain cannot be ACKed to the leader.
+        /\ UNCHANGED durabilityEvidence
+        /\ memDb' = [memDb EXCEPT ![f] =
+-             IF full THEN <<>>                              \* zkDb.clear()  (ZooKeeperServer.java:805,835)
++             IF full \/ oldSnapCleared THEN <<>>            \* zkDb.clear()  (ZooKeeperServer.java:805,835)
+              ELSE IF zkRunning
+-                  THEN @ \o Above(flushed, LastOf(@))      \* fastForwardDataBase (ZooKeeperServer.java:848; ZKDatabase.java:300-304)
+-                  ELSE @]                                   \* old early return keeps the image (ZooKeeperServer.java:808-809)
+-       /\ memInit' = [memInit EXCEPT ![f] = IF full THEN FALSE ELSE @]
++                  \* fastForwardDataBase replays the txn log as it is NOW
++                  \* (ZooKeeperServer.java:848; ZKDatabase.java:300-304); in
++                  \* both versions no drain precedes it (REPAIR R1)
++                  THEN @ \o Above(durable[f], LastOf(@))
++                  ELSE @]                                   \* early return keeps the image (ZooKeeperServer.java:804-810)
++       /\ memInit' = [memInit EXCEPT ![f] = IF full \/ oldSnapCleared THEN FALSE ELSE @]
+     /\ pending' = [pending EXCEPT ![f] = <<>>]   \* FollowerZooKeeperServer is discarded (QuorumPeer.java:1477)
+     /\ syncStage' = [syncStage EXCEPT ![f] = "EXITED"]
+     /\ syncBuf' = [syncBuf EXCEPT ![f] = <<>>]
+@@ -346,7 +385,7 @@
+     /\ syncComplete' = [syncComplete EXCEPT ![f] = FALSE]
+     /\ UNCHANGED <<serverVars, epochVars, electionVars, epochAcks,
+                    newLeaderAcks, newLeaderReady, prepared,
+-                   syncPos, syncCut, committed, applied, globalCommitted,
++                   syncPos, syncCut, syncSnapBase, committed, applied, globalCommitted,
+                    acks, commitWitness, nextTxn, snapVars>>
+ 
+ \* QuorumPeer.run finally -> updateServerState -> setPeerState(LOOKING)
+@@ -360,7 +399,7 @@
+     /\ syncStage' = [syncStage EXCEPT ![f] = "IDLE"]
+     /\ UNCHANGED <<running, phase, syncMode, epochVars, electionRound,
+                    electionVotes, zabVars, logVars, dbVars, syncBuf,
+-                   syncCommits, syncPos, syncCut, commitVars, snapVars>>
++                   syncCommits, syncPos, syncCut, syncSnapBase, commitVars, snapVars>>
+ 
+ \* setPeerState(LOOKING) -> setZabState(ELECTION) (QuorumPeer.java:856-858).
+ EnterElectionPhase(s) ==
+@@ -560,7 +599,7 @@
+     /\ syncCut' = [syncCut EXCEPT ![l] = nextTxn - 1]
+     /\ UNCHANGED <<serverVars, currentEpoch, electionVars, newLeaderAcks,
+                    newLeaderReady, syncComplete, syncQueued, pending, durable,
+-                   dbVars, syncStage, syncBuf, syncCommits, syncPos,
++                   dbVars, syncStage, syncBuf, syncCommits, syncPos, syncSnapBase,
+                    commitVars, snapVars>>
+ 
+ \* Model-checking choice of the epoch: max accepted epoch among the
+@@ -612,6 +651,11 @@
+     /\ acceptedEpoch[l] = epochProposal[l]
+     /\ (Quorum(epochAcks[l]) \/ currentEpoch[l] = epochProposal[l])
+ 
++\* Leader.startZkServer has run (zk.startup + setlastProcessedZxid(epoch
++\* base), Leader.java:1520-1531); it is immediately followed by
++\* setZabState(BROADCAST) (Leader.java:688-700), so phase is the proxy.
++LeaderServerStarted(l) == phase[l] = "BROADCAST"
++
+ \* Follower.followLeader: registerWithLeader returned (LEADERINFO handled,
+ \* ACKEPOCH carrying getLastLoggedZxid sent; Learner.java:483-526), then
+ \* setZabState(SYNCHRONIZATION) (Follower.java:107).
+@@ -634,9 +678,12 @@
+ \* is its data tree memDb[l]; maxCommittedLog = LastOf(memDb[l]).
+ \*  DIFF  : pl equals or is inside the leader's history (:845-853,864-869,
+ \*          :870-899 on-disk log); payload = leader history after pl.
+-\*  TRUNC : pl beyond maxCommittedLog of a nonempty committed log (:854-863);
+-\*          an empty committed log uses the new-epoch lastProcessedZxid,
+-\*          which is above every earlier-epoch pl, so TRUNC is impossible.
++\*  TRUNC : pl beyond maxCommittedLog of a nonempty committed log (:854-863).
++\*          An empty committed log uses lastProcessedZxid (:802-815): once the
++\*          leader's server started that is the new-epoch zxid (Leader.java:
++\*          1531), above every earlier-epoch pl, so TRUNC is impossible; but
++\*          before startZkServer it is the loaded zxid (Leader.java:593), i.e.
++\*          LastOf(memDb[l]) = 0 here, and pl > 0 gets TRUNC(0).  (REPAIR R3)
+ \*  SNAP  : always admissible (forceSnapSync, log gaps, cross-epoch; :836-843,
+ \*          :915-917, queueCommittedProposals :990-997).
+ \* startForwarding (Leader.java:1289-1322) queues everything up to
+@@ -652,12 +699,16 @@
+            cut == LastOf(memDb[l])
+        IN
+        /\ CASE m = "DIFF" -> pl <= cut /\ (pl = 0 \/ pl \in Elems(memDb[l]))
+-            [] m = "TRUNC" -> memDb[l] # <<>> /\ pl > cut
++            [] m = "TRUNC" -> /\ pl > cut
++                              /\ memDb[l] # <<>> \/ ~LeaderServerStarted(l)
+             [] m = "SNAP" -> TRUE
+        /\ syncMode' = [syncMode EXCEPT ![f] = m]
+        /\ syncStage' = [syncStage EXCEPT ![f] = IF m = "DIFF" THEN "DATA" ELSE "MODE"]
+        /\ syncPos' = [syncPos EXCEPT ![f] = IF m = "DIFF" THEN pl ELSE cut]
+        /\ syncCut' = [syncCut EXCEPT ![f] = LastOf(prepared[l])]
++       \* REPAIR R2: SNAP zxid = leader lastProcessedZxid at send time
++       /\ syncSnapBase' = [syncSnapBase EXCEPT ![f] =
++             IF m = "SNAP" /\ LeaderServerStarted(l) THEN syncCut[l] ELSE 0]
+        \* a new FollowerZooKeeperServer per followLeader (QuorumPeer.java:1268-1270)
+        /\ prepared' = [prepared EXCEPT ![f] = <<>>]
+        /\ logPos' = [logPos EXCEPT ![f] = 0]
+@@ -682,7 +733,7 @@
+     /\ memInit' = [memInit EXCEPT ![f] = TRUE]
+     /\ syncStage' = [syncStage EXCEPT ![f] = "DATA"]
+     /\ UNCHANGED <<serverVars, epochVars, electionVars, zabVars, logVars,
+-                   syncBuf, syncCommits, syncPos, syncCut, commitVars, snapVars>>
++                   syncBuf, syncCommits, syncPos, syncCut, syncSnapBase, commitVars, snapVars>>
+ 
+ \* Learner.java:587-598: ZKDatabase.truncateLog = clear, cut the log after
+ \* the zxid, reload (ZKDatabase.java:599-611; FileTxnSnapLog.truncateLog).
+@@ -702,7 +753,7 @@
+     /\ syncStage' = [syncStage EXCEPT ![f] = "DATA"]
+     /\ UNCHANGED <<serverVars, epochVars, electionVars, zabVars, prepared,
+                    logPos, syncQueued, pending, syncBuf, syncCommits, syncPos,
+-                   syncCut, commitVars, snapVars>>
++                   syncCut, syncSnapBase, commitVars, snapVars>>
+ 
+ \* Learner.java:621-642: PROPOSAL read during sync is buffered in
+ \* packetsNotCommitted. The leader stream is its proposal history in zxid
+@@ -720,7 +771,7 @@
+     /\ syncBuf' = [syncBuf EXCEPT ![f] = Append(@, t)]
+     /\ syncPos' = [syncPos EXCEPT ![f] = t]
+     /\ UNCHANGED <<serverVars, epochVars, electionVars, zabVars, logVars,
+-                   dbVars, syncStage, syncCommits, syncCut, commitVars,
++                   dbVars, syncStage, syncCommits, syncCut, syncSnapBase, commitVars,
+                    snapVars>>
+ 
+ \* Learner.java:643-669: COMMIT during sync.
+@@ -750,7 +801,7 @@
+                /\ syncCommits' = [syncCommits EXCEPT ![f] = Append(@, t)]
+             /\ UNCHANGED <<memDb, memInit, syncBuf>>
+     /\ UNCHANGED <<serverVars, epochVars, electionVars, zabVars, logVars,
+-                   syncStage, syncPos, syncCut, commitVars, snapVars>>
++                   syncStage, syncPos, syncCut, syncSnapBase, commitVars, snapVars>>
+ 
+ NewLeaderReadable(f) ==
+     /\ leaderOf[f] \in Server /\ LeaderEpochAgreed(leaderOf[f])
+@@ -761,14 +812,16 @@
+ \*       the durability point the update protects.
+ \* update: Update!InteractionActions (LearnerSyncSnapshot)
+ \* takeSnapshot serializes the data tree at lastProcessedZxid
+-\* (ZooKeeperServer.java:517-536). For SNAP that zxid is at least the leader's
+-\* epoch base (setlastProcessedZxid(qp.getZxid()), Learner.java:583).
++\* (ZooKeeperServer.java:517-536). For SNAP that zxid is the SNAP packet zxid
++\* (setlastProcessedZxid(qp.getZxid()), Learner.java:583), which is the
++\* leader's epoch base only if the leader's server had started when the SNAP
++\* was sent (REPAIR R2: was unconditionally syncCut[leaderOf[f]]).
+ LearnerSyncSnapshot(f) ==
+     /\ f \in Server /\ running[f] /\ role[f] = "FOLLOWING"
+     /\ syncMode[f] \in {"SNAP", "TRUNC"} /\ syncStage[f] = "DATA"
+     /\ NewLeaderReadable(f)
+     /\ LET z == IF syncMode[f] = "SNAP"
+-                THEN MaxNat(LastOf(memDb[f]), syncCut[leaderOf[f]])
++                THEN MaxNat(LastOf(memDb[f]), syncSnapBase[f])
+                 ELSE LastOf(memDb[f])
+        IN /\ durable' = [durable EXCEPT ![f] = SnapshotMerge(memDb[f], @, z)]
+           /\ snapZ' = [snapZ EXCEPT ![f] = z]
+@@ -778,7 +831,7 @@
+     /\ syncStage' = [syncStage EXCEPT ![f] = "SNAPPED"]
+     /\ UNCHANGED <<serverVars, epochVars, electionVars, zabVars, prepared,
+                    logPos, syncQueued, pending, dbVars, syncBuf, syncCommits,
+-                   syncPos, syncCut, committed, applied, globalCommitted, acks,
++                   syncPos, syncCut, syncSnapBase, committed, applied, globalCommitted, acks,
+                    commitWitness, nextTxn, snapshotBusy, snapshotImage,
+                    snapshotPublished>>
+ 
+@@ -792,7 +845,7 @@
+     /\ syncStage' = [syncStage EXCEPT ![f] = "EPOCH"]
+     /\ UNCHANGED <<serverVars, acceptedEpoch, epochProposal, electionVars,
+                    zabVars, logVars, dbVars, syncBuf, syncCommits, syncPos,
+-                   syncCut, commitVars, snapVars>>
++                   syncCut, syncSnapBase, commitVars, snapVars>>
+ 
+ \* UPDATE-MAP
+ \* code: Learner.java:744-751 (writeToTxnLog=true; setSyncMode(NONE)); the
+@@ -805,7 +858,7 @@
+     /\ syncStage' = [syncStage EXCEPT ![f] = "NEWLEADER"]
+     /\ UNCHANGED <<running, role, phase, leaderOf, epochVars, electionVars,
+                    zabVars, logVars, dbVars, syncBuf, syncCommits, syncPos,
+-                   syncCut, commitVars, snapVars>>
++                   syncCut, syncSnapBase, commitVars, snapVars>>
+ 
+ \* Learner.java:760 writes ACK(newLeaderZxid) after logging every buffered
+ \* proposal (Learner.java:752-758); LearnerHandler records it
+@@ -820,7 +873,7 @@
+     /\ syncStage' = [syncStage EXCEPT ![f] = "ACKED"]
+     /\ UNCHANGED <<serverVars, epochVars, electionVars, epochAcks,
+                    newLeaderReady, syncComplete, logVars, dbVars, syncBuf,
+-                   syncCommits, syncPos, syncCut, commitVars, snapVars>>
++                   syncCommits, syncPos, syncCut, syncSnapBase, commitVars, snapVars>>
+ 
+ \* Leader.waitForNewLeaderAck returned (Leader.java:663). Zab commits the
+ \* leader's initial history with the NEWLEADER quorum: no PROPOSAL/COMMIT is
+@@ -864,7 +917,7 @@
+           LET a == CommittedPrefixWithin(Elems(memDb[f]))
+           IN IF Len(a) >= Len(applied[f]) THEN a ELSE applied[f]]
+     /\ UNCHANGED <<serverVars, epochVars, electionVars, zabVars, logVars,
+-                   dbVars, syncBuf, syncCommits, syncPos, syncCut,
++                   dbVars, syncBuf, syncCommits, syncPos, syncCut, syncSnapBase,
+                    globalCommitted, acks, durabilityEvidence, commitWitness,
+                    nextTxn, snapVars>>
+ 
+@@ -879,7 +932,7 @@
+     /\ syncStage' = [syncStage EXCEPT ![f] = "IDLE"]
+     /\ UNCHANGED <<serverVars, epochVars, electionVars, epochAcks,
+                    newLeaderAcks, newLeaderReady, logVars, dbVars, syncBuf,
+-                   syncCommits, syncPos, syncCut, commitVars, snapVars>>
++                   syncCommits, syncPos, syncCut, syncSnapBase, commitVars, snapVars>>
+ 
+ \* Leader.lead: startZkServer then setZabState(BROADCAST) (Leader.java:688-700).
+ LeaderEnterBroadcast(l) ==
+@@ -939,7 +992,7 @@
+     /\ prepared' = [prepared EXCEPT ![f] = Append(@, t)]
+     /\ UNCHANGED <<serverVars, epochVars, electionVars, zabVars, logPos,
+                    syncQueued, durable, dbVars, syncStage, syncCommits,
+-                   syncCut, commitVars, snapVars>>
++                   syncCut, syncSnapBase, commitVars, snapVars>>
+ 
+ \* SyncRequestProcessor.processRequest enqueues (SyncRequestProcessor.java:273-279);
+ \* leader after Leader.propose (ProposalRequestProcessor.java:68-90), learner
+@@ -1014,7 +1067,7 @@
+     /\ committed' = [committed EXCEPT ![f] = AppendOnce(@, t)]
+     /\ UNCHANGED <<serverVars, epochVars, electionVars, zabVars, prepared,
+                    logPos, syncQueued, durable, dbVars, syncStage, syncBuf,
+-                   syncPos, syncCut, applied, globalCommitted, acks,
++                   syncPos, syncCut, syncSnapBase, applied, globalCommitted, acks,
+                    durabilityEvidence, commitWitness, nextTxn, snapVars>>
+ 
+ \* FinalRequestProcessor.applyRequest -> ZooKeeperServer.processTxn
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/Trace.tla repaired/Trace.tla
+--- provisional/Trace.tla	2026-12-21 05:30:29.000000000 +0000
++++ repaired/Trace.tla	2026-12-21 17:47:38.392385864 +0000
+@@ -343,7 +343,7 @@
+      epochs |-> [s \in Server |-> <<acceptedEpoch[s], currentEpoch[s]>>],
+      mem |-> [s \in Server |-> <<memInit[s], memDb[s]>>],
+      durable |-> durable, syncBuf |-> syncBuf, syncCommits |-> syncCommits,
+-     syncPos |-> syncPos, syncCut |-> syncCut, prepared |-> prepared,
++     syncPos |-> syncPos, syncCut |-> syncCut, syncSnapBase |-> syncSnapBase, prepared |-> prepared,
+      pending |-> pending, syncQueued |-> syncQueued,
+      committed |-> committed, gc |-> globalCommitted]
+ 
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/UpdateContinueMC1.tla repaired/UpdateContinueMC1.tla
+--- provisional/UpdateContinueMC1.tla	2026-12-21 05:30:29.000000000 +0000
++++ repaired/UpdateContinueMC1.tla	2026-12-21 17:47:38.392385864 +0000
+@@ -41,6 +41,7 @@
+     /\ syncCommits = (s1 :> <<>> @@ s2 :> <<>> @@ s3 :> <<>>)
+     /\ syncComplete = (s1 :> FALSE @@ s2 :> FALSE @@ s3 :> FALSE)
+     /\ syncCut = (s1 :> 0 @@ s2 :> 2 @@ s3 :> 0)
++    /\ syncSnapBase = (s1 :> 0 @@ s2 :> 0 @@ s3 :> 0)
+     /\ syncMode = (s1 :> "NONE" @@ s2 :> "TRUNC" @@ s3 :> "NONE")
+     /\ syncPos = (s1 :> 0 @@ s2 :> 2 @@ s3 :> 0)
+     /\ syncQueued = (s1 :> <<>> @@ s2 :> <<>> @@ s3 :> <<>>)

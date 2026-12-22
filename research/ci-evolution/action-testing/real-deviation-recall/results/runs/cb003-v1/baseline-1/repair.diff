@@ -1,0 +1,40 @@
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/base.tla repaired/base.tla
+--- provisional/base.tla	2026-12-22 04:01:17.774715738 +0000
++++ repaired/base.tla	2026-12-22 04:10:42.637573024 +0000
+@@ -52,12 +52,20 @@
+        /\ ValidOthers \subseteq Others
+        /\ VEHeights \subseteq Int
+        /\ 0 \in VEHeights
+-       /\ InitialOthers \subseteq ValidOthers
++       \* REPAIR D1: the genesis State's parameters need NOT pass ValidateBasic.
++       \* The genesis doc is validated (types/genesis.go:83-86), but at
++       \* appHeight = 0 / stateHeight = 0 the handshake installs the InitChain
++       \* response's ConsensusParams with Update and saves them without any
++       \* ValidateBasic/ValidateUpdate (internal/consensus/replay.go:346-352).
++       \* E.g. InitChain may return Abci.VoteExtensionsEnableHeight = -1; the
++       \* updated ValidateUpdate rows 3/7 branch on `<= 0` (types/params.go:229,
++       \* 250) and new params_test.go exercises negative current values.
++       \* Configurations may still restrict InitialOthers/InitialVEHs to valid
++       \* values to model a genesis-only start.
++       /\ InitialOthers \subseteq Others
+        /\ InitialOthers /= {}
+        /\ InitialVEHs \subseteq VEHeights
+        /\ InitialVEHs /= {}
+-       \* Genesis parameters pass ValidateBasic: types/genesis.go ValidateAndComplete.
+-       /\ InitialParams \subseteq ValidParams
+ 
+ (***************************************************************************
+ ValidateUpdate, updated revision, transcribed row by row.
+@@ -138,7 +146,11 @@
+ 
+ Init ==
+     \* Genesis state: internal/state/state.go:334-352 (ConsensusParams from the
+-    \* genesis doc, LastHeightConsensusParamsChanged = InitialHeight = 1).
++    \* genesis doc, LastHeightConsensusParamsChanged = InitialHeight = 1),
++    \* possibly overridden by InitChain's unvalidated ConsensusParams before the
++    \* first save (internal/consensus/replay.go:346-352); LastHeightConsensusParamsChanged
++    \* is not changed by that path.
++    \* REPAIR D1: InitialParams may contain records failing ValidateBasic.
+     /\ blockStoreHeight = 0
+     /\ appHeight = 0
+     /\ stateStoreHeight = 0

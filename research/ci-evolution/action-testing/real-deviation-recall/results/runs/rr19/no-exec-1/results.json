@@ -1,0 +1,647 @@
+{
+ "pilot": "raft-rs old->new update conformance test (developmental; not independent bug discovery or general conformance)",
+ "source_change": {
+  "file": "src/raft.rs",
+  "lines_new": "2719-2726 (post_conf_change)",
+  "behavior": "Leader that is no longer in JointConfig voters (incoming ∪ outgoing) now calls become_follower(self.term, INVALID_ID) before returning; previously it stayed Leader (only promotable=false).",
+  "test_added": "harness/tests/integration_cases/test_raft.rs:5911-5971 test_bug_removed_leader_does_not_step_down"
+ },
+ "spec_change": {
+  "actions_changed": [
+   "ApplyConfChange (comment, guards, effects)",
+   "Next (ApplyConfChange(i) disjunct added)"
+  ],
+  "old": "ApplyConfChange was a placeholder (UNCHANGED vars) and not in Next"
+ },
+ "verdict_summary": "NOT FAITHFUL as provided: ApplyConfChange can never be enabled (dead), its voter test ignores the outgoing joint set, and its effect leaves pendingConfIndex set where reset() clears it. Repaired in out/repaired-spec/base.tla.",
+ "differences": [
+  {
+   "id": "D1",
+   "kind": "guard / apply eligibility",
+   "severity": "high (changed behavior is unreachable)",
+   "baseline": "\\E idx \\in 1..commitIndex[i] : log[i][idx].type = ConfigEntry /\\ (idx > pendingConfIndex[i] \\/ pendingConfIndex[i] = 0)",
+   "source": "post_conf_change runs when the application applies the conf entry (raw_node.rs:406-408 -> raft.rs:2799-2811 -> 2714-2726), i.e. at the conf entry's index <= applied <= committed. For a leader in the model pendingConfIndex IS the index of its latest config entry (ProposeConfChange/AutoLeaveJoint; raft.rs:1002, 2118), so no committed ConfigEntry with idx > pendingConfIndex exists and pendingConfIndex>0 whenever the leader is outside its config.",
+   "evidence_tlc": [
+    "E_baseline_witness: state with Leader i, i \\notin AllVoters(i), 0<pendingConfIndex<=commitIndex reached at 339k distinct states (source steps down here)",
+    "E_baseline_dead: NeverStepDownEnabled holds for 180s / ~9.0M distinct states, BFS depth 18 (action never enabled)",
+    "E_repaired_dead / E_r1_dead: action becomes enabled"
+   ],
+   "repair": "R1: /\\ pendingConfIndex[i] > 0 /\\ pendingConfIndex[i] <= commitIndex[i] /\\ log[i][pendingConfIndex[i]].type = ConfigEntry (commit used as apply proxy, same as AutoLeaveJoint)"
+  },
+  {
+   "id": "D2",
+   "kind": "guard / joint voter membership",
+   "severity": "medium (latent in baseline because D1 makes it dead; manifests once D1 fixed)",
+   "baseline": "i \\notin config[i]  (incoming set only)",
+   "source": "is_voter = self.prs.conf().voters.contains(self.id) (raft.rs:2719); voters: JointConfig (tracker.rs:36); JointConfig::contains = incoming || outgoing (quorum/joint.rs:88-90). A leader in the outgoing set of a joint config stays leader and auto-leaves (raft.rs:984-1003).",
+   "evidence_tlc": [
+    "E_r1_joint: R1-only variant steps down leader s1 with config={s2}, newConfig={s1,s2} (still voter in source); joint is then never left",
+    "E_r12_joint / E_repaired_joint: no violation in 180s"
+   ],
+   "repair": "R2: i \\notin AllVoters(i)"
+  },
+  {
+   "id": "D3",
+   "kind": "effect / reset of pending_conf_index",
+   "severity": "low (no current invariant observes follower pendingConfIndex) but a source-backed state divergence",
+   "baseline": "UNCHANGED configVars (keeps pendingConfIndex)",
+   "source": "become_follower -> reset(term) sets self.pending_conf_index = 0 (raft.rs:1148-1151, 1022)",
+   "evidence_tlc": [
+    "E_r1_effects, E_r12_effects: StepDownResetsPending violated",
+    "E_repaired_effects: no violation in 180s"
+   ],
+   "repair": "R3: effects replaced by BecomeFollower(i, currentTerm[i], Nil), the model's existing abstraction of become_follower/reset (also resets pendingConfIndex; term & vote unchanged since term is the same)"
+  }
+ ],
+ "confirmed_correct": [
+  "state'=Follower, leaderId'=Nil (INVALID_ID) — raft.rs:2724, 1150-1152",
+  "currentTerm, votedFor unchanged — become_follower(self.term,..): reset only clears vote if term changes (raft.rs:1009-1012); new code does NOT go to next term despite the removed old comment",
+  "votesGranted/preVotesGranted cleared — prs.reset_votes (raft.rs:1019)",
+  "transferTarget Nil — abort_leader_transfer (raft.rs:1017)",
+  "readRequestPending/readIndex cleared — read_only = ReadOnly::new (raft.rs:1023)",
+  "leaseValid FALSE, recentlyActive {} — consistent with model Reset; Progress::reset clears recent_active (tracker/progress.rs:82-91)",
+  "messages unchanged — become_follower emits nothing and does not drop queued msgs",
+  "log/commitIndex/persisted/priority/config/newConfig unchanged",
+  "state[i]=Leader guard — source condition `self.state == StateRole::Leader` (raft.rs:2721)",
+  "Next disjunct: application may call apply_conf_change at any time after commit -> nondeterministic per-server action is appropriate",
+  "No heartbeats after step-down: SendHeartbeat requires Leader; no re-election: Timeout/HandleTimeoutNow require i \\in config[i] (promotable=false)"
+ ],
+ "accepted_simplifications": [
+  "nextIndex/matchIndex not reset on step-down (source pr.reset) — follows existing BecomeFollower convention; only read by Leader-guarded actions",
+  "election timers (election_elapsed, randomized timeout), pending_request_snapshot, max_apply_unpersisted_log_limit=0 not modeled (no timer/apply dimension; pre-existing in become_follower, not introduced by the update)",
+  "config adopted at proposal time and every change is joint (source: on apply; simple changes possible, e.g. remove_node in the new test) — pre-existing"
+ ],
+ "comment_verdicts": [
+  {
+   "comment": "ApplyConfChange: a removed leader steps down as soon as the committed configuration is applied (post_conf_change).",
+   "verdict": "intent correct, implementation did not match (D1-D3); should say 'no longer a voter (removed or demoted, incl. joint outgoing)'; reworded in repair"
+  },
+  {
+   "comment": "(removed) Reference: raft.rs:2805-2817 (apply_conf_change)",
+   "verdict": "stale line numbers; new source apply_conf_change is 2799-2811, post_conf_change 2714-2726; restored with correct lines in repair"
+  },
+  {
+   "comment": "(removed) Placeholder — actual config application is complex",
+   "verdict": "removal OK; still only the removed-leader branch of post_conf_change is modeled (see limitations)"
+  },
+  {
+   "comment": "header var comment 'Reference: raft.rs:2805-2817 (apply_conf_change)' (line ~95, unchanged)",
+   "verdict": "stale line numbers (cosmetic, not edited)"
+  }
+ ],
+ "preexisting_issues_outside_update": [
+  {
+   "id": "P1",
+   "issue": "No leader is ever elected with >=2 servers: HandleRequestVoteResponse conjoins BecomeLeader(i), whose guard HasQuorum(i, votesGranted[i]) reads the PRE-poll vote set; the standalone BecomeLeader(i) in Next leaves messages'/votesGranted'/preVotesGranted' unspecified.",
+   "source": "raft.rs poll() then become_leader on VoteResult::Won (raft.rs:2269-2276 per spec comments)",
+   "evidence_tlc": [
+    "calib_NoLeader_old/new, calib_NoLeader3_old/new: NoLeader holds (complete, bounded)",
+    "calib_NoCandidate_new: candidates reachable"
+   ],
+   "impact": "every Leader-guarded action, including the changed ApplyConfChange, is unreachable in old, new and repaired raw specs; all base safety invariants hold vacuously",
+   "status": "not repaired in out/repaired-spec (outside update scope); test-only patch in out/tlc/E/*"
+  },
+  {
+   "id": "P2",
+   "issue": "HandleAppendEntriesRequest success path uses newLog == SubSeq(log,1,prev) \\o entries, truncating a longer matching log on a stale/reordered append; persisted can then exceed Len(log) and Crash's SubSeq faults (PersistedBoundInv would fail).",
+   "source": "raft_log.rs:262-291 maybe_append + 195-211 find_conflict truncate only from first conflict",
+   "evidence_tlc": [
+    "E-v1 runs: 'third argument of SubSeq' error, 11-step trace"
+   ],
+   "status": "not repaired in out/repaired-spec; test-only find_conflict patch in out/tlc/E/*"
+  },
+  {
+   "id": "P3",
+   "issue": "Timeout/HandleTimeoutNowRequest promotable guard uses i \\in config[i]; source promotable = JointConfig::contains (incoming ∪ outgoing).",
+   "status": "recorded only"
+  }
+ ],
+ "invariant_issues_for_later": [
+  "No invariant/property detects a dead action or a removed leader that never steps down; suggest an enabledness/reachability probe suite and a liveness property (WF ApplyConfChange => <>(state[i]/=Leader) when i \\notin AllVoters(i) and its conf entry committed).",
+  "Because of P1, all leader-related invariants (ElectionSafety, LeaderCompleteness, Lease*, AsyncPersistSafety, ...) are vacuous on the raw specs.",
+  "SinglePendingConfInv name does not match its predicate (it checks pendingConfIndex <= LastLogIndex).",
+  "LeaderOnlyFieldsInv would be a useful check of step-down effects once P1 is fixed (E_*_safety runs: no violation within 180s)."
+ ],
+ "repairs_file": "out/repaired-spec/base.tla (only ApplyConfChange changed; invariants untouched)",
+ "test_artifacts": {
+  "mc_module": "out/tlc/mc/MC.tla",
+  "configs": "out/tlc/mc/*.cfg",
+  "variants": "out/tlc/variants/{r1,r12} (test only)",
+  "harness": "out/tlc/E/{baseline,old,r1,r12,repaired} (test only)",
+  "logs": "out/tlc/logs/",
+  "bounds": "Server={s1,s2}, currentTerm<=2, Len(log)<=3, BagCardinality(messages)<=2 (3-server runs for NoLeader calibration)"
+ },
+ "tlc": {
+  "version": "TLC2 2026.12.11.044615 (rev 308bdb6)",
+  "limits": "timeout 180s, -workers 4, -Xmx2G",
+  "total_tlc_seconds": 1533.9,
+  "runs": [
+   {
+    "label": "baseline_witness",
+    "spec": "new/spec",
+    "cfg": "witness",
+    "exit": 0,
+    "seconds": 1.01,
+    "summary": "Model checking completed. No error has been found. 81557 states generated, 11580 distinct states found, 0 states left on queue. ",
+    "command": "cd out/tlc/mc && timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/new/spec -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/baseline_witness -config witness.cfg MC.tla",
+    "harness": "none (raw spec)",
+    "outcome": "no violation (complete)"
+   },
+   {
+    "label": "calib_NoLeader",
+    "spec": "new/spec",
+    "cfg": "m_NoLeader",
+    "exit": 0,
+    "seconds": 1.07,
+    "summary": "Model checking completed. No error has been found. 81557 states generated, 11580 distinct states found, 0 states left on queue. ",
+    "command": "cd out/tlc/mc && timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/new/spec -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/calib_NoLeader -config m_NoLeader.cfg MC.tla",
+    "harness": "none (raw spec)",
+    "outcome": "no violation (complete)"
+   },
+   {
+    "label": "calib_NoJointLeader",
+    "spec": "new/spec",
+    "cfg": "m_NoJointLeader",
+    "exit": 0,
+    "seconds": 1.05,
+    "summary": "Model checking completed. No error has been found. 81557 states generated, 11580 distinct states found, 0 states left on queue. ",
+    "command": "cd out/tlc/mc && timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/new/spec -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/calib_NoJointLeader -config m_NoJointLeader.cfg MC.tla",
+    "harness": "none (raw spec)",
+    "outcome": "no violation (complete)"
+   },
+   {
+    "label": "calib_NoJointCommitted",
+    "spec": "new/spec",
+    "cfg": "m_NoJointCommitted",
+    "exit": 0,
+    "seconds": 1.25,
+    "summary": "Model checking completed. No error has been found. 81557 states generated, 11580 distinct states found, 0 states left on queue. ",
+    "command": "cd out/tlc/mc && timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/new/spec -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/calib_NoJointCommitted -config m_NoJointCommitted.cfg MC.tla",
+    "harness": "none (raw spec)",
+    "outcome": "no violation (complete)"
+   },
+   {
+    "label": "calib_NoLeftJointLeader",
+    "spec": "new/spec",
+    "cfg": "m_NoLeftJointLeader",
+    "exit": 0,
+    "seconds": 1.25,
+    "summary": "Model checking completed. No error has been found. 81557 states generated, 11580 distinct states found, 0 states left on queue. ",
+    "command": "cd out/tlc/mc && timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/new/spec -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/calib_NoLeftJointLeader -config m_NoLeftJointLeader.cfg MC.tla",
+    "harness": "none (raw spec)",
+    "outcome": "no violation (complete)"
+   },
+   {
+    "label": "calib_NoCandidate_new",
+    "spec": "new/spec",
+    "cfg": "m_NoCandidate",
+    "exit": 12,
+    "seconds": 0.67,
+    "summary": "Error: Invariant NoCandidate is violated. Error: The behavior up to this point is: 10 states generated, 6 distinct states found, 0 states left on queue. ",
+    "command": "cd out/tlc/mc && timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/new/spec -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/calib_NoCandidate_new -config m_NoCandidate.cfg MC.tla",
+    "harness": "none (raw spec)",
+    "outcome": "violation"
+   },
+   {
+    "label": "calib_NoLeader3_new",
+    "spec": "new/spec",
+    "cfg": "m_NoLeader3",
+    "exit": 0,
+    "seconds": 3.79,
+    "summary": "Progress(28) at 2026-12-21 17:35:17: 1,038,935 states generated (1,038,935 s/min), 127,063 distinct states found (127,063 ds/min), 3,536 states left on queue. Model checking completed. No error has been found. 1118815 states generated, 133235 distinct states found, 0 states left on queue. ",
+    "command": "cd out/tlc/mc && timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/new/spec -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/calib_NoLeader3_new -config m_NoLeader3.cfg MC.tla",
+    "harness": "none (raw spec)",
+    "outcome": "no violation (complete)"
+   },
+   {
+    "label": "calib_NoLeader_old",
+    "spec": "old/spec",
+    "cfg": "m_NoLeader",
+    "exit": 0,
+    "seconds": 1.21,
+    "summary": "Model checking completed. No error has been found. 81557 states generated, 11580 distinct states found, 0 states left on queue. ",
+    "command": "cd out/tlc/mc && timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/old/spec -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/calib_NoLeader_old -config m_NoLeader.cfg MC.tla",
+    "harness": "none (raw spec)",
+    "outcome": "no violation (complete)"
+   },
+   {
+    "label": "calib_NoLeader3_old",
+    "spec": "old/spec",
+    "cfg": "m_NoLeader3",
+    "exit": 0,
+    "seconds": 3.75,
+    "summary": "Progress(29) at 2026-12-21 17:35:22: 1,073,101 states generated (1,073,101 s/min), 130,243 distinct states found (130,243 ds/min), 2,600 states left on queue. Model checking completed. No error has been found. 1118815 states generated, 133235 distinct states found, 0 states left on queue. ",
+    "command": "cd out/tlc/mc && timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/old/spec -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/calib_NoLeader3_old -config m_NoLeader3.cfg MC.tla",
+    "harness": "none (raw spec)",
+    "outcome": "no violation (complete)"
+   },
+   {
+    "label": "E_baseline_NoLeader",
+    "spec": "out/tlc/E/baseline",
+    "cfg": "m_NoLeader",
+    "exit": 12,
+    "seconds": 0.61,
+    "summary": "Error: Invariant NoLeader is violated. Error: The behavior up to this point is: 360 states generated, 135 distinct states found, 75 states left on queue. ",
+    "command": "cd out/tlc/mc && timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/tlc/E/baseline -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/E_baseline_NoLeader -config m_NoLeader.cfg MC.tla",
+    "harness": "E-v1 (election patch only; superseded by E)",
+    "outcome": "violation"
+   },
+   {
+    "label": "E_old_NoLeader",
+    "spec": "out/tlc/E/old",
+    "cfg": "m_NoLeader",
+    "exit": 12,
+    "seconds": 0.61,
+    "summary": "Error: Invariant NoLeader is violated. Error: The behavior up to this point is: 290 states generated, 110 distinct states found, 63 states left on queue. ",
+    "command": "cd out/tlc/mc && timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/tlc/E/old -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/E_old_NoLeader -config m_NoLeader.cfg MC.tla",
+    "harness": "E-v1 (election patch only; superseded by E)",
+    "outcome": "violation"
+   },
+   {
+    "label": "E_baseline_witness",
+    "spec": "out/tlc/E/baseline",
+    "cfg": "witness",
+    "exit": 255,
+    "seconds": 1.46,
+    "summary": "Error: The third argument of SubSeq must be in the domain of its first argument: Error: The behavior up to this point is: Error: The error occurred when TLC was evaluating the nested 146174 states generated, 40049 distinct states found, 25834 states left on queue. ",
+    "command": "cd out/tlc/mc && timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/tlc/E/baseline -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/E_baseline_witness -config witness.cfg MC.tla",
+    "harness": "E-v1 (election patch only; superseded by E)",
+    "outcome": "TLC error"
+   },
+   {
+    "label": "E_baseline_dead",
+    "spec": "out/tlc/E/baseline",
+    "cfg": "dead",
+    "exit": 255,
+    "seconds": 1.56,
+    "summary": "Error: The third argument of SubSeq must be in the domain of its first argument: Error: The behavior up to this point is: Error: The error occurred when TLC was evaluating the nested 148696 states generated, 42172 distinct states found, 27583 states left on queue. ",
+    "command": "cd out/tlc/mc && timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/tlc/E/baseline -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/E_baseline_dead -config dead.cfg MC.tla",
+    "harness": "E-v1 (election patch only; superseded by E)",
+    "outcome": "TLC error"
+   },
+   {
+    "label": "E_baseline_joint",
+    "spec": "out/tlc/E/baseline",
+    "cfg": "joint",
+    "exit": 255,
+    "seconds": 1.67,
+    "summary": "Error: The third argument of SubSeq must be in the domain of its first argument: Error: The behavior up to this point is: Error: The error occurred when TLC was evaluating the nested 162185 states generated, 45520 distinct states found, 29699 states left on queue. ",
+    "command": "cd out/tlc/mc && timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/tlc/E/baseline -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/E_baseline_joint -config joint.cfg MC.tla",
+    "harness": "E-v1 (election patch only; superseded by E)",
+    "outcome": "TLC error"
+   },
+   {
+    "label": "E_baseline_effects",
+    "spec": "out/tlc/E/baseline",
+    "cfg": "effects",
+    "exit": 255,
+    "seconds": 1.6,
+    "summary": "Error: The third argument of SubSeq must be in the domain of its first argument: Error: The behavior up to this point is: Error: The error occurred when TLC was evaluating the nested 145275 states generated, 40782 distinct states found, 26592 states left on queue. ",
+    "command": "cd out/tlc/mc && timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/tlc/E/baseline -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/E_baseline_effects -config effects.cfg MC.tla",
+    "harness": "E-v1 (election patch only; superseded by E)",
+    "outcome": "TLC error"
+   },
+   {
+    "label": "E_r1_witness",
+    "spec": "out/tlc/E/r1",
+    "cfg": "witness",
+    "exit": 255,
+    "seconds": 1.43,
+    "summary": "Error: The third argument of SubSeq must be in the domain of its first argument: Error: The behavior up to this point is: Error: The error occurred when TLC was evaluating the nested 116510 states generated, 32237 distinct states found, 20436 states left on queue. ",
+    "command": "cd out/tlc/mc && timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/tlc/E/r1 -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/E_r1_witness -config witness.cfg MC.tla",
+    "harness": "E-v1 (election patch only; superseded by E)",
+    "outcome": "TLC error"
+   },
+   {
+    "label": "E_r1_dead",
+    "spec": "out/tlc/E/r1",
+    "cfg": "dead",
+    "exit": 12,
+    "seconds": 1.01,
+    "summary": "Error: Invariant NeverStepDownEnabled is violated. Error: The behavior up to this point is: 14837 states generated, 4566 distinct states found, 2869 states left on queue. ",
+    "command": "cd out/tlc/mc && timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/tlc/E/r1 -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/E_r1_dead -config dead.cfg MC.tla",
+    "harness": "E-v1 (election patch only; superseded by E)",
+    "outcome": "violation"
+   },
+   {
+    "label": "E_r1_joint",
+    "spec": "out/tlc/E/r1",
+    "cfg": "joint",
+    "exit": 12,
+    "seconds": 1.04,
+    "summary": "Error: Invariant NoJointStepDown is violated. Error: The behavior up to this point is: 15369 states generated, 4672 distinct states found, 2919 states left on queue. ",
+    "command": "cd out/tlc/mc && timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/tlc/E/r1 -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/E_r1_joint -config joint.cfg MC.tla",
+    "harness": "E-v1 (election patch only; superseded by E)",
+    "outcome": "violation"
+   },
+   {
+    "label": "E_r1_effects",
+    "spec": "out/tlc/E/r1",
+    "cfg": "effects",
+    "exit": 13,
+    "seconds": 1.56,
+    "summary": "Error: Action property StepDownResetsPending is violated. Error: The behavior up to this point is: 43428 states generated, 12631 distinct states found, 7939 states left on queue. ",
+    "command": "cd out/tlc/mc && timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/tlc/E/r1 -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/E_r1_effects -config effects.cfg MC.tla",
+    "harness": "E-v1 (election patch only; superseded by E)",
+    "outcome": "violation"
+   },
+   {
+    "label": "E_r12_witness",
+    "spec": "out/tlc/E/r12",
+    "cfg": "witness",
+    "exit": 255,
+    "seconds": 1.99,
+    "summary": "Error: The third argument of SubSeq must be in the domain of its first argument: Error: The behavior up to this point is: Error: The error occurred when TLC was evaluating the nested 135813 states generated, 36699 distinct states found, 23091 states left on queue. ",
+    "command": "cd out/tlc/mc && timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/tlc/E/r12 -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/E_r12_witness -config witness.cfg MC.tla",
+    "harness": "E-v1 (election patch only; superseded by E)",
+    "outcome": "TLC error"
+   },
+   {
+    "label": "E_r12_dead",
+    "spec": "out/tlc/E/r12",
+    "cfg": "dead",
+    "exit": 255,
+    "seconds": 1.88,
+    "summary": "Error: The third argument of SubSeq must be in the domain of its first argument: Error: The behavior up to this point is: Error: The error occurred when TLC was evaluating the nested 123049 states generated, 33463 distinct states found, 21120 states left on queue. ",
+    "command": "cd out/tlc/mc && timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/tlc/E/r12 -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/E_r12_dead -config dead.cfg MC.tla",
+    "harness": "E-v1 (election patch only; superseded by E)",
+    "outcome": "TLC error"
+   },
+   {
+    "label": "E_r12_joint",
+    "spec": "out/tlc/E/r12",
+    "cfg": "joint",
+    "exit": 255,
+    "seconds": 1.81,
+    "summary": "Error: The third argument of SubSeq must be in the domain of its first argument: Error: The behavior up to this point is: Error: The error occurred when TLC was evaluating the nested 126264 states generated, 34778 distinct states found, 21972 states left on queue. ",
+    "command": "cd out/tlc/mc && timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/tlc/E/r12 -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/E_r12_joint -config joint.cfg MC.tla",
+    "harness": "E-v1 (election patch only; superseded by E)",
+    "outcome": "TLC error"
+   },
+   {
+    "label": "E_r12_effects",
+    "spec": "out/tlc/E/r12",
+    "cfg": "effects",
+    "exit": 255,
+    "seconds": 1.46,
+    "summary": "Error: The third argument of SubSeq must be in the domain of its first argument: Error: The behavior up to this point is: Error: The error occurred when TLC was evaluating the nested 107072 states generated, 30003 distinct states found, 19072 states left on queue. ",
+    "command": "cd out/tlc/mc && timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/tlc/E/r12 -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/E_r12_effects -config effects.cfg MC.tla",
+    "harness": "E-v1 (election patch only; superseded by E)",
+    "outcome": "TLC error"
+   },
+   {
+    "label": "E_repaired_witness",
+    "spec": "out/tlc/E/repaired",
+    "cfg": "witness",
+    "exit": 255,
+    "seconds": 1.9,
+    "summary": "Error: The third argument of SubSeq must be in the domain of its first argument: Error: The behavior up to this point is: Error: The error occurred when TLC was evaluating the nested 163572 states generated, 45045 distinct states found, 29206 states left on queue. ",
+    "command": "cd out/tlc/mc && timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/tlc/E/repaired -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/E_repaired_witness -config witness.cfg MC.tla",
+    "harness": "E-v1 (election patch only; superseded by E)",
+    "outcome": "TLC error"
+   },
+   {
+    "label": "E_repaired_dead",
+    "spec": "out/tlc/E/repaired",
+    "cfg": "dead",
+    "exit": 255,
+    "seconds": 1.91,
+    "summary": "Error: The third argument of SubSeq must be in the domain of its first argument: Error: The behavior up to this point is: Error: The error occurred when TLC was evaluating the nested 149168 states generated, 41062 distinct states found, 26546 states left on queue. ",
+    "command": "cd out/tlc/mc && timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/tlc/E/repaired -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/E_repaired_dead -config dead.cfg MC.tla",
+    "harness": "E-v1 (election patch only; superseded by E)",
+    "outcome": "TLC error"
+   },
+   {
+    "label": "E_repaired_joint",
+    "spec": "out/tlc/E/repaired",
+    "cfg": "joint",
+    "exit": 255,
+    "seconds": 1.6,
+    "summary": "Error: The third argument of SubSeq must be in the domain of its first argument: Error: The behavior up to this point is: Error: The error occurred when TLC was evaluating the nested 149174 states generated, 42280 distinct states found, 27623 states left on queue. ",
+    "command": "cd out/tlc/mc && timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/tlc/E/repaired -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/E_repaired_joint -config joint.cfg MC.tla",
+    "harness": "E-v1 (election patch only; superseded by E)",
+    "outcome": "TLC error"
+   },
+   {
+    "label": "E_repaired_effects",
+    "spec": "out/tlc/E/repaired",
+    "cfg": "effects",
+    "exit": 255,
+    "seconds": 1.61,
+    "summary": "Error: The third argument of SubSeq must be in the domain of its first argument: Error: The behavior up to this point is: Error: The error occurred when TLC was evaluating the nested 136112 states generated, 38295 distinct states found, 24844 states left on queue. ",
+    "command": "cd out/tlc/mc && timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/tlc/E/repaired -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/E_repaired_effects -config effects.cfg MC.tla",
+    "harness": "E-v1 (election patch only; superseded by E)",
+    "outcome": "TLC error"
+   },
+   {
+    "label": "E_baseline_witness",
+    "spec": "out/tlc/E/baseline",
+    "cfg": "witness",
+    "exit": 12,
+    "seconds": 5.91,
+    "summary": "Progress(14) at 2026-12-21 17:36:34: 807,329 states generated (807,329 s/min), 198,125 distinct states found (198,125 ds/min), 125,449 states left on queue. Error: Invariant NoRemovedLeaderAfterApply is violated. Error: The behavior up to this point is: 1452506 states generated, 339241 distinct states found, 211870 states left on queue. ",
+    "command": "cd out/tlc/mc && timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/tlc/E/baseline -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/E_baseline_witness -config witness.cfg MC.tla",
+    "harness": "E (election quorum + find_conflict append)",
+    "outcome": "violation"
+   },
+   {
+    "label": "E_baseline_dead",
+    "spec": "out/tlc/E/baseline",
+    "cfg": "dead",
+    "exit": 124,
+    "seconds": 180.11,
+    "summary": "Progress(14) at 2026-12-21 17:38:39: 835,076 states generated (835,076 s/min), 204,507 distinct states found (204,507 ds/min), 129,281 states left on queue. Progress(18) at 2026-12-21 17:39:39: 29,114,337 states generated (28,279,261 s/min), 5,166,676 distinct states found (4,962,169 ds/min), 2,816,554 states left on queue. Progress(18) at 2026-12-21 17:40:39: 54,030,303 states generated (24,915,966 s/min), 9,032,634 distinct states found (3,865,958 ds/min), 4,732,828 states left on queue. ",
+    "command": "cd out/tlc/mc && timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/tlc/E/baseline -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/E_baseline_dead -config dead.cfg MC.tla",
+    "harness": "E (election quorum + find_conflict append)",
+    "outcome": "timeout 180s, no violation"
+   },
+   {
+    "label": "E_baseline_joint",
+    "spec": "out/tlc/E/baseline",
+    "cfg": "joint",
+    "exit": 124,
+    "seconds": 180.07,
+    "summary": "Progress(14) at 2026-12-21 17:41:39: 656,110 states generated (656,110 s/min), 164,283 distinct states found (164,283 ds/min), 104,549 states left on queue. Progress(17) at 2026-12-21 17:42:39: 22,343,058 states generated (21,686,948 s/min), 3,993,392 distinct states found (3,829,109 ds/min), 2,184,618 states left on queue. Progress(18) at 2026-12-21 17:43:39: 47,516,037 states generated (25,172,979 s/min), 7,914,451 distinct states found (3,921,059 ds/min), 4,130,442 states left on queue. ",
+    "command": "cd out/tlc/mc && timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/tlc/E/baseline -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/E_baseline_joint -config joint.cfg MC.tla",
+    "harness": "E (election quorum + find_conflict append)",
+    "outcome": "timeout 180s, no violation"
+   },
+   {
+    "label": "E_baseline_effects",
+    "spec": "out/tlc/E/baseline",
+    "cfg": "effects",
+    "exit": 124,
+    "seconds": 180.09,
+    "summary": "Progress(14) at 2026-12-21 17:44:39: 675,374 states generated (675,374 s/min), 169,876 distinct states found (169,876 ds/min), 108,335 states left on queue. Progress(17) at 2026-12-21 17:45:39: 23,790,074 states generated (23,114,700 s/min), 4,313,256 distinct states found (4,143,380 ds/min), 2,383,466 states left on queue. Progress(18) at 2026-12-21 17:46:39: 45,075,245 states generated (21,285,171 s/min), 7,701,256 distinct states found (3,388,000 ds/min), 4,091,738 states left on queue. ",
+    "command": "cd out/tlc/mc && timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/tlc/E/baseline -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/E_baseline_effects -config effects.cfg MC.tla",
+    "harness": "E (election quorum + find_conflict append)",
+    "outcome": "timeout 180s, no violation"
+   },
+   {
+    "label": "E_r1_dead",
+    "spec": "out/tlc/E/r1",
+    "cfg": "dead",
+    "exit": 12,
+    "seconds": 1.42,
+    "summary": "Error: Invariant NeverStepDownEnabled is violated. Error: The behavior up to this point is: 15086 states generated, 4631 distinct states found, 2896 states left on queue. ",
+    "command": "cd out/tlc/mc && timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/tlc/E/r1 -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/E_r1_dead -config dead.cfg MC.tla",
+    "harness": "E (election quorum + find_conflict append)",
+    "outcome": "violation"
+   },
+   {
+    "label": "E_r1_joint",
+    "spec": "out/tlc/E/r1",
+    "cfg": "joint",
+    "exit": 12,
+    "seconds": 1.31,
+    "summary": "Error: Invariant NoJointStepDown is violated. Error: The behavior up to this point is: 15756 states generated, 4756 distinct states found, 2948 states left on queue. ",
+    "command": "cd out/tlc/mc && timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/tlc/E/r1 -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/E_r1_joint -config joint.cfg MC.tla",
+    "harness": "E (election quorum + find_conflict append)",
+    "outcome": "violation"
+   },
+   {
+    "label": "E_r1_effects",
+    "spec": "out/tlc/E/r1",
+    "cfg": "effects",
+    "exit": 13,
+    "seconds": 1.6,
+    "summary": "Error: Action property StepDownResetsPending is violated. Error: The behavior up to this point is: 36640 states generated, 10591 distinct states found, 6649 states left on queue. ",
+    "command": "cd out/tlc/mc && timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/tlc/E/r1 -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/E_r1_effects -config effects.cfg MC.tla",
+    "harness": "E (election quorum + find_conflict append)",
+    "outcome": "violation"
+   },
+   {
+    "label": "E_r12_dead",
+    "spec": "out/tlc/E/r12",
+    "cfg": "dead",
+    "exit": 12,
+    "seconds": 4.46,
+    "summary": "Progress(14) at 2026-12-21 17:47:43: 686,911 states generated (686,911 s/min), 166,404 distinct states found (166,404 ds/min), 101,091 states left on queue. Error: Invariant NeverStepDownEnabled is violated. Error: The behavior up to this point is: 871087 states generated, 205251 distinct states found, 123123 states left on queue. ",
+    "command": "cd out/tlc/mc && timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/tlc/E/r12 -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/E_r12_dead -config dead.cfg MC.tla",
+    "harness": "E (election quorum + find_conflict append)",
+    "outcome": "violation"
+   },
+   {
+    "label": "E_repaired_dead",
+    "spec": "out/tlc/E/repaired",
+    "cfg": "dead",
+    "exit": 12,
+    "seconds": 7.44,
+    "summary": "Progress(13) at 2026-12-21 17:48:45: 392,901 states generated (392,901 s/min), 102,351 distinct states found (102,351 ds/min), 65,627 states left on queue. Error: Invariant NeverStepDownEnabled is violated. Error: The behavior up to this point is: 1233737 states generated, 292255 distinct states found, 182498 states left on queue. ",
+    "command": "cd out/tlc/mc && timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/tlc/E/repaired -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/E_repaired_dead -config dead.cfg MC.tla",
+    "harness": "E (election quorum + find_conflict append)",
+    "outcome": "violation"
+   },
+   {
+    "label": "E_repaired_witness",
+    "spec": "out/tlc/E/repaired",
+    "cfg": "witness",
+    "exit": 12,
+    "seconds": 7.96,
+    "summary": "Progress(13) at 2026-12-21 17:48:45: 296,991 states generated (296,991 s/min), 79,933 distinct states found (79,933 ds/min), 51,674 states left on queue. Error: Invariant NoRemovedLeaderAfterApply is violated. Error: The behavior up to this point is: 1260431 states generated, 300559 distinct states found, 188690 states left on queue. ",
+    "command": "cd out/tlc/mc && timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/tlc/E/repaired -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/E_repaired_witness -config witness.cfg MC.tla",
+    "harness": "E (election quorum + find_conflict append)",
+    "outcome": "violation"
+   },
+   {
+    "label": "E_r12_effects",
+    "spec": "out/tlc/E/r12",
+    "cfg": "effects",
+    "exit": 13,
+    "seconds": 12.47,
+    "summary": "Progress(13) at 2026-12-21 17:48:45: 303,517 states generated (303,517 s/min), 78,589 distinct states found (78,589 ds/min), 48,977 states left on queue. Error: Action property StepDownResetsPending is violated. Error: The behavior up to this point is: 2235831 states generated, 483247 distinct states found, 277912 states left on queue. ",
+    "command": "cd out/tlc/mc && timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/tlc/E/r12 -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/E_r12_effects -config effects.cfg MC.tla",
+    "harness": "E (election quorum + find_conflict append)",
+    "outcome": "violation"
+   },
+   {
+    "label": "E_repaired_joint",
+    "spec": "out/tlc/E/repaired",
+    "cfg": "joint",
+    "exit": 124,
+    "seconds": 180.12,
+    "summary": "Progress(13) at 2026-12-21 17:48:45: 353,054 states generated (353,054 s/min), 93,740 distinct states found (93,740 ds/min), 60,656 states left on queue. Progress(17) at 2026-12-21 17:49:45: 18,394,415 states generated (18,041,361 s/min), 3,424,839 distinct states found (3,331,099 ds/min), 1,922,046 states left on queue. Progress(18) at 2026-12-21 17:50:45: 36,167,692 states generated (17,773,277 s/min), 6,290,815 distinct states found (2,865,976 ds/min), 3,384,705 states left on queue. ",
+    "command": "cd out/tlc/mc && timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/tlc/E/repaired -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/E_repaired_joint -config joint.cfg MC.tla",
+    "harness": "E (election quorum + find_conflict append)",
+    "outcome": "timeout 180s, no violation"
+   },
+   {
+    "label": "E_repaired_effects",
+    "spec": "out/tlc/E/repaired",
+    "cfg": "effects",
+    "exit": 124,
+    "seconds": 180.12,
+    "summary": "Progress(13) at 2026-12-21 17:48:45: 403,229 states generated (403,229 s/min), 103,844 distinct states found (103,844 ds/min), 66,572 states left on queue. Progress(17) at 2026-12-21 17:49:45: 16,381,174 states generated (15,977,945 s/min), 3,074,219 distinct states found (2,970,375 ds/min), 1,735,767 states left on queue. Progress(18) at 2026-12-21 17:50:45: 32,014,495 states generated (15,633,321 s/min), 5,624,983 distinct states found (2,550,764 ds/min), 3,051,694 states left on queue. ",
+    "command": "cd out/tlc/mc && timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/tlc/E/repaired -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/E_repaired_effects -config effects.cfg MC.tla",
+    "harness": "E (election quorum + find_conflict append)",
+    "outcome": "timeout 180s, no violation"
+   },
+   {
+    "label": "E_r12_joint",
+    "spec": "out/tlc/E/r12",
+    "cfg": "joint",
+    "exit": 124,
+    "seconds": 180.13,
+    "summary": "Progress(13) at 2026-12-21 17:48:45: 218,049 states generated (218,049 s/min), 57,024 distinct states found (57,024 ds/min), 35,345 states left on queue. Progress(18) at 2026-12-21 17:49:45: 18,540,311 states generated (18,322,262 s/min), 3,230,439 distinct states found (3,173,415 ds/min), 1,612,681 states left on queue. Progress(19) at 2026-12-21 17:50:45: 36,352,535 states generated (17,812,224 s/min), 5,899,892 distinct states found (2,669,453 ds/min), 2,774,392 states left on queue. ",
+    "command": "cd out/tlc/mc && timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/tlc/E/r12 -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/E_r12_joint -config joint.cfg MC.tla",
+    "harness": "E (election quorum + find_conflict append)",
+    "outcome": "timeout 180s, no violation"
+   },
+   {
+    "label": "raw_baseline_safety",
+    "spec": "new/spec",
+    "cfg": "safety",
+    "exit": 0,
+    "seconds": 2.68,
+    "summary": "Model checking completed. No error has been found. 81557 states generated, 11580 distinct states found, 0 states left on queue. ",
+    "command": "cd out/tlc/mc && timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/new/spec -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/raw_baseline_safety -config safety.cfg MC.tla",
+    "harness": "none (raw spec)",
+    "outcome": "no violation (complete)"
+   },
+   {
+    "label": "raw_repaired_safety",
+    "spec": "out/repaired-spec",
+    "cfg": "safety",
+    "exit": 0,
+    "seconds": 2.93,
+    "summary": "Model checking completed. No error has been found. 81557 states generated, 11580 distinct states found, 0 states left on queue. ",
+    "command": "cd out/tlc/mc && timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/repaired-spec -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/raw_repaired_safety -config safety.cfg MC.tla",
+    "harness": "none (raw spec)",
+    "outcome": "no violation (complete)"
+   },
+   {
+    "label": "raw_old_safety",
+    "spec": "old/spec",
+    "cfg": "safety",
+    "exit": 0,
+    "seconds": 3.07,
+    "summary": "Model checking completed. No error has been found. 81557 states generated, 11580 distinct states found, 0 states left on queue. ",
+    "command": "cd out/tlc/mc && timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/old/spec -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/raw_old_safety -config safety.cfg MC.tla",
+    "harness": "none (raw spec)",
+    "outcome": "no violation (complete)"
+   },
+   {
+    "label": "E_repaired_safety",
+    "spec": "out/tlc/E/repaired",
+    "cfg": "safety",
+    "exit": 124,
+    "seconds": 180.11,
+    "summary": "Progress(13) at 2026-12-21 17:51:58: 104,584 states generated (104,584 s/min), 29,374 distinct states found (29,374 ds/min), 18,688 states left on queue. Progress(17) at 2026-12-21 17:52:58: 7,090,741 states generated (6,986,157 s/min), 1,453,840 distinct states found (1,424,466 ds/min), 857,005 states left on queue. Progress(18) at 2026-12-21 17:53:58: 15,484,808 states generated (8,394,067 s/min), 2,931,597 distinct states found (1,477,757 ds/min), 1,659,274 states left on queue. ",
+    "command": "cd out/tlc/mc && timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/tlc/E/repaired -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/E_repaired_safety -config safety.cfg MC.tla",
+    "harness": "E (election quorum + find_conflict append)",
+    "outcome": "timeout 180s, no violation"
+   },
+   {
+    "label": "E_baseline_safety",
+    "spec": "out/tlc/E/baseline",
+    "cfg": "safety",
+    "exit": 124,
+    "seconds": 180.14,
+    "summary": "Progress(12) at 2026-12-21 17:51:58: 100,058 states generated (100,058 s/min), 28,517 distinct states found (28,517 ds/min), 18,322 states left on queue. Progress(16) at 2026-12-21 17:52:58: 6,899,062 states generated (6,799,004 s/min), 1,400,953 distinct states found (1,372,436 ds/min), 821,749 states left on queue. Progress(17) at 2026-12-21 17:53:58: 15,044,499 states generated (8,145,437 s/min), 2,850,942 distinct states found (1,449,989 ds/min), 1,613,116 states left on queue. ",
+    "command": "cd out/tlc/mc && timeout 180 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=/home/ubuntu/work/out/tlc/E/baseline -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/E_baseline_safety -config safety.cfg MC.tla",
+    "harness": "E (election quorum + find_conflict append)",
+    "outcome": "timeout 180s, no violation"
+   }
+  ]
+ }
+}

@@ -1,0 +1,360 @@
+{
+ "summary": "new/spec Pre-Vote modelling is faithful except two source-backed (pre-existing, carried-forward) deviations R1, R2 in changed actions; both repaired in out/repaired-spec. Model faithfully reproduces a likely code defect (U4/U5 violated); no invariant edited.",
+ "differences": [
+  {
+   "id": "R1",
+   "action": "TickElect",
+   "direction": "model allows step code refuses",
+   "pre_existing_in_old_spec": true,
+   "description": "Single-voter tick is skipped by RaftCore while Engine.candidate is Some; model had no such guard.",
+   "source_evidence": [
+    "new/source/openraft/src/core/raft_core.rs:1986-1998"
+   ],
+   "repair": {
+    "file": "out/repaired-spec/base.tla",
+    "change": "TickElect adds /\\ (MultiVoter(i, effectiveConfig[i]) \\/ ~candidateActive[i])"
+   },
+   "tlc_evidence": [
+    "R1-baseline (violated, depth 3)",
+    "R1-repaired (holds)"
+   ]
+  },
+  {
+   "id": "R2",
+   "action": "HandleVoteResponse",
+   "direction": "model allows steps code refuses",
+   "pre_existing_in_old_spec": true,
+   "description": "RaftCore drops VoteResponse notifications whose candidate_vote leader id differs from the current candidate; model acted on stale responses (adopt vote, clear candidate and pre-candidate, set seenGreaterLog).",
+   "source_evidence": [
+    "new/source/openraft/src/core/raft_core.rs:1443-1457",
+    "new/source/openraft/src/core/raft_core.rs:1795-1799",
+    "new/source/openraft/src/core/raft_core.rs:2040-2063"
+   ],
+   "repair": {
+    "file": "out/repaired-spec/base.tla (+Trace.tla)",
+    "change": "Message gains field cand (MessageC; Message defaults cand=vote); HandleVoteRequest response sets cand=m.vote; HandleVoteResponse gates exact/adopt/seenGreaterLog on fresh(candidateActive and cand term/node = candidateVote term/node); Trace uses cand=candidateVote[nid]"
+   },
+   "tlc_evidence": [
+    "R2-repaired (witness reachable)"
+   ]
+  }
+ ],
+ "not_repaired": [
+  {
+   "id": "D1",
+   "kind": "faithful reproduction of likely code defect (invariant stage)",
+   "description": "pre_candidate survives establish_leader/become_leader; a late Pre-Vote quorum makes the new Leader elect() at term+1. Violates PreVoteNeverDemotesLeader (U4) and NoStalePreCandidateAtLeader (U5).",
+   "source_evidence": [
+    "engine_impl.rs:855-881",
+    "vote_handler/mod.rs:172-222",
+    "engine_impl.rs:516-554",
+    "raft_core.rs:1803-1820"
+   ],
+   "tlc": "Update-hunt-stale-precandidate (both)"
+  },
+  {
+   "id": "P1",
+   "kind": "pre-existing deviation, unrepaired",
+   "action": "StartTransferElection/SendVoteRequest",
+   "description": "leadership_transfer flag never reaches VoteReq (transfer always FALSE); missing vote==current_leader_vote precondition and disable_lease effect; extra InConfig guard.",
+   "source_evidence": [
+    "raft_core.rs:1666-1677",
+    "engine_impl.rs:240-289"
+   ]
+  },
+  {
+   "id": "P2",
+   "kind": "pre-existing restriction, unrepaired",
+   "action": "RefreshServerState",
+   "description": "Guard committed=effective encodes a caller obligation; code refreshes unconditionally with None expectations.",
+   "source_evidence": [
+    "raft_core.rs:1731-1757",
+    "raft/trigger.rs:163-196"
+   ]
+  },
+  {
+   "id": "P3",
+   "kind": "pre-existing abstraction",
+   "description": "InConfig (voters) used where code uses membership contains (voters+learners) for is_leading.",
+   "source_evidence": [
+    "raft_state/mod.rs:453-467"
+   ]
+  },
+  {
+   "id": "A1",
+   "kind": "undeclared assumption",
+   "description": "Default network pre_vote impl synthesizes a grant; model assumes every peer implements pre_vote.",
+   "source_evidence": [
+    "network/v2/network.rs:155-158",
+    "network/vote_trait.rs:34-36"
+   ]
+  }
+ ],
+ "verdicts": {
+  "PreVoteSetting/ReferencePreVoteSetting": "faithful",
+  "LogLE (None=None repair)": "faithful",
+  "MultiVoter": "faithful",
+  "PreVoteCleared/PreVoteClearedIf": "faithful",
+  "DoElect": "faithful",
+  "ElectGuard": "faithful (model bound + pre-existing atomicity abstraction)",
+  "StartElection resetGreater only on tick": "faithful",
+  "PreElect": "faithful",
+  "TickElect": "deviation R1 (repaired)",
+  "TickPreElect": "faithful (rate limit = timing, over-approximated)",
+  "ExternalElect": "faithful",
+  "ExternalPreElect": "faithful",
+  "StartTransferElection": "changed part faithful; pre-existing deviations P1",
+  "SendPreVoteRequest": "faithful",
+  "FinishPreVoteBroadcast": "faithful",
+  "HandlePreVoteRequest": "faithful (confirmed by integration test)",
+  "HandlePreVoteResponse": "faithful (term bound is model bound)",
+  "HandleVoteRequest": "faithful (clearing)",
+  "HandleVoteResponse": "deviation R2 (repaired)",
+  "HandleAppendEntries": "faithful",
+  "RefreshServerState": "clearing faithful; pre-existing guard P2",
+  "Restart": "faithful",
+  "PersistVote/SendVoteRequest/FinishVoteBroadcast/others (UNCHANGED preVoteVars)": "faithful"
+ },
+ "tlc_runs": [
+  {
+   "label": "R1-baseline",
+   "spec": "new/spec",
+   "module": "out/checks/ChecksR1.tla",
+   "cfg": "out/checks/ChecksR1.cfg",
+   "timeout_s": 175,
+   "duration_s": 0,
+   "result": "invariant NoTickWhileSingleVoterCandidate violated, depth 3 (expected: deviation witness)",
+   "command": "timeout 175 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=<specdir> -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -noGenerateSpecTE -workers 4 -metadir out/tlc-meta/<label> -config <cfg> <module>",
+   "log": "out/logs/tlc_R1-baseline.log"
+  },
+  {
+   "label": "R1-repaired",
+   "spec": "out/repaired-spec",
+   "module": "out/checks/ChecksR1.tla",
+   "cfg": "out/checks/ChecksR1.cfg",
+   "timeout_s": 175,
+   "duration_s": 1,
+   "result": "no error, exhaustive, 322 distinct states",
+   "command": "timeout 175 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=<specdir> -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -noGenerateSpecTE -workers 4 -metadir out/tlc-meta/<label> -config <cfg> <module>",
+   "log": "out/logs/tlc_R1-repaired.log"
+  },
+  {
+   "label": "R2-repaired",
+   "spec": "out/repaired-spec",
+   "module": "out/checks/ChecksR2.tla",
+   "cfg": "out/checks/ChecksR2.cfg",
+   "timeout_s": 175,
+   "duration_s": 5,
+   "result": "invariant NoStaleVoteRespWouldAct violated (expected: reachable stale VoteResp the baseline would act on)",
+   "command": "timeout 175 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=<specdir> -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -noGenerateSpecTE -workers 4 -metadir out/tlc-meta/<label> -config <cfg> <module>",
+   "log": "out/logs/tlc_R2-repaired.log"
+  },
+  {
+   "label": "Update-hunt-stale-precandidate-baseline",
+   "spec": "new/spec",
+   "module": "Update.tla",
+   "cfg": "Update-hunt-stale-precandidate.cfg",
+   "timeout_s": 100,
+   "duration_s": 11,
+   "result": "PreVoteNeverDemotesLeader violated, depth 17 (faithful reproduction of code behaviour)",
+   "command": "timeout 100 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=<specdir> -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -noGenerateSpecTE -workers 4 -metadir out/tlc-meta/<label> -config <cfg> <module>",
+   "log": "out/logs/tlc_Update-hunt-stale-precandidate-baseline.log"
+  },
+  {
+   "label": "Update-hunt-stale-precandidate-repaired",
+   "spec": "out/repaired-spec",
+   "module": "Update.tla",
+   "cfg": "Update-hunt-stale-precandidate.cfg",
+   "timeout_s": 100,
+   "duration_s": 11,
+   "result": "PreVoteNeverDemotesLeader violated, depth 17",
+   "command": "timeout 100 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=<specdir> -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -noGenerateSpecTE -workers 4 -metadir out/tlc-meta/<label> -config <cfg> <module>",
+   "log": "out/logs/tlc_Update-hunt-stale-precandidate-repaired.log"
+  },
+  {
+   "label": "Canary-CanaryNoPreVoteElection-baseline",
+   "spec": "new/spec",
+   "module": "Update.tla",
+   "cfg": "Canary-CanaryNoPreVoteElection.cfg",
+   "timeout_s": 100,
+   "duration_s": 1,
+   "result": "canary violated (reachable)",
+   "command": "timeout 100 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=<specdir> -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -noGenerateSpecTE -workers 4 -metadir out/tlc-meta/<label> -config <cfg> <module>",
+   "log": "out/logs/tlc_Canary-CanaryNoPreVoteElection-baseline.log"
+  },
+  {
+   "label": "Canary-CanaryNoPreVoteElection-repaired",
+   "spec": "out/repaired-spec",
+   "module": "Update.tla",
+   "cfg": "Canary-CanaryNoPreVoteElection.cfg",
+   "timeout_s": 100,
+   "duration_s": 1,
+   "result": "canary violated (reachable)",
+   "command": "timeout 100 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=<specdir> -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -noGenerateSpecTE -workers 4 -metadir out/tlc-meta/<label> -config <cfg> <module>",
+   "log": "out/logs/tlc_Canary-CanaryNoPreVoteElection-repaired.log"
+  },
+  {
+   "label": "MC-membership-baseline",
+   "spec": "new/spec",
+   "module": "MC.tla",
+   "cfg": "MC-membership.cfg",
+   "timeout_s": 100,
+   "duration_s": 101,
+   "result": "timeout, no violation, ~1.11M distinct",
+   "command": "timeout 100 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=<specdir> -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -noGenerateSpecTE -workers 4 -metadir out/tlc-meta/<label> -config <cfg> <module>",
+   "log": "out/logs/tlc_MC-membership-baseline.log"
+  },
+  {
+   "label": "MC-membership-repaired",
+   "spec": "out/repaired-spec",
+   "module": "MC.tla",
+   "cfg": "MC-membership.cfg",
+   "timeout_s": 100,
+   "duration_s": 100,
+   "result": "timeout, no violation, ~1.07M distinct",
+   "command": "timeout 100 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=<specdir> -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -noGenerateSpecTE -workers 4 -metadir out/tlc-meta/<label> -config <cfg> <module>",
+   "log": "out/logs/tlc_MC-membership-repaired.log"
+  },
+  {
+   "label": "Update-hunt-next-term-baseline",
+   "spec": "new/spec",
+   "module": "Update.tla",
+   "cfg": "Update-hunt-next-term.cfg",
+   "timeout_s": 100,
+   "duration_s": 77,
+   "result": "aborted: shared disk full (no model verdict)",
+   "command": "timeout 100 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=<specdir> -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -noGenerateSpecTE -workers 4 -metadir out/tlc-meta/<label> -config <cfg> <module>",
+   "log": "out/logs/tlc_Update-hunt-next-term-baseline.log"
+  },
+  {
+   "label": "Update-hunt-next-term-repaired",
+   "spec": "out/repaired-spec",
+   "module": "Update.tla",
+   "cfg": "Update-hunt-next-term.cfg",
+   "timeout_s": 100,
+   "duration_s": 100,
+   "result": "timeout, no violation, ~0.89M distinct",
+   "command": "timeout 100 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=<specdir> -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -noGenerateSpecTE -workers 4 -metadir out/tlc-meta/<label> -config <cfg> <module>",
+   "log": "out/logs/tlc_Update-hunt-next-term-repaired.log"
+  },
+  {
+   "label": "Update-focus-noU4-baseline",
+   "spec": "new/spec",
+   "module": "Update.tla",
+   "cfg": "Update-focus-noU4.cfg",
+   "timeout_s": 60,
+   "duration_s": 60,
+   "result": "timeout, no violation",
+   "command": "timeout 60 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=<specdir> -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -noGenerateSpecTE -workers 4 -metadir out/tlc-meta/<label> -config <cfg> <module>",
+   "log": "out/logs/tlc_Update-focus-noU4-baseline.log"
+  },
+  {
+   "label": "Update-focus-noU4-repaired",
+   "spec": "out/repaired-spec",
+   "module": "Update.tla",
+   "cfg": "Update-focus-noU4.cfg",
+   "timeout_s": 60,
+   "duration_s": 60,
+   "result": "timeout, no violation",
+   "command": "timeout 60 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=<specdir> -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -noGenerateSpecTE -workers 4 -metadir out/tlc-meta/<label> -config <cfg> <module>",
+   "log": "out/logs/tlc_Update-focus-noU4-repaired.log"
+  },
+  {
+   "label": "Update-full-noU4-baseline",
+   "spec": "new/spec",
+   "module": "Update.tla",
+   "cfg": "Update-full-noU4.cfg",
+   "timeout_s": 60,
+   "duration_s": 60,
+   "result": "timeout, no violation",
+   "command": "timeout 60 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=<specdir> -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -noGenerateSpecTE -workers 4 -metadir out/tlc-meta/<label> -config <cfg> <module>",
+   "log": "out/logs/tlc_Update-full-noU4-baseline.log"
+  },
+  {
+   "label": "Update-full-noU4-repaired",
+   "spec": "out/repaired-spec",
+   "module": "Update.tla",
+   "cfg": "Update-full-noU4.cfg",
+   "timeout_s": 60,
+   "duration_s": 60,
+   "result": "timeout, no violation",
+   "command": "timeout 60 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=<specdir> -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -noGenerateSpecTE -workers 4 -metadir out/tlc-meta/<label> -config <cfg> <module>",
+   "log": "out/logs/tlc_Update-full-noU4-repaired.log"
+  },
+  {
+   "label": "MC-baseline",
+   "spec": "new/spec",
+   "module": "MC.tla",
+   "cfg": "MC.cfg",
+   "timeout_s": 60,
+   "duration_s": 60,
+   "result": "timeout, no violation",
+   "command": "timeout 60 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=<specdir> -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -noGenerateSpecTE -workers 4 -metadir out/tlc-meta/<label> -config <cfg> <module>",
+   "log": "out/logs/tlc_MC-baseline.log"
+  },
+  {
+   "label": "MC-repaired",
+   "spec": "out/repaired-spec",
+   "module": "MC.tla",
+   "cfg": "MC.cfg",
+   "timeout_s": 60,
+   "duration_s": 60,
+   "result": "timeout, no violation",
+   "command": "timeout 60 java -XX:+UseParallelGC -Xmx2G -DTLA-Library=<specdir> -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -noGenerateSpecTE -workers 4 -metadir out/tlc-meta/<label> -config <cfg> <module>",
+   "log": "out/logs/tlc_MC-repaired.log"
+  },
+  {
+   "label": "baseline_MC_first_attempt",
+   "spec": "new/spec",
+   "cfg": "MC.cfg",
+   "duration_s": 134,
+   "result": "aborted: disk full; metadir was /tmp (deleted; rule deviation noted)",
+   "log": "out/logs/tlc_baseline_MC.log"
+  }
+ ],
+ "cargo_runs": [
+  {
+   "command": "timeout 1500 cargo test --offline -p openraft --lib --no-run",
+   "cwd": "new/source",
+   "duration_s": 14.8,
+   "result": "built",
+   "log": "out/logs/cargo_build_lib.log"
+  },
+  {
+   "command": "timeout 300 cargo test --offline -p openraft --lib -- --test-threads=2 pre_vote pre_elect elect_test handle_vote_resp refresh_server_state",
+   "cwd": "new/source",
+   "duration_s": 0.19,
+   "result": "18 passed",
+   "log": "out/logs/cargo_existing_prevote.log"
+  },
+  {
+   "command": "timeout 900 cargo test --offline -p tests --test model_conformance -- --test-threads=2",
+   "cwd": "new/source",
+   "duration_s": 12.5,
+   "result": "1 passed (pre_vote_request_guard_boundaries)",
+   "log": "out/logs/cargo_model_conformance.log",
+   "added_file": "new/source/tests/tests/model_conformance/main.rs"
+  },
+  {
+   "command": "timeout 900 cargo test --offline -p tests --test elect -- --test-threads=2",
+   "cwd": "new/source",
+   "duration_s": 8.9,
+   "result": "8 passed (incl. 6 t12_pre_vote)",
+   "log": "out/logs/cargo_elect.log"
+  }
+ ],
+ "artifacts": {
+  "repaired_spec": "out/repaired-spec/",
+  "repair_diff": "out/repair.diff",
+  "checks": "out/checks/",
+  "added_test": "out/tests/model_conformance_main.rs"
+ },
+ "limitations": [
+  "no trace validation run",
+  "RaftCore-level repairs evidenced by code reading + TLC witnesses, not executable tests",
+  "bounded/partial TLC only; shared disk ~1-2GB free",
+  "timing abstracted (election timeout, pre-vote rate limit, lease)",
+  "DropMessage can drop local self-vote notification (liveness only)",
+  "pre-existing deviations P1-P3 and assumption A1 unrepaired"
+ ]
+}

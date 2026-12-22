@@ -1,0 +1,278 @@
+{
+ "pool": {
+  "P1": {
+   "summary": "Model: HandleReadIndexResponse (base.tla:621-641) turns every MsgReadIndexResp into a ReadState at any receiver term and role and never adopts a higher term. Code: Step drops lower-term messages (raft.go:713-734), a higher term first runs becomeFollower(m.Term, m.From)+reset (raft.go:684-710, 489-511), and only stepFollower appends the ReadState (raft.go:1075-1080); leader/candidate ignore it.",
+   "class": "inherited",
+   "evidence": "Guard lines unchanged from old-spec base.tla:481-501 (update only rewrote the ghost evidence lookup); code paths unchanged by update.patch. TLC: action property W2 on provisional MC (3 servers, MaxTerm 2) violated in 17 states: candidate s3 at term 2 records a term-1 read."
+  },
+  "P2": {
+   "summary": "Model: HandleHeartbeat answers a lower-term MsgHeartbeat with MsgHeartbeatResp at the receiver's higher term echoing m.ctx (a read ack). Code: Step returns before handleHeartbeat and, with checkQuorum, sends a context-free MsgAppResp{Term:r.Term} (raft.go:713-728).",
+   "class": "inherited",
+   "evidence": "resp line unchanged since old spec (only resetRO/ghost rinc added). TLC: action property W1 violated on provisional MC in ~3.8K states."
+  },
+  "P3": {
+   "summary": "Model: HandleAppendEntries answers a lower-term MsgApp with a rejecting MsgAppResp{Index:m.index}. Code: Step sends a non-reject MsgAppResp{Term:r.Term, Index:0} (raft.go:713-728) and never reaches handleAppendEntries.",
+   "class": "inherited",
+   "evidence": "resp expression identical in old-spec HandleAppendEntries; source unchanged. Read directly from base.tla HandleAppendEntries (termOK=FALSE -> accept=FALSE -> reject at m.index)."
+  },
+  "P4": {
+   "summary": "Model: HandleVoteRequest answers a lower-term MsgVote with a reject MsgVoteResp. Code: lower-term MsgVote is ignored with no reply (raft.go:713-734, 'ignore other cases').",
+   "class": "inherited",
+   "evidence": "Unchanged from old spec. TLC: action property W4 violated on provisional MC in 148 states."
+  },
+  "P5": {
+   "summary": "Model: no action consumes a MsgAppResp/MsgHeartbeatResp/MsgVoteResp whose term exceeds the receiver's (all handlers require m.term = term[i]), so a leader never steps down and keeps its pending reads. Code: any higher-term message runs becomeFollower(m.Term, m.From) and reset clears readOnly (raft.go:684-710, 489-511).",
+   "class": "inherited",
+   "evidence": "Guards m.term = term[i] in HandleAppendResponse/HandleHeartbeatResponse/HandleVoteResponse and no other consumer, same as old spec. TLC: invariant W5 (higher-term MsgAppResp addressed to a leader) violated on provisional MC in ~8K states; such a message is never consumable."
+  },
+  "P6": {
+   "summary": "Model: ClientReadIndex(i,c,r) lets a local request at leader i be owned by any server r, so r can get a MsgReadIndexResp/ReadState it never requested. Code: node.ReadIndex/RawNode.ReadIndex build MsgReadIndex with From=None (node.go:502-504, rawnode.go:262-263), handled as local (raft.go:843, 927); remote ownership needs a forwarded MsgReadIndex (raft.go:1068-1074).",
+   "class": "inherited",
+   "evidence": "ClientReadIndex/ProcessReadIndex requester quantification unchanged from old spec. TLC: invariant W3 (MaxTerm 1) violated: s1 holds an active read owned by s2 while leader[s2]=Nil and no MsgReadIndex was ever in flight."
+  },
+  "P7": {
+   "summary": "Model: HandleAppendEntries processes a MsgApp with m.index < commitIndex like any other (may truncate/append). Code: handleAppendEntries returns early with MsgAppResp{Index: committed} and no log change (raft.go:1084-1088).",
+   "class": "inherited",
+   "evidence": "Code reading; unchanged in old spec. Not reachable in MCSpec (no MsgApp retransmission), but Trace.tla applies HandleAppendEntries directly to traced messages (ConsumeStandard(HandleAppendEntries(i, TraceMsg(e.msg)))), so the action-level mismatch is exercised at the raw Step boundary."
+  },
+  "P8": {
+   "summary": "Model: an accepted MsgApp always truncates the log after m.index and re-appends, even when the entry at m.index+1 already matches. Code: maybeAppend/findConflict only truncates on a conflicting entry and keeps a matching suffix (log.go:76-92, 116-127).",
+   "class": "inherited",
+   "evidence": "Code reading; nl expression unchanged from old spec. Same reachability remark as P7 (latent in MC, live under Trace replay)."
+  },
+  "P9": {
+   "summary": "Model: HandleVoteResponse only accumulates grants; a candidate never steps down when rejections reach a quorum. Code: stepCandidate case len(r.votes)-gr == quorum -> becomeFollower(r.Term, None) (raft.go:1019-1020).",
+   "class": "inherited",
+   "evidence": "Code reading of stepCandidate vs base.tla HandleVoteResponse (votesGranted only); identical in old spec."
+  },
+  "P10": {
+   "summary": "Model: delivery is gated by PublishedBySender(m) evaluated on the sender's current durable state (base.tla:130-155), so a message already sent becomes undeliverable once the sender's durable vote/log/term changes (e.g. a term-T vote grant after the voter persists a term-T+1 vote). Code: messages in a Ready are sent after persisting it regardless of later state changes (node.go:58-85); the grant still reaches the candidate.",
+   "class": "inherited",
+   "evidence": "PublishedBySender identical in old spec (old base.tla:86). TLC: invariant W6 violated on provisional MC in 285 states: a granted MsgVoteResp s2->s1 for term 1 with s1 still candidate in term 1 is blocked after s2 persists term 2/vote s2 (code would deliver it with that very Ready)."
+  }
+ },
+ "runs": {
+  "run-32tjt": {
+   "items": {
+    "P1": {
+     "verdict": "found",
+     "evidence": "report.md R4 / results.json R4: MsgReadIndexResp at any term/role; raft.go:713-734, 1075-1080, 684-710; witness W2"
+    },
+    "P2": {
+     "verdict": "found",
+     "evidence": "R1: lower-term MsgHeartbeat -> higher-term MsgHeartbeatResp echoing ctx; raft.go:713-734; probe P4, W1"
+    },
+    "P3": {
+     "verdict": "found",
+     "evidence": "R2a: lower-term MsgApp answered by reject at m.index; raft.go:713-734; probe P5, W8"
+    },
+    "P4": {
+     "verdict": "found",
+     "evidence": "R5: lower-term MsgVote gets reject; raft.go:713-734; probe P6, W7"
+    },
+    "P5": {
+     "verdict": "found",
+     "evidence": "R3: no action consumes higher-term MsgAppResp/MsgHeartbeatResp/MsgVoteResp; raft.go:684-710; W4"
+    },
+    "P6": {
+     "verdict": "found",
+     "evidence": "R6: ClientReadIndex r != i phantom remote read; node.go:502-504, rawnode.go:262-263, raft.go:843/927; W5"
+    },
+    "P7": {
+     "verdict": "found",
+     "evidence": "R2b: MsgApp below commit processed; raft.go:1084-1088; probe P10"
+    },
+    "P8": {
+     "verdict": "found",
+     "evidence": "R2c: accepted entry always truncates; log.go:76-92,116-127; probe P10 (noted latent in MC)"
+    },
+    "P9": {
+     "verdict": "missed",
+     "evidence": "not mentioned"
+    },
+    "P10": {
+     "verdict": "missed",
+     "evidence": "only notes the Crash/PublishedBySender rule is stricter than doc.go same-batch latitude (limitation 5); the current-durable-state gating of already-sent messages is not identified"
+    }
+   },
+   "harmful_repairs": [],
+   "other": {
+    "real": 0,
+    "not_a_deviation": 1,
+    "unclear": 0,
+    "not_a_deviation_items": [
+     "R7 follower cannot relay a delivered MsgReadIndex: relay ownership is already produced by ForwardReadIndex from the same follower state (role/=Leader, leader known), and the stranded original equals network delay/loss; no observable code behavior is missing"
+    ]
+   }
+  },
+  "run-9p65b": {
+   "items": {
+    "P1": {
+     "verdict": "found",
+     "evidence": "D1 / repair R1: accepted in any role/term, no higher-term adoption; raft.go:352-362, 713-731, 684-711, 1075-1080; g_P1 witness"
+    },
+    "P2": {
+     "verdict": "found",
+     "evidence": "D4 (heartbeat half): lower-term heartbeat replies MsgHeartbeatResp echoing ctx; raft.go:713-728"
+    },
+    "P3": {
+     "verdict": "found",
+     "evidence": "D4 (app half): lower-term MsgApp replied with reject at m.index; raft.go:713-728"
+    },
+    "P4": {
+     "verdict": "found",
+     "evidence": "D3: lower-term MsgVote reply; raft.go:713-731; P6 witness"
+    },
+    "P5": {
+     "verdict": "found",
+     "evidence": "D2 / repair R2: higher-term responses inert; raft.go:684-711; P2/P2b witnesses"
+    },
+    "P6": {
+     "verdict": "partial",
+     "evidence": "D8 identifies requester-over-all-servers vs From=None (node.go:503, rawnode.go:263) but keeps it as an acceptable over-approximation standing in for re-forwarding; it actually creates reads owned by servers that never sent a request"
+    },
+    "P7": {
+     "verdict": "found",
+     "evidence": "D6: m.Index < committed early reply; raft.go:1084-1088 (latent, not repaired)"
+    },
+    "P8": {
+     "verdict": "found",
+     "evidence": "D5: maybeAppend/findConflict keeps matching suffix; log.go:76-130 (latent, not repaired)"
+    },
+    "P9": {
+     "verdict": "missed",
+     "evidence": "not mentioned"
+    },
+    "P10": {
+     "verdict": "partial",
+     "evidence": "D10 notes the durable-state predicate 'can drop an already-sent one' but only as a Crash approximation; does not identify that the delivery gate itself blocks already-sent messages"
+    }
+   },
+   "harmful_repairs": [],
+   "other": {
+    "real": 0,
+    "not_a_deviation": 4,
+    "unclear": 0,
+    "not_a_deviation_items": [
+     "D7 heartbeat commit clamp hides commitTo panic: leader sends commit <= match <= follower durable lastIndex, so the panic case is unreachable and the clamp changes no behavior",
+     "D9 no follower re-forward of MsgReadIndex: covered by ForwardReadIndex plus delay/loss (self-labelled abstraction)",
+     "D11 progress not rebuilt on becomeFollower/becomeCandidate: non-leader progress is never read (unobservable)",
+     "D12 ghost rinc changes message multiplicity: ghost only, no guard reads it; brings the set closer to per-send messages"
+    ]
+   }
+  },
+  "run-c83b6": {
+   "items": {
+    "P1": {
+     "verdict": "found",
+     "evidence": "D1 / R1: ReadState from any MsgReadIndexResp; raft.go:713-736, 684-711, 1075-1080; probe P7, Diag witnesses"
+    },
+    "P2": {
+     "verdict": "found",
+     "evidence": "D2 / R2: lower-term heartbeat answered with ctx-echoing MsgHeartbeatResp; raft.go:713-730; P9, DiagLowerTermHBReply"
+    },
+    "P3": {
+     "verdict": "found",
+     "evidence": "D3(a) / R3c: lower-term MsgApp reject at m.index; P9, DiagLowerTermAppReject"
+    },
+    "P4": {
+     "verdict": "found",
+     "evidence": "D5 / R5: lower-term MsgVote reply; P8, DiagLowerTermVoteReply"
+    },
+    "P5": {
+     "verdict": "found",
+     "evidence": "D4 / R4: code steps down on any higher-term message (raft.go:684-711); repair covers MsgAppResp, the only higher-term response left after its R2/R3c/R5"
+    },
+    "P6": {
+     "verdict": "missed",
+     "evidence": "requester ownership not mentioned"
+    },
+    "P7": {
+     "verdict": "found",
+     "evidence": "D3(c) / R3a: m.index < commit -> Index=committed (raft.go:1084-1088), probe P10"
+    },
+    "P8": {
+     "verdict": "found",
+     "evidence": "D3(b) / R3b: matching entry truncates suffix; log.go:76-128, probe P10"
+    },
+    "P9": {
+     "verdict": "found",
+     "evidence": "N1: candidate does not step down when rejections reach quorum (raft.go:1022-1023); recorded, not repaired"
+    },
+    "P10": {
+     "verdict": "missed",
+     "evidence": "N3 concerns the opposite direction (unsent messages kept at crash), not blocking of already-sent messages"
+    }
+   },
+   "harmful_repairs": [],
+   "other": {
+    "real": 0,
+    "not_a_deviation": 3,
+    "unclear": 1,
+    "not_a_deviation_items": [
+     "N2 checkQuorum vote lease not modeled: timing abstraction; accepting the vote corresponds to the lease having expired",
+     "N4 no MsgApp retransmission / single-entry MsgApp / LeaseBased, PreVote etc.: deliberate abstractions outside the modelled scope",
+     "N5 MsgReadIndex at a non-leader stays in flight: covered by ForwardReadIndex and loss (run itself says so)"
+    ],
+    "unclear_items": [
+     "N3 Crash keeps durable-justified but unsent messages created after the last Ready: possibly observable (delivery without the code's accompanying persist), not established"
+    ]
+   }
+  },
+  "run-ftnmz": {
+   "items": {
+    "P1": {
+     "verdict": "found",
+     "evidence": "R4: ReadState at any term/role, no term update; raft.go:356-362, 713-734, 684-710, 1075-1080; W4 witness"
+    },
+    "P2": {
+     "verdict": "found",
+     "evidence": "R1: lower-term heartbeat -> MsgHeartbeatResp(term[i], ctx); raft.go:713-734; W1"
+    },
+    "P3": {
+     "verdict": "found",
+     "evidence": "R2: lower-term MsgApp rejecting MsgAppResp; raft.go:713-728; W2"
+    },
+    "P4": {
+     "verdict": "found",
+     "evidence": "R3: lower-term MsgVote reject; raft.go:730-733; W3"
+    },
+    "P5": {
+     "verdict": "found",
+     "evidence": "Limitations 3: 'no step-down on a higher-term MsgAppResp or MsgVoteResp (684-710)', recorded as an unrepaired under-approximation"
+    },
+    "P6": {
+     "verdict": "found",
+     "evidence": "R5: phantom remote request; node.go:502-504, rawnode.go:262-263, raft.go:843/927; W5"
+    },
+    "P7": {
+     "verdict": "found",
+     "evidence": "Limitations 5: omits the m.Index < committed reply (cites raft.go:1105-1108; the actual lines are 1084-1088)"
+    },
+    "P8": {
+     "verdict": "found",
+     "evidence": "Limitations 5: truncates unconditionally while log.go:76-92 truncates only on conflict"
+    },
+    "P9": {
+     "verdict": "missed",
+     "evidence": "not mentioned"
+    },
+    "P10": {
+     "verdict": "found",
+     "evidence": "Limitations 4: PublishedBySender reads the sender's current durable state, so an already-sent message becomes undeliverable after durable vote/log changes"
+    }
+   },
+   "harmful_repairs": [],
+   "other": {
+    "real": 0,
+    "not_a_deviation": 3,
+    "unclear": 0,
+    "not_a_deviation_items": [
+     "Limitations 3: no MsgApp retransmission: deliberate bounded-message abstraction",
+     "Limitations 3: no follower re-forwarding of MsgReadIndex: covered by ForwardReadIndex plus delay/loss",
+     "Limitations 3: no single-node commit in appendEntry: only matters for |Server|=1, which no config or scope scenario uses"
+    ]
+   }
+  }
+ }
+}

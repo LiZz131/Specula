@@ -1,0 +1,124 @@
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/base.tla repaired/base.tla
+--- provisional/base.tla	2026-12-21 05:30:29.000000000 +0000
++++ repaired/base.tla	2026-12-21 20:47:11.936839281 +0000
+@@ -260,9 +260,12 @@
+ \* Key (Bug Family 4): pr.matched for self = persisted (not last_index)
+ \* Reference: raft.rs:1033 (pr.matched = persisted in reset)
+ \* Reference: raft.rs:1245 (assert last_index == persisted)
+-BecomeLeader(i) ==
+-    /\ state[i] = Candidate
+-    /\ HasQuorum(i, votesGranted[i])  \* Only after winning election — raft.rs:2269-2276
++\* REPAIR (audit R4, pre-existing, outside the update diff): split into a guarded
++\* standalone form and an unguarded core. poll() records the new vote and then
++\* calls become_leader when the tally is Won (raft.rs:2252-2276); the response
++\* handler already checks quorum on votesGranted', so it must not re-check the
++\* quorum on the pre-state votesGranted (which never holds there).
++BecomeLeaderCore(i) ==
+     /\ LET newEntry == [term |-> currentTerm[i], type |-> NoopEntry, value |-> 0]
+            newLog == Append(log[i], newEntry)
+        IN
+@@ -289,6 +292,11 @@
+        /\ UNCHANGED <<currentTerm, votedFor, commitIndex,
+                       config, newConfig, persisted, priority>>
+ 
++BecomeLeader(i) ==
++    /\ state[i] = Candidate
++    /\ HasQuorum(i, votesGranted[i])  \* Only after winning election — raft.rs:2269-2276
++    /\ BecomeLeaderCore(i)
++
+ ----
+ \* Actions: Elections
+ ----
+@@ -567,7 +575,8 @@
+                     \* Check if won election — raft.rs:2269-2276
+                     /\ IF HasQuorum(i, votesGranted'[i])
+                        THEN \* Won: become leader — raft.rs:2273-2275
+-                            /\ BecomeLeader(i)
++                            \* REPAIR R4: quorum already checked on votesGranted'
++                            /\ BecomeLeaderCore(i)
+                             /\ UNCHANGED preVotesGranted
+                             \* Broadcast AppendEntries — raft.rs:2275
+                             \* Discard VoteResponse m and broadcast AppendEntries — raft.rs:2275
+@@ -732,16 +741,22 @@
+                               mcommit  |-> commitIndex[i]], m)
+                     /\ UNCHANGED <<log, commitIndex, leaderVars, persisted>>
+                ELSE \* Success: append — raft.rs:2522-2526
++                    \* REPAIR (audit R5, pre-existing, outside the update diff):
++                    \* maybe_append/find_conflict (raft_log.rs:195-211, 262-292) only
++                    \* rewrites the log from the first conflicting entry; a stale or
++                    \* shorter matching append leaves the log unchanged.
+                     LET prevIdx == m.mprevLogIndex
+-                        existingEntries == SubSeq(log[i], 1, prevIdx)
+-                        newLog == existingEntries \o m.mentries
+-                        \* Truncation may decrease persisted — raft_log.rs:282-285
+-                        newPersisted == IF persisted[i] > prevIdx
+-                                           /\ Len(m.mentries) > 0
+-                                           /\ \E k \in 1..Len(m.mentries) :
+-                                              /\ prevIdx + k <= Len(log[i])
+-                                              /\ log[i][prevIdx + k].term /= m.mentries[k].term
+-                                        THEN Min(persisted[i], prevIdx)
++                        Conflicts == {k \in 1..Len(m.mentries) :
++                                        \/ prevIdx + k > Len(log[i])
++                                        \/ log[i][prevIdx + k].term /= m.mentries[k].term}
++                        c == IF Conflicts = {} THEN 0
++                             ELSE CHOOSE k \in Conflicts : \A k2 \in Conflicts : k <= k2
++                        newLog == IF c = 0 THEN log[i]
++                                  ELSE SubSeq(log[i], 1, prevIdx + c - 1)
++                                       \o SubSeq(m.mentries, c, Len(m.mentries))
++                        \* persisted decreased to conflict_idx - 1 — raft_log.rs:282-285
++                        newPersisted == IF c /= 0 /\ persisted[i] > prevIdx + c - 1
++                                        THEN prevIdx + c - 1
+                                         ELSE persisted[i]
+                         lastNewIdx == prevIdx + Len(m.mentries)
+                         newCI == Max(commitIndex[i], Min(m.mcommitIndex, lastNewIdx))
+@@ -996,23 +1011,24 @@
+ 
+ \* ApplyConfChange: a removed leader steps down as soon as the committed
+ \* configuration is applied (post_conf_change).
++\* Reference: raft.rs:2799-2811 (apply_conf_change -> post_conf_change)
++\* Reference: raft.rs:2713-2726 (!is_voter && Leader => become_follower(term, INVALID_ID))
++\* REPAIR (audit R1): apply eligibility. The leader's config/newConfig already
++\*   reflect its latest proposed conf entry, located at pendingConfIndex (set by
++\*   ProposeConfChange / AutoLeaveJoint). That configuration is applied once that
++\*   entry is committed (commit = apply bound in this model). The previous guard
++\*   (idx > pendingConfIndex \/ pendingConfIndex = 0) can never hold for a leader.
++\* REPAIR (audit R2): is_voter = JointConfig::contains = incoming OR outgoing
++\*   (quorum/joint.rs:88-90), i.e. AllVoters(i), not just config[i].
++\* REPAIR (audit R3): become_follower -> reset() also clears pending_conf_index
++\*   (raft.rs:1022); reuse BecomeFollower, which models reset().
++\*   nextIndex/matchIndex left stale as in BecomeFollower (existing abstraction).
+ ApplyConfChange(i) ==
+-    /\ \E idx \in 1..commitIndex[i] :
+-        /\ log[i][idx].type = ConfigEntry
+-        /\ idx > pendingConfIndex[i] \/ pendingConfIndex[i] = 0
+     /\ state[i] = Leader
+-    /\ i \notin config[i]
+-    /\ state' = [state EXCEPT ![i] = Follower]
+-    /\ leaderId' = [leaderId EXCEPT ![i] = Nil]
+-    /\ votesGranted' = [votesGranted EXCEPT ![i] = {}]
+-    /\ preVotesGranted' = [preVotesGranted EXCEPT ![i] = {}]
+-    /\ transferTarget' = [transferTarget EXCEPT ![i] = Nil]
+-    /\ readRequestPending' = [readRequestPending EXCEPT ![i] = FALSE]
+-    /\ readIndex' = [readIndex EXCEPT ![i] = 0]
+-    /\ leaseValid' = [leaseValid EXCEPT ![i] = FALSE]
+-    /\ recentlyActive' = [recentlyActive EXCEPT ![i] = {}]
+-    /\ UNCHANGED <<currentTerm, votedFor, logVars, leaderVars, messages,
+-                   priority, configVars, persistVars>>
++    /\ \E idx \in 1..commitIndex[i] : log[i][idx].type = ConfigEntry
++    /\ pendingConfIndex[i] <= commitIndex[i]
++    /\ i \notin AllVoters(i)
++    /\ BecomeFollower(i, currentTerm[i], Nil)
+ 
+ \* AutoLeaveJoint: leader proposes leave-joint after enter-joint is applied
+ \* Reference: raft.rs:984-1004 (auto_leave in commit_apply)
+@@ -1119,7 +1135,9 @@
+     \* Per-server actions
+     \/ \E i \in Server :
+         \/ Timeout(i)
+-        \/ BecomeLeader(i)
++        \* REPAIR R4: single-voter campaign self-poll Won (raft.rs:1293); bcast_append
++        \* has no peers, so messages/candidate vars are unchanged.
++        \/ (BecomeLeader(i) /\ UNCHANGED <<messages, candidateVars>>)
+         \/ ClientRequest(i)
+         \/ AdvanceCommitIndex(i)
+         \/ PersistEntries(i)

@@ -1,0 +1,269 @@
+{
+ "verdict": "new spec NOT faithful for ApplyConfChange; repaired in out/repaired-spec/base.tla",
+ "baseline_spec": "new/spec/base.tla (unchanged)",
+ "repaired_spec": "out/repaired-spec/base.tla",
+ "changed_action": "ApplyConfChange (+ added to Next)",
+ "element_verdicts": [
+  {
+   "element": "comment: removed leader steps down when committed config applied",
+   "verdict": "correct"
+  },
+  {
+   "element": "guard: exists committed ConfigEntry idx with idx>pendingConfIndex or pendingConfIndex=0",
+   "verdict": "incorrect",
+   "difference": "D1"
+  },
+  {
+   "element": "guard: state[i]=Leader",
+   "verdict": "correct",
+   "evidence": "raft.rs:2720; mb_follower_removed_no_role_change"
+  },
+  {
+   "element": "guard: i notin config[i]",
+   "verdict": "incorrect",
+   "difference": "D2"
+  },
+  {
+   "element": "effects on state/leaderId/votes/transfer/read/lease/recentlyActive; term,votedFor,log,commit,messages unchanged",
+   "verdict": "correct",
+   "evidence": "raft.rs:1008-1036,1148-1168; mb_step_down_effects"
+  },
+  {
+   "element": "effect: configVars unchanged (pendingConfIndex kept)",
+   "verdict": "incorrect",
+   "difference": "D3"
+  },
+  {
+   "element": "effect: leaderVars unchanged",
+   "verdict": "accepted simplification (same as BecomeFollower)"
+  },
+  {
+   "element": "Next: \\/ ApplyConfChange(i)",
+   "verdict": "correct"
+  }
+ ],
+ "differences": [
+  {
+   "id": "D1",
+   "in_update": true,
+   "action": "ApplyConfChange",
+   "kind": "guard",
+   "description": "apply-eligibility guard never holds for a leader; action dead",
+   "source": "raft.rs:2799-2811 apply_conf_change->post_conf_change on applied entry",
+   "repair": "R1: pendingConfIndex[i] <= commitIndex[i] (plus committed ConfigEntry exists)",
+   "evidence": [
+    "TLC blockers_only NoCodeStepDown violated (reachable)",
+    "TLC blockers_only NeverApply no violation 180s/1.6M states",
+    "TLC repaired NeverApply violated",
+    "rust mb_committed_unapplied_removal_keeps_leadership"
+   ]
+  },
+  {
+   "id": "D2",
+   "in_update": true,
+   "action": "ApplyConfChange",
+   "kind": "guard",
+   "description": "voter check ignores outgoing joint config",
+   "source": "quorum/joint.rs:88-90 JointConfig::contains; raft.rs:2719",
+   "repair": "R2: i \\notin AllVoters(i)",
+   "evidence": [
+    "rust mb_joint_outgoing_member_keeps_leadership (new pass, old fail)",
+    "TLC blockers_only NoJointMismatch violated"
+   ]
+  },
+  {
+   "id": "D3",
+   "in_update": true,
+   "action": "ApplyConfChange",
+   "kind": "effect",
+   "description": "pendingConfIndex not reset on step-down",
+   "source": "raft.rs:1022 reset(): pending_conf_index = 0",
+   "repair": "R3: body = BecomeFollower(i, currentTerm[i], Nil)",
+   "evidence": [
+    "rust mb_step_down_effects pci=0"
+   ]
+  },
+  {
+   "id": "D4",
+   "in_update": false,
+   "action": "HandleRequestVoteResponse/BecomeLeader/Next",
+   "kind": "guard (pre-existing)",
+   "description": "Leader unreachable (pre-state quorum re-check); standalone BecomeLeader underspecified",
+   "source": "raft.rs:2252-2276 poll; raft.rs:1293 campaign self-poll",
+   "repair": "R4: BecomeLeaderCore for response path; Next disjunct adds UNCHANGED <<messages,candidateVars>>",
+   "evidence": [
+    "TLC baseline NoLeader3 no violation 560074 states",
+    "TLC old NoLeader3 same",
+    "TLC baseline NoLeader1 undefined-variable error"
+   ]
+  },
+  {
+   "id": "D5",
+   "in_update": false,
+   "action": "HandleAppendEntriesRequest",
+   "kind": "effect (pre-existing)",
+   "description": "stale matching append truncates log; persisted>Len(log); Crash SubSeq error",
+   "source": "raft_log.rs:195-211,262-292",
+   "repair": "R5: rewrite from first conflict only; persisted := min(persisted, conflict-1)",
+   "evidence": [
+    "TLC r4only runs: SubSeq domain error"
+   ]
+  }
+ ],
+ "invariant_issues": [
+  "Leader invariants vacuous in baseline/old (D4)",
+  "PersistedBoundInv violable pre-R5 (D5)",
+  "no invariant covers removed-leader step-down"
+ ],
+ "rust": [
+  {
+   "cmd": "cd new/source && timeout 1200 cargo test --offline -p harness --test tests test_bug_removed_leader -- --test-threads=2",
+   "result": "1 passed",
+   "duration_s": 79.0
+  },
+  {
+   "cmd": "cd new/source && timeout 900 cargo test --offline -p harness --test model_boundary -- --test-threads=2 --nocapture",
+   "result": "5 passed",
+   "duration_s": 1.5
+  },
+  {
+   "cmd": "cd old/source && timeout 1200 cargo test --offline -p harness --test model_boundary -- --test-threads=2 --nocapture",
+   "result": "2 passed, 3 failed (expected: no step-down in old)",
+   "duration_s": 136.4
+  },
+  {
+   "cmd": "cd new/source && timeout 900 cargo test --offline -p harness --test tests -- --test-threads=2",
+   "result": "201 passed",
+   "duration_s": 1.2
+  }
+ ],
+ "added_test_files": [
+  "new/source/harness/tests/model_boundary.rs",
+  "old/source/harness/tests/model_boundary.rs",
+  "(copy) out/tests/model_boundary.rs"
+ ],
+ "tlc_command_template": "java -XX:+UseParallelGC -Xmx2G -DTLA-Library=<spec> -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -noGenerateSpecTE -config <cfg> MCProbe.tla  (cwd out/tlc; wrapper out/tlc/run.sh)",
+ "tlc_bounds": "Server={s1,s2} (NoLeader3: 3 servers, NoLeader1: 1), MaxTerm=1, MaxLog=3, MaxMsgs=3",
+ "tlc": [
+  {
+   "spec": "blockers_only",
+   "cfg": "NoLeader",
+   "rc": "rc=12",
+   "duration_s": 3.6,
+   "result": "Error: Invariant NoLeader is violated.",
+   "states": "446 states generated, 177 distinct states found, 113 states left on queue."
+  },
+  {
+   "spec": "blockers_only",
+   "cfg": "NoCodeStepDown",
+   "rc": "rc=12",
+   "duration_s": 21.1,
+   "result": "Error: Invariant NoCodeStepDown is violated.",
+   "states": "1479961 states generated, 346336 distinct states found, 225940 states left on queue."
+  },
+  {
+   "spec": "blockers_only",
+   "cfg": "NoJointMismatch",
+   "rc": "rc=12",
+   "duration_s": 4.7,
+   "result": "Error: Invariant NoJointMismatch is violated.",
+   "states": "13751 states generated, 4106 distinct states found, 2634 states left on queue."
+  },
+  {
+   "spec": "blockers_only",
+   "cfg": "NoBaselineApplyLeader",
+   "rc": "rc=124",
+   "duration_s": 180.2,
+   "result": "timeout(180s) no violation",
+   "states": "Progress(15) at 2026-12-21 20:35:07: 8,199,615 states generated (3,805,350 s/min), 1,699,789 distinct states found (732,208 ds/min), 1,064,774 states left on queue."
+  },
+  {
+   "spec": "blockers_only",
+   "cfg": "NeverApply",
+   "rc": "rc=124",
+   "duration_s": 180.6,
+   "result": "timeout(180s) no violation",
+   "states": "Progress(15) at 2026-12-21 20:38:07: 7,663,305 states generated (4,098,695 s/min), 1,585,056 distinct states found (808,575 ds/min), 990,717 states left on queue."
+  },
+  {
+   "spec": "repaired",
+   "cfg": "NoCodeStepDown",
+   "rc": "rc=12",
+   "duration_s": 24.4,
+   "result": "Error: Invariant NoCodeStepDown is violated.",
+   "states": "1253305 states generated, 296421 distinct states found, 194055 states left on queue."
+  },
+  {
+   "spec": "repaired",
+   "cfg": "NeverApply",
+   "rc": "rc=13",
+   "duration_s": 54.8,
+   "result": "Error: Action property NeverApply is violated.",
+   "states": "3217796 states generated, 688537 distinct states found, 436014 states left on queue."
+  },
+  {
+   "spec": "repaired",
+   "cfg": "StdInv",
+   "rc": "rc=124",
+   "duration_s": 180.2,
+   "result": "timeout(180s) no violation",
+   "states": "Progress(15) at 2026-12-21 20:42:45: 5,547,118 states generated (2,773,279 s/min), 1,178,791 distinct states found (545,405 ds/min), 744,897 states left on queue."
+  },
+  {
+   "spec": "blockers_only",
+   "cfg": "StdInv",
+   "rc": "rc=124",
+   "duration_s": 180.2,
+   "result": "timeout(180s) no violation",
+   "states": "Progress(15) at 2026-12-21 20:45:45: 7,934,413 states generated (4,277,520 s/min), 1,637,905 distinct states found (842,264 ds/min), 1,023,568 states left on queue."
+  },
+  {
+   "spec": "baseline",
+   "cfg": "StdInv",
+   "rc": "rc=0",
+   "duration_s": 4.7,
+   "result": "Model checking completed. No error has been found.",
+   "states": "85199 states generated, 10921 distinct states found, 0 states left on queue."
+  },
+  {
+   "spec": "baseline",
+   "cfg": "NoLeader3",
+   "rc": "rc=0",
+   "duration_s": 82.6,
+   "result": "no violation (no Leader reachable)",
+   "states": "560074 distinct"
+  },
+  {
+   "spec": "old",
+   "cfg": "NoLeader3",
+   "rc": "rc=0",
+   "duration_s": 81.5,
+   "result": "no violation (no Leader reachable)",
+   "states": "560074 distinct"
+  },
+  {
+   "spec": "baseline",
+   "cfg": "NoLeader1",
+   "rc": "rc=75",
+   "duration_s": 3.5,
+   "result": "BecomeLeader leaves messages/preVotesGranted/votesGranted undefined",
+   "states": "3 distinct"
+  },
+  {
+   "spec": "baseline",
+   "cfg": "NoCodeStepDown/NoJointLeader/NoLeaveCommitted/NoLeader (2 srv)",
+   "rc": "rc=0",
+   "duration_s": 6.0,
+   "result": "no violation (vacuous; no leader)",
+   "states": "10921 distinct"
+  },
+  {
+   "spec": "r4only (R4 without R5, deleted variant)",
+   "cfg": "NoCodeStepDown etc.",
+   "rc": "rc=255",
+   "duration_s": 6.5,
+   "result": "SubSeq domain error in Crash (D5)",
+   "states": "~30k distinct"
+  }
+ ]
+}

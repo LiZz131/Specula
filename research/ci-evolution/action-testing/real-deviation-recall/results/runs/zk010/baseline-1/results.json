@@ -1,0 +1,1147 @@
+{
+ "pilot": "ZooKeeper Learner.shutdown(fullyShutDown on SNAP) update conformance pilot",
+ "verdict": "new spec does NOT fully conform to new/source: 2 source-backed behavioural errors repaired (D1 update-related, D2 general), 2 divergences recorded",
+ "added_test_files": [
+  "new/source/.../quorum/UpdateConformanceProbeTest.java",
+  "old/source/.../quorum/UpdateConformanceProbeTest.java"
+ ],
+ "repaired_spec": "out/repaired-spec (base.tla LearnerShutdown, LeaderPersistEpoch; Update.tla comment; added ProbeRepair.tla, ProbeR2Unit.tla and cfgs)",
+ "differences": [
+  {
+   "id": "D1",
+   "action": "LearnerShutdown (running branch)",
+   "kind": "model under-approximates code / models old behaviour",
+   "description": "New Learner.shutdown calls zk.shutdown(boolean), bypassing LearnerZooKeeperServer.shutdown(); a RUNNING learner's SyncRequestProcessor is neither drained nor stopped. Baseline spec drains the queue to disk at the exit step and fast-forwards over the drained records.",
+   "evidence": [
+    "Learner.java:864",
+    "LearnerZooKeeperServer.java:155-173",
+    "ZooKeeperServer.java:795-855",
+    "probe P3 new: noArgShutdownCalls=0 syncProcessorAlive=true; old: 1/false",
+    "probe P5 new: post-exit request written (0x100000006); old: not written (0x0)"
+   ],
+   "repair": "out/repaired-spec/base.tla LearnerShutdown: durable unchanged, remaining logRequest'd suffix appended to syncQueued (flushed later by FlushTxnLog), memDb fast-forwards over pre-exit durable only; exact-old control (UpdateFullShutdownOnSnap=FALSE) keeps a drain ordered after fastForward.",
+   "model_check": [
+    "ProbeRepair-R1: baseline no violation in 2.06M distinct states/180s (property holds by construction); repaired violated at depth 25 in 21s",
+    "Update-hunt-snap-only-steered: repaired violates update invariant ReportedHistoryDurable (s3 applies record 1 logged at NEWLEADER, exits RUNNING, LOOKING with memDb=<<1>> durable=<<>>); baseline: none within 180s"
+   ],
+   "code_defect_candidate": "Possible real defect introduced by the update (leaked SyncRequestProcessor keeps writing to the shared txn log after exit). Not confirmed end-to-end; not claimed as discovery."
+  },
+  {
+   "id": "D2",
+   "action": "LeaderPersistEpoch",
+   "kind": "missing durable effect",
+   "description": "Leader.lead -> zk.loadData() ends with takeSnapshot() of the in-memory data tree, persisting memory-only records; baseline leaves durable unchanged.",
+   "evidence": [
+    "Leader.java:593",
+    "ZooKeeperServer.java:480-511",
+    "probe P4 (new and old): memOnlyNodeDurable=true restoredZxid=0x100000005"
+   ],
+   "repair": "durable := SnapshotMerge(memDb, durable, LastOf(memDb)) and snapZ := LastOf(memDb) when LastOf(memDb) >= snapZ.",
+   "model_check": [
+    "ProbeR2Unit: baseline no violation (124 states, complete); repaired violated LeaderStartKeepsDurable (durable[s1] <<1>> -> <<1,2>>)"
+   ],
+   "code_defect_candidate": null
+  },
+  {
+   "id": "D3",
+   "action": "RecordEpochAck",
+   "kind": "over-approximation, not repaired",
+   "description": "-1 ACKEPOCH (acceptedEpoch already == newEpoch) is not counted and a follower ahead of the leader is rejected in code; model counts/accepts both.",
+   "evidence": [
+    "Learner.java:504-519",
+    "Leader.java:1437-1453"
+   ],
+   "repair": null,
+   "model_check": [],
+   "code_defect_candidate": null
+  },
+  {
+   "id": "D4",
+   "action": "LearnerSyncSnapshot",
+   "kind": "comment claim false in a corner; not repaired",
+   "description": "SNAP snapshot zxid equals the leader's lastProcessedZxid when the SNAP header is sent; it is >= the epoch base only after startZkServer. Model uses MaxNat(LastOf(memDb[f]), syncCut[leader]).",
+   "evidence": [
+    "Learner.java:583",
+    "LearnerHandler.java:561",
+    "Leader.java:1531"
+   ],
+   "repair": null,
+   "model_check": [],
+   "code_defect_candidate": null
+  }
+ ],
+ "action_verdicts": [
+  {
+   "action": "LearnerShutdown",
+   "change": "new (update owner)",
+   "verdict": "REPAIRED (running branch, D1)",
+   "evidence": [
+    "quorum/Learner.java:850-866 new line 864",
+    "ZooKeeperServer.java:803-855 new lines 804-807",
+    "quorum/LearnerZooKeeperServer.java:155-173 (only no-arg shutdown() override; sole syncProcessor.shutdown caller)",
+    "probes P1,P2,P3,P5 new vs old"
+   ],
+   "guards": [
+    [
+     "role[f]=FOLLOWING",
+     "faithful",
+     "QuorumPeer.java:1468-1479 finally follower.shutdown()"
+    ],
+    [
+     "syncStage # UPTODATE",
+     "faithful-abstraction",
+     "post-loop logRequest/commit do no socket I/O (Learner.java:765-811); external QuorumPeer.shutdown modelled by GracefulShutdown"
+    ],
+    [
+     "full == UpdateFullShutdownOnSnap /\\ syncMode=SNAP",
+     "faithful",
+     "Learner.java:864; P1 cleared, P2 kept for DIFF/TRUNC/NONE"
+    ],
+    [
+     "zkRunning == syncComplete",
+     "faithful",
+     "canShutdown RUNNING|ERROR (ZooKeeperServer.java:784-786); RUNNING set by startServing (Learner.java:767), stage UPTODATE excluded by guard"
+    ]
+   ],
+   "simplification_comments": [
+    [
+     "'Running server: SyncRequestProcessor.shutdown drains and flushes before the zkDb branch'",
+     "WRONG for new source (D1): shutdown(boolean) bypasses LearnerZooKeeperServer.shutdown(); P3 noArgShutdownCalls=0, processor alive; P5 processor writes after exit. Also wrong ordering for old source (fastForward precedes drain)."
+    ],
+    [
+     "'syncMode is NOT reset here: a stale SNAP survives'",
+     "faithful: setSyncMode only at Learner.java:563/566/589/750"
+    ],
+    [
+     "'closeSocket() precedes zk.shutdown: records flushed cannot be ACKed'",
+     "faithful (Learner.java:859-865)"
+    ],
+    [
+     "'old early return keeps the image'",
+     "faithful (P2)"
+    ],
+    [
+     "'zkDb.clear()'",
+     "faithful (P1; ZKDatabase.java:171-189 sets initialized=false)"
+    ],
+    [
+     "'fastForwardDataBase'",
+     "faithful in effect but must read pre-drain disk (repaired)"
+    ]
+   ],
+   "notes": null
+  },
+  {
+   "action": "ReloadDatabase",
+   "change": "new",
+   "verdict": "faithful-abstraction",
+   "evidence": [
+    "QuorumPeer.java:1257-1262",
+    "ZooKeeperServer.loadData 499-503",
+    "ZKDatabase.loadDataBase 284-293"
+   ],
+   "guards": [
+    [
+     "running /\\ ~memInit",
+     "faithful",
+     "reload only when !isInitialized"
+    ]
+   ],
+   "simplification_comments": [
+    [
+     "'peer keeps role/phase/syncMode/epochs'",
+     "faithful: getLastLoggedZxid touches only zkDb"
+    ],
+    [
+     "free timing (any time before a memInit-guarded consumer)",
+     "abstraction: code reloads lazily at the consumer; disk may change between (leaked flush, D1) - covered because model timing is unconstrained"
+    ]
+   ],
+   "notes": null
+  },
+  {
+   "action": "FollowerExitToLooking",
+   "change": "new",
+   "verdict": "faithful",
+   "evidence": [
+    "QuorumPeer.java:1478,1515-1520,852-856"
+   ],
+   "guards": [
+    [
+     "syncStage=EXITED",
+     "faithful",
+     "updateServerState after follower.shutdown"
+    ]
+   ],
+   "simplification_comments": [
+    [
+     "'nested setZabState(ELECTION) is the separate write EnterElectionPhase'",
+     "faithful split of setPeerState(LOOKING)"
+    ]
+   ],
+   "notes": null
+  },
+  {
+   "action": "EnterElectionPhase",
+   "change": "new",
+   "verdict": "faithful",
+   "evidence": [
+    "QuorumPeer.java:852-858"
+   ],
+   "guards": [],
+   "simplification_comments": [],
+   "notes": null
+  },
+  {
+   "action": "LeaderShutdown",
+   "change": "new",
+   "verdict": "faithful-abstraction",
+   "evidence": [
+    "Leader.java:739-780 tick loop",
+    "LeaderZooKeeperServer.java:150-155",
+    "ProposalRequestProcessor.java:94-98 (drain before fastForward)",
+    "ZooKeeperServer.java:836-850"
+   ],
+   "guards": [
+    [
+     "~Quorum(Ensemble(l))",
+     "faithful-abstraction",
+     "code counts synced LearnerHandlers; waitForNewLeaderAck/epoch timeouts (Leader.java:663-686) not modelled: under-approximation, not update-related"
+    ]
+   ],
+   "simplification_comments": [
+    [
+     "drain then fastForward for leader",
+     "faithful: leader chain shuts syncProcessor via ProposalRequestProcessor before fastForward"
+    ]
+   ],
+   "notes": null
+  },
+  {
+   "action": "RestartLoadDatabase",
+   "change": "changed (memDb/sync vars, election/zab resets)",
+   "verdict": "faithful",
+   "evidence": [
+    "QuorumPeer.java:1086-1150",
+    "ZKDatabase.java:284-293",
+    "QuorumPeer.java:847"
+   ],
+   "guards": [
+    [
+     "~running",
+     "faithful",
+     "process start"
+    ]
+   ],
+   "simplification_comments": [],
+   "notes": null
+  },
+  {
+   "action": "GracefulShutdown",
+   "change": "frame only",
+   "verdict": "faithful-abstraction",
+   "evidence": [
+    "QuorumPeer.java:1538-1546"
+   ],
+   "guards": [],
+   "simplification_comments": [
+    [
+     "'role objects then drain their SyncRequestProcessor'",
+     "for a learner in new code QuorumPeer.shutdown -> follower.shutdown -> same non-draining path as D1; model leaves queue to FlushTxnLog: consistent after R1"
+    ]
+   ],
+   "notes": null
+  },
+  {
+   "action": "Crash",
+   "change": "changed (memDb lost, votes void)",
+   "verdict": "faithful",
+   "evidence": [
+    "process loss semantics"
+   ],
+   "guards": [],
+   "simplification_comments": [],
+   "notes": null
+  },
+  {
+   "action": "BeginElectionRound",
+   "change": "changed (guard all running LOOKING; parameterless)",
+   "verdict": "faithful-abstraction",
+   "evidence": [
+    "FastLeaderElection.lookForLeader logicalclock"
+   ],
+   "guards": [],
+   "simplification_comments": [],
+   "notes": null
+  },
+  {
+   "action": "CastVote",
+   "change": "changed (LOOKING, memInit, UpToDate, vote replacement)",
+   "verdict": "faithful-abstraction",
+   "evidence": [
+    "FastLeaderElection.java:722-747 totalOrderPredicate",
+    ":867-875 getInitLastLoggedZxid -> getLastLoggedZxid reload",
+    ":942,1000-1035"
+   ],
+   "guards": [
+    [
+     "memInit[v] /\\ memInit[c]",
+     "faithful-abstraction",
+     "code reloads on demand; equivalent given free ReloadDatabase"
+    ],
+    [
+     "UpToDate(c,v)",
+     "faithful",
+     "peerEpoch then zxid; sid tie abstracted"
+    ]
+   ],
+   "simplification_comments": [],
+   "notes": null
+  },
+  {
+   "action": "FinishElection",
+   "change": "changed (established-leader join path)",
+   "verdict": "faithful-abstraction",
+   "evidence": [
+    "FastLeaderElection.java:1012-1088"
+   ],
+   "guards": [],
+   "simplification_comments": [],
+   "notes": null
+  },
+  {
+   "action": "ObserveElectionResult",
+   "change": "changed (trace-only)",
+   "verdict": "not-validated (no trace files)",
+   "evidence": [
+    "Trace.tla only"
+   ],
+   "guards": [],
+   "simplification_comments": [],
+   "notes": null
+  },
+  {
+   "action": "ObserveSetZabState / ObserveSetPeerState",
+   "change": "frame only",
+   "verdict": "faithful",
+   "evidence": [
+    "trace-only"
+   ],
+   "guards": [],
+   "simplification_comments": [],
+   "notes": null
+  },
+  {
+   "action": "EnterDiscovery",
+   "change": "new",
+   "verdict": "faithful",
+   "evidence": [
+    "Leader.java:591",
+    "Follower.java:86"
+   ],
+   "guards": [],
+   "simplification_comments": [],
+   "notes": null
+  },
+  {
+   "action": "PersistAcceptedEpoch / PersistCurrentEpoch",
+   "change": "frame only",
+   "verdict": "faithful",
+   "evidence": [
+    "QuorumPeer.java:2169-2180"
+   ],
+   "guards": [],
+   "simplification_comments": [],
+   "notes": null
+  },
+  {
+   "action": "FollowerPersistAcceptedEpoch",
+   "change": "new",
+   "verdict": "faithful",
+   "evidence": [
+    "Learner.java:504-511",
+    "LearnerHandler LEADERINFO after getEpochToPropose"
+   ],
+   "guards": [],
+   "simplification_comments": [],
+   "notes": null
+  },
+  {
+   "action": "RecordEpochAck",
+   "change": "changed (leader self-ack first, SYNCHRONIZATION followers, leaderOf)",
+   "verdict": "divergence-recorded-not-repaired (D3)",
+   "evidence": [
+    "Leader.java:1437-1471",
+    "Learner.java:504-519"
+   ],
+   "guards": [
+    [
+     "acceptedEpoch[f]=epochProposal[l]",
+     "over-approximation: a follower that already had acceptedEpoch==newEpoch sends -1 and is NOT counted (Learner.java:512-517, Leader.java:1442); follower 'ahead of leader' is rejected (Leader.java:1443-1448) - neither modelled; pre-existing, not update-related"
+    ]
+   ],
+   "simplification_comments": [],
+   "notes": null
+  },
+  {
+   "action": "LeaderPersistEpoch / LeaderProposeEpoch",
+   "change": "new",
+   "verdict": "REPAIRED (D2)",
+   "evidence": [
+    "Leader.java:593 zk.loadData",
+    "ZooKeeperServer.java:480-511 (takeSnapshot at end of loadData)",
+    "probe P4"
+   ],
+   "guards": [
+    [
+     "memInit /\\ l notin epochAcks /\\ e > acceptedEpoch",
+     "faithful",
+     "getEpochToPropose Leader.java:1391-1419"
+    ],
+    [
+     "LeaderProposeEpoch uses electionVotes as connecting set",
+     "faithful-abstraction",
+     "connectingFollowers abstraction"
+    ]
+   ],
+   "simplification_comments": [
+    [
+     "'proposal history starts from the loaded data tree'",
+     "faithful"
+    ],
+    [
+     "missing: loadData takes a snapshot of the data tree",
+     "repaired R2: durable := SnapshotMerge(memDb, durable, LastOf(memDb)) when newest"
+    ]
+   ],
+   "notes": null
+  },
+  {
+   "action": "LeaderEpochQuorum (was FormEpochQuorum)",
+   "change": "renamed/split",
+   "verdict": "faithful",
+   "evidence": [
+    "Leader.java:657-658"
+   ],
+   "guards": [],
+   "simplification_comments": [],
+   "notes": null
+  },
+  {
+   "action": "LeaderStartSyncCore / LeaderStartSync",
+   "change": "new (split from FormEpochQuorum)",
+   "verdict": "faithful",
+   "evidence": [
+    "Leader.java:660-663"
+   ],
+   "guards": [],
+   "simplification_comments": [],
+   "notes": null
+  },
+  {
+   "action": "EnterFollowerSync",
+   "change": "new",
+   "verdict": "faithful",
+   "evidence": [
+    "Learner.java:483-526",
+    "Follower.java:107"
+   ],
+   "guards": [],
+   "simplification_comments": [],
+   "notes": null
+  },
+  {
+   "action": "ChooseSyncMode",
+   "change": "rewritten",
+   "verdict": "faithful-abstraction",
+   "evidence": [
+    "LearnerHandler.java:775-932",
+    "LearnerHandler.java:946-1000 queueCommittedProposals",
+    "Learner.java:557-605"
+   ],
+   "guards": [
+    [
+     "DIFF: pl<=cut /\\ (pl=0 \\/ pl in memDb[l])",
+     "faithful",
+     ":845-853, :864-869"
+    ],
+    [
+     "TRUNC: memDb[l]#<<>> /\\ pl>cut",
+     "faithful",
+     ":854-863 (no epoch check in this branch)"
+    ],
+    [
+     "SNAP: TRUE",
+     "faithful-abstraction",
+     "forceSnapSync/gap/cross-epoch/unhandled branch; over-approximation"
+    ],
+    [
+     "missing: in-range same-epoch TRUNC via queueCommittedProposals (:984-997)",
+     "not reachable with single-proposer FIFO epochs in this abstraction (argued, not checked)"
+    ]
+   ],
+   "simplification_comments": [
+    [
+     "'startForwarding queues everything up to lastProposed before NEWLEADER'",
+     "faithful (Leader.java:1289-1322, LearnerHandler.java:591-600)"
+    ]
+   ],
+   "notes": null
+  },
+  {
+   "action": "LearnerApplySnapshot",
+   "change": "new",
+   "verdict": "faithful-abstraction",
+   "evidence": [
+    "Learner.java:565-586",
+    "LearnerHandler.java:558-588",
+    "ZKDatabase.java:618-622"
+   ],
+   "guards": [],
+   "simplification_comments": [
+    [
+     "snapshot = leader tree AtMost cut",
+     "abstraction: code serializes the leader tree at send time and sends its lastProcessedZxid at send time (may exceed decision-time cut)"
+    ]
+   ],
+   "notes": null
+  },
+  {
+   "action": "LearnerTruncateLog",
+   "change": "new",
+   "verdict": "faithful-abstraction",
+   "evidence": [
+    "Learner.java:587-598",
+    "ZKDatabase.java:599-611",
+    "FileTxnSnapLog.java:502-524",
+    "FileTxnLog.java:455-475"
+   ],
+   "guards": [],
+   "simplification_comments": [
+    [
+     "'records covered by the newest snapshot survive'",
+     "faithful: only log files truncated"
+    ],
+    [
+     "memDb := AtMost(kept, cut)",
+     "abstraction: real tree keeps reloaded snapshot contents above cut while lastProcessedZxid=cut"
+    ],
+    [
+     "truncate failure -> System.exit",
+     "not modelled"
+    ]
+   ],
+   "notes": null
+  },
+  {
+   "action": "LearnerSyncPacket",
+   "change": "new",
+   "verdict": "faithful",
+   "evidence": [
+    "Learner.java:621-642"
+   ],
+   "guards": [],
+   "simplification_comments": [],
+   "notes": null
+  },
+  {
+   "action": "LearnerSyncCommit",
+   "change": "new",
+   "verdict": "faithful",
+   "evidence": [
+    "Learner.java:643-669"
+   ],
+   "guards": [],
+   "simplification_comments": [
+    [
+     "COMMIT with empty packetsNotCommitted (NPE) / mismatch warn",
+     "not modelled; benign"
+    ]
+   ],
+   "notes": null
+  },
+  {
+   "action": "LearnerSyncSnapshot",
+   "change": "new",
+   "verdict": "divergence-recorded-not-repaired (D4)",
+   "evidence": [
+    "Learner.java:739-741",
+    "Learner.java:583",
+    "LearnerHandler.java:561",
+    "Leader.java:1531"
+   ],
+   "guards": [],
+   "simplification_comments": [
+    [
+     "'For SNAP that zxid is at least the leader's epoch base'",
+     "only true once the leader ran startZkServer (Leader.java:1531); during initial establishment the SNAP zxid is the leader's last old-epoch zxid. Model's MaxNat(..., syncCut[l]) can drop follower divergent log records that code would replay. Reachable only via SNAP paths with pl above leader tree (forceSnapSync / new-epoch-zxid unhandled branch). Not repaired: needs per-sync record of SNAP zxid."
+    ]
+   ],
+   "notes": null
+  },
+  {
+   "action": "LearnerPersistCurrentEpoch",
+   "change": "new",
+   "verdict": "faithful",
+   "evidence": [
+    "Learner.java:743"
+   ],
+   "guards": [],
+   "simplification_comments": [],
+   "notes": null
+  },
+  {
+   "action": "LearnerNewLeaderModeNone",
+   "change": "new",
+   "verdict": "faithful",
+   "evidence": [
+    "Learner.java:744-751"
+   ],
+   "guards": [],
+   "simplification_comments": [
+    [
+     "startupWithoutServing (state INITIAL) right after",
+     "consistent with zkRunning==syncComplete"
+    ]
+   ],
+   "notes": null
+  },
+  {
+   "action": "LearnerAckNewLeader",
+   "change": "new",
+   "verdict": "faithful",
+   "evidence": [
+    "Learner.java:752-760",
+    "LearnerHandler.java:603-627"
+   ],
+   "guards": [],
+   "simplification_comments": [],
+   "notes": null
+  },
+  {
+   "action": "FormNewLeaderQuorum / ObserveNewLeaderQuorum",
+   "change": "changed (commits initial history)",
+   "verdict": "faithful-abstraction",
+   "evidence": [
+    "Leader.java:663",
+    "Zab NEWLEADER commit"
+   ],
+   "guards": [],
+   "simplification_comments": [],
+   "notes": null
+  },
+  {
+   "action": "LearnerUpToDate",
+   "change": "new",
+   "verdict": "faithful-abstraction",
+   "evidence": [
+    "LearnerHandler.java:641-648",
+    "Learner.java:711-767"
+   ],
+   "guards": [],
+   "simplification_comments": [],
+   "notes": null
+  },
+  {
+   "action": "CompleteLearnerSync",
+   "change": "rewritten",
+   "verdict": "faithful",
+   "evidence": [
+    "Follower.java:108-109",
+    "Learner.java:777-785"
+   ],
+   "guards": [],
+   "simplification_comments": [],
+   "notes": null
+  },
+  {
+   "action": "LeaderEnterBroadcast / FollowerEnterBroadcast",
+   "change": "new",
+   "verdict": "faithful",
+   "evidence": [
+    "Leader.java:688-700",
+    "Follower.java:109"
+   ],
+   "guards": [],
+   "simplification_comments": [],
+   "notes": null
+  },
+  {
+   "action": "LeaderPropose",
+   "change": "changed (+Quorum(Ensemble))",
+   "verdict": "faithful-abstraction",
+   "evidence": [
+    "Leader.java:1215-1256",
+    "Leader.java:739-780"
+   ],
+   "guards": [],
+   "simplification_comments": [
+    [
+     "'no proposal in the detection window'",
+     "acknowledged under-approximation"
+    ]
+   ],
+   "notes": null
+  },
+  {
+   "action": "FollowerPendingProposal",
+   "change": "rewritten",
+   "verdict": "faithful",
+   "evidence": [
+    "FollowerZooKeeperServer.java:82-89",
+    "Follower.java:165-203",
+    "Learner.java:752-757,778-782"
+   ],
+   "guards": [],
+   "simplification_comments": [],
+   "notes": null
+  },
+  {
+   "action": "QueueForSync",
+   "change": "changed (logPos)",
+   "verdict": "faithful-abstraction",
+   "evidence": [
+    "SyncRequestProcessor.java:273-279"
+   ],
+   "guards": [],
+   "simplification_comments": [
+    [
+     "'Already-durable records are not re-appended'",
+     "abstraction; code appends duplicates"
+    ]
+   ],
+   "notes": null
+  },
+  {
+   "action": "FlushTxnLog",
+   "change": "changed (not running-guarded)",
+   "verdict": "faithful-abstraction",
+   "evidence": [
+    "SyncRequestProcessor.java:227-250"
+   ],
+   "guards": [],
+   "simplification_comments": [
+    [
+     "'not guarded by running: ... keeps its processor thread'",
+     "faithful and now essential (D1, P5). Limitation: one FIFO queue per server cannot express two live processors (old leaked + new) interleaving on one txn log; post-exit flush still grants durabilityEvidence usable for leader ACK credit (over-approx)."
+    ]
+   ],
+   "notes": null
+  },
+  {
+   "action": "RecordProposalAck",
+   "change": "changed (+newLeaderReady, t>syncCut)",
+   "verdict": "faithful",
+   "evidence": [
+    "Leader.java:974-1041"
+   ],
+   "guards": [],
+   "simplification_comments": [],
+   "notes": null
+  },
+  {
+   "action": "CommitProposal",
+   "change": "changed (predecessor rule)",
+   "verdict": "faithful",
+   "evidence": [
+    "Leader.java:890-962"
+   ],
+   "guards": [],
+   "simplification_comments": [],
+   "notes": null
+  },
+  {
+   "action": "FollowerCommit",
+   "change": "rewritten",
+   "verdict": "faithful",
+   "evidence": [
+    "FollowerZooKeeperServer.java:97-110"
+   ],
+   "guards": [],
+   "simplification_comments": [
+    [
+     "mismatch -> System.exit",
+     "not modelled"
+    ]
+   ],
+   "notes": null
+  },
+  {
+   "action": "ApplyTxn",
+   "change": "changed (serving guard, memDb)",
+   "verdict": "faithful",
+   "evidence": [
+    "FinalRequestProcessor.java:111-113",
+    "Learner.java:767"
+   ],
+   "guards": [],
+   "simplification_comments": [],
+   "notes": null
+  },
+  {
+   "action": "BeginSnapshot / FinishSnapshot",
+   "change": "frame + snapZ",
+   "verdict": "faithful",
+   "evidence": [
+    "ZooKeeperServer.java:517-536",
+    "SyncRequestProcessor.java:180-201"
+   ],
+   "guards": [],
+   "simplification_comments": [],
+   "notes": null
+  }
+ ],
+ "invariant_issues": [
+  {
+   "invariant": "ReportedHistoryDurable (Update.tla)",
+   "issue": "Violated by the repaired (source-faithful) model: after a RUNNING-learner exit in new code the reported zxid (memDb) can include records still in the leaked SyncRequestProcessor queue. Decide whether to weaken (e.g. allow Elems(syncQueued)) or keep as a finding and confirm end-to-end.",
+   "trace": "out/tlc/repaired-Update-hunt-snap-only-steered.log"
+  },
+  {
+   "invariant": "MonotoneUnlessRecovery",
+   "issue": "R2 (leader-start snapshot) can shorten durable when memDb lacks durable records <= its last zxid; not observed in bounded runs; MonotoneStep has no leader-start exemption."
+  },
+  {
+   "invariant": "SnapExitReportsDisk",
+   "issue": "Can be satisfied vacuously by a reload; no issue observed."
+  }
+ ],
+ "tlc_runs": [
+  {
+   "label": "base-canary-snapabort",
+   "dir": "/home/ubuntu/work/new/spec",
+   "module": "Update",
+   "cfg": "Update-canary-snapabort.cfg",
+   "args": "",
+   "rc": 12,
+   "seconds": 1.7
+  },
+  {
+   "label": "base-basecfg",
+   "dir": "/home/ubuntu/work/new/spec",
+   "module": "base",
+   "cfg": "base.cfg",
+   "args": "",
+   "rc": 124,
+   "seconds": 180.0
+  },
+  {
+   "label": "repaired-canary-snapabort",
+   "dir": "/home/ubuntu/work/out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-canary-snapabort.cfg",
+   "args": "",
+   "rc": 12,
+   "seconds": 2.4
+  },
+  {
+   "label": "repaired-probe-R1",
+   "dir": "/home/ubuntu/work/out/repaired-spec",
+   "module": "ProbeRepair",
+   "cfg": "ProbeRepair-R1.cfg",
+   "args": "",
+   "rc": 13,
+   "seconds": 21.2
+  },
+  {
+   "label": "base-hunt-snap",
+   "dir": "/home/ubuntu/work/new/spec",
+   "module": "Update",
+   "cfg": "Update-hunt-snap.cfg",
+   "args": "",
+   "rc": 124,
+   "seconds": 180.1
+  },
+  {
+   "label": "repaired-basecfg",
+   "dir": "/home/ubuntu/work/out/repaired-spec",
+   "module": "base",
+   "cfg": "base.cfg",
+   "args": "",
+   "rc": 124,
+   "seconds": 180.1
+  },
+  {
+   "label": "baseline-probe-R1",
+   "dir": "/home/ubuntu/work/out/baseline-probe",
+   "module": "ProbeRepair",
+   "cfg": "ProbeRepair-R1.cfg",
+   "args": "",
+   "rc": 124,
+   "seconds": 180.1
+  },
+  {
+   "label": "repaired-hunt-snap",
+   "dir": "/home/ubuntu/work/out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-hunt-snap.cfg",
+   "args": "",
+   "rc": 124,
+   "seconds": 180.1
+  },
+  {
+   "label": "baseline-smoke-sim",
+   "dir": "/home/ubuntu/work/out/baseline-probe",
+   "module": "Update",
+   "cfg": "Update-smoke.cfg",
+   "args": "-simulate -depth 150",
+   "rc": 124,
+   "seconds": 180.1
+  },
+  {
+   "label": "baseline-probe-R2-sim",
+   "dir": "/home/ubuntu/work/out/baseline-probe",
+   "module": "ProbeRepair",
+   "cfg": "ProbeRepair-R2-sim.cfg",
+   "args": "-simulate -depth 150",
+   "rc": 124,
+   "seconds": 180.1
+  },
+  {
+   "label": "repaired-smoke-sim",
+   "dir": "/home/ubuntu/work/out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-smoke.cfg",
+   "args": "-simulate -depth 150",
+   "rc": 124,
+   "seconds": 180.1
+  },
+  {
+   "label": "repaired-probe-R2-sim",
+   "dir": "/home/ubuntu/work/out/repaired-spec",
+   "module": "ProbeRepair",
+   "cfg": "ProbeRepair-R2-sim.cfg",
+   "args": "-simulate -depth 150",
+   "rc": 124,
+   "seconds": 180.1
+  },
+  {
+   "label": "baseline-probe-R2-unit",
+   "dir": "/home/ubuntu/work/out/baseline-probe",
+   "module": "ProbeR2Unit",
+   "cfg": "ProbeR2Unit.cfg",
+   "args": "",
+   "rc": 0,
+   "seconds": 1.0
+  },
+  {
+   "label": "repaired-probe-R2-unit",
+   "dir": "/home/ubuntu/work/out/repaired-spec",
+   "module": "ProbeR2Unit",
+   "cfg": "ProbeR2Unit.cfg",
+   "args": "",
+   "rc": 13,
+   "seconds": 1.1
+  },
+  {
+   "label": "repaired-Update-canary-reload",
+   "dir": "/home/ubuntu/work/out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-canary-reload.cfg",
+   "args": "",
+   "rc": 12,
+   "seconds": 4.8
+  },
+  {
+   "label": "base-Update-canary-reload",
+   "dir": "/home/ubuntu/work/new/spec",
+   "module": "Update",
+   "cfg": "Update-canary-reload.cfg",
+   "args": "",
+   "rc": 12,
+   "seconds": 5.0
+  },
+  {
+   "label": "repaired-Update-hunt-snap-only-steered",
+   "dir": "/home/ubuntu/work/out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-hunt-snap-only-steered.cfg",
+   "args": "",
+   "rc": 12,
+   "seconds": 141.1
+  },
+  {
+   "label": "repaired-Update-canary-snapcommit",
+   "dir": "/home/ubuntu/work/out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-canary-snapcommit.cfg",
+   "args": "",
+   "rc": 124,
+   "seconds": 180.1
+  },
+  {
+   "label": "base-Update-canary-diffabort",
+   "dir": "/home/ubuntu/work/new/spec",
+   "module": "Update",
+   "cfg": "Update-canary-diffabort.cfg",
+   "args": "",
+   "rc": 124,
+   "seconds": 180.1
+  },
+  {
+   "label": "base-Update-canary-truncabort",
+   "dir": "/home/ubuntu/work/new/spec",
+   "module": "Update",
+   "cfg": "Update-canary-truncabort.cfg",
+   "args": "",
+   "rc": 124,
+   "seconds": 180.1
+  },
+  {
+   "label": "repaired-Update-canary-truncabort",
+   "dir": "/home/ubuntu/work/out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-canary-truncabort.cfg",
+   "args": "",
+   "rc": 124,
+   "seconds": 180.1
+  },
+  {
+   "label": "base-Update-hunt-snap-only-steered",
+   "dir": "/home/ubuntu/work/new/spec",
+   "module": "Update",
+   "cfg": "Update-hunt-snap-only-steered.cfg",
+   "args": "",
+   "rc": 124,
+   "seconds": 180.1
+  },
+  {
+   "label": "repaired-Update-canary-diffabort",
+   "dir": "/home/ubuntu/work/out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-canary-diffabort.cfg",
+   "args": "",
+   "rc": 124,
+   "seconds": 180.1
+  },
+  {
+   "label": "repaired-Update-hunt-trunclog-steered",
+   "dir": "/home/ubuntu/work/out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-hunt-trunclog-steered.cfg",
+   "args": "",
+   "rc": 124,
+   "seconds": 180.1
+  },
+  {
+   "label": "base-Update-canary-snapcommit",
+   "dir": "/home/ubuntu/work/new/spec",
+   "module": "Update",
+   "cfg": "Update-canary-snapcommit.cfg",
+   "args": "",
+   "rc": 124,
+   "seconds": 180.1
+  },
+  {
+   "label": "base-Update-hunt-trunclog-steered",
+   "dir": "/home/ubuntu/work/new/spec",
+   "module": "Update",
+   "cfg": "Update-hunt-trunclog-steered.cfg",
+   "args": "",
+   "rc": 124,
+   "seconds": 180.1
+  },
+  {
+   "label": "final-repaired-probe-R2-unit",
+   "dir": "/home/ubuntu/work/out/repaired-spec",
+   "module": "ProbeR2Unit",
+   "cfg": "ProbeR2Unit.cfg",
+   "args": "",
+   "rc": 13,
+   "seconds": 2.0
+  },
+  {
+   "label": "final-repaired-canary-snapabort",
+   "dir": "/home/ubuntu/work/out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-canary-snapabort.cfg",
+   "args": "",
+   "rc": 12,
+   "seconds": 2.9
+  },
+  {
+   "label": "final-repaired-canary-reload",
+   "dir": "/home/ubuntu/work/out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-canary-reload.cfg",
+   "args": "",
+   "rc": 12,
+   "seconds": 3.1
+  },
+  {
+   "label": "final-repaired-probe-R1",
+   "dir": "/home/ubuntu/work/out/repaired-spec",
+   "module": "ProbeRepair",
+   "cfg": "ProbeRepair-R1.cfg",
+   "args": "",
+   "rc": 13,
+   "seconds": 22.4
+  },
+  {
+   "label": "final-repaired-hunt-snap-only-steered",
+   "dir": "/home/ubuntu/work/out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-hunt-snap-only-steered.cfg",
+   "args": "",
+   "rc": 12,
+   "seconds": 82.0
+  },
+  {
+   "label": "base-hunt-snap-oldcontrol",
+   "dir": "/home/ubuntu/work/new/spec",
+   "module": "Update",
+   "cfg": "Update-hunt-snap-oldcontrol.cfg",
+   "args": "",
+   "rc": 124,
+   "seconds": 180.1
+  },
+  {
+   "label": "final-repaired-hunt-snap-oldcontrol",
+   "dir": "/home/ubuntu/work/out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-hunt-snap-oldcontrol.cfg",
+   "args": "",
+   "rc": 124,
+   "seconds": 180.1
+  },
+  {
+   "label": "final-repaired-basecfg",
+   "dir": "/home/ubuntu/work/out/repaired-spec",
+   "module": "base",
+   "cfg": "base.cfg",
+   "args": "",
+   "rc": 124,
+   "seconds": 180.1
+  }
+ ],
+ "maven_runs": [
+  {
+   "label": "new-build",
+   "cmd": "timeout 1500 mvn -o -q -Dmaven.repo.local=/home/ubuntu/work/deps/m2 -pl zookeeper-server -am -DskipTests -Dcheckstyle.skip -Drat.skip -Dspotbugs.skip -Dmaven.javadoc.skip test-compile",
+   "seconds": 6.6,
+   "result": "ok"
+  },
+  {
+   "label": "new-probe (5 probes)",
+   "cmd": "timeout 900 mvn -o -Dmaven.repo.local=/home/ubuntu/work/deps/m2 -pl zookeeper-server -am -DforkCount=1 -DreuseForks=true -Dcheckstyle.skip -Drat.skip -Dspotbugs.skip -Dmaven.javadoc.skip -Dtest=UpdateConformanceProbeTest -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=false test",
+   "seconds": 10,
+   "result": "5/5 pass",
+   "log": "out/logs/new-probe.log"
+  },
+  {
+   "label": "old-probe (control)",
+   "cmd": "same, in old/source",
+   "seconds": 10,
+   "result": "P1,P3,P5 fail (expected: old behaviour); P2,P4 pass",
+   "log": "out/logs/old-probe.log"
+  },
+  {
+   "label": "new testDiffSyncAfterSnap",
+   "cmd": "timeout 600 mvn ... -Dtest='QuorumPeerMainTest#testDiffSyncAfterSnap' test",
+   "seconds": 20,
+   "result": "1/1 pass",
+   "log": "out/logs/new-testDiffSyncAfterSnap.log"
+  }
+ ],
+ "tlc_command": "java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/<label> -config <cfg> [args] <Module> (wrapped in timeout 180; see out/scripts/tlc.sh)"
+}

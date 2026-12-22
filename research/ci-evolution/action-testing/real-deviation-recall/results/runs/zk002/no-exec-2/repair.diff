@@ -1,0 +1,428 @@
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/base.tla repaired/base.tla
+--- provisional/base.tla	2026-12-21 05:30:29.000000000 +0000
++++ repaired/base.tla	2026-12-21 19:13:38.216103480 +0000
+@@ -68,14 +68,16 @@
+           syncStarted,  \* learner consumed a DIFF/TRUNC/SNAP directive in this session
+           pending,      \* FZK:80 pendingTxns of the current FollowerZooKeeperServer
+           nlAckSent,    \* learner processed NEWLEADER and wrote its ACK (L:760)
+-          nlAcks,       \* leader newLeaderProposal ack set (Ldr:1546-1586)
+-          zkState       \* ZooKeeperServer state of the current role session
++          nlAcks,     \* leader newLeaderProposal ack set (Ldr:1546-1586)
++          zkState,      \* ZooKeeperServer state of the current role session
++          nlSlotUsed    \* REPAIR R1: an ACK was written on the current leader
++                        \* stream before the NEWLEADER ACK (LH:612-623 slot)
+ 
+ electionVars == <<role, phase, leaderOf, acceptedEpoch, currentEpoch,
+                   votes, leadersByEpoch, epochSet>>
+ histVars == <<proposed, queued, appended, durable, committed, applied, snapshot>>
+ syncVars == <<syncMode, syncSource, syncJustified, syncBuf, syncCommits,
+-              syncStarted, pending, nlAckSent, nlAcks>>
++              syncStarted, pending, nlAckSent, nlAcks, nlSlotUsed>>
+ 
+ allVars == <<up, role, phase, leaderOf,
+              acceptedEpoch, currentEpoch,
+@@ -86,7 +88,7 @@
+              syncMode, syncSource, syncJustified,
+              usedTxn, rollbackAuthorized,
+              epochSet, syncBuf, syncCommits, syncStarted, pending, nlAckSent,
+-             nlAcks, zkState>>
++             nlAcks, zkState, nlSlotUsed>>
+ 
+ -----------------------------------------------------------------------------
+ (* Helpers *)
+@@ -216,6 +218,7 @@
+     /\ nlAckSent = [s \in Server |-> FALSE]
+     /\ nlAcks = [s \in Server |-> {}]
+     /\ zkState = [s \in Server |-> "NONE"]
++    /\ nlSlotUsed = [s \in Server |-> FALSE]
+ 
+ -----------------------------------------------------------------------------
+ (***************************************************************************)
+@@ -267,6 +270,7 @@
+     /\ pending' = [pending EXCEPT ![s] = <<>>]
+     /\ nlAckSent' = [nlAckSent EXCEPT ![s] = FALSE]
+     /\ nlAcks' = [nlAcks EXCEPT ![s] = {}]
++    /\ nlSlotUsed' = [nlSlotUsed EXCEPT ![s] = FALSE]
+     /\ zkState' = [zkState EXCEPT ![s] = "NONE"]
+     /\ messages' = DropTo(s)
+     /\ UNCHANGED <<up, acceptedEpoch, currentEpoch, leadersByEpoch,
+@@ -342,7 +346,7 @@
+                     leadersByEpoch, proposed, queued, appended, durable,
+                     committed, applied, acked, commitCertified, messages,
+                     syncMode, syncSource, syncJustified, syncBuf, syncCommits,
+-                    nlAckSent, usedTxn, epochSet, zkState, syncStarted, pending>>
++                    nlAckSent, nlSlotUsed, usedTxn, epochSet, zkState, syncStarted, pending>>
+     /\ NoRollback
+ 
+ (* F:86 followLeader(): setZabState(DISCOVERY).                              *)
+@@ -422,7 +426,7 @@
+     /\ UNCHANGED <<up, role, leaderOf, acceptedEpoch, currentEpoch, votes,
+                     leadersByEpoch, histVars, acked, commitCertified,
+                     messages, syncMode, syncSource, syncJustified, syncBuf,
+-                    syncCommits, nlAckSent, usedTxn, epochSet, zkState, syncStarted, pending>>
++                    syncCommits, nlAckSent, nlSlotUsed, usedTxn, epochSet, zkState, syncStarted, pending>>
+     /\ NoRollback
+ 
+ -----------------------------------------------------------------------------
+@@ -441,7 +445,7 @@
+     /\ UNCHANGED <<up, role, leaderOf, acceptedEpoch, currentEpoch, votes,
+                     leadersByEpoch, histVars, acked, commitCertified,
+                     messages, syncMode, syncJustified, syncBuf, syncCommits,
+-                    nlAckSent, nlAcks, usedTxn, epochSet, zkState, syncStarted, pending>>
++                    nlAckSent, nlAcks, nlSlotUsed, usedTxn, epochSet, zkState, syncStarted, pending>>
+     /\ NoRollback
+ 
+ SyncPre(s) ==
+@@ -472,7 +476,7 @@
+                        CommonPrefix(applied[s], LeaderCommitHist(l))]
+     /\ UNCHANGED <<up, electionVars, proposed, queued, appended, durable,
+                     applied, snapshot, acked, commitCertified, messages,
+-                    syncSource, syncJustified, nlAckSent, nlAcks, usedTxn,
++                    syncSource, syncJustified, nlAckSent, nlAcks, nlSlotUsed, usedTxn,
+                     zkState, pending>>
+     /\ rollbackAuthorized' = [x \in Server |-> x = s]
+ 
+@@ -497,7 +501,7 @@
+     /\ syncBuf' = [syncBuf EXCEPT ![s] = Suffix(LeaderHist(l), Len(tgt))]
+     /\ syncCommits' = [syncCommits EXCEPT ![s] = <<>>]
+     /\ UNCHANGED <<up, electionVars, acked, commitCertified, messages,
+-                    syncSource, syncJustified, nlAckSent, nlAcks, usedTxn,
++                    syncSource, syncJustified, nlAckSent, nlAcks, nlSlotUsed, usedTxn,
+                     zkState, pending>>
+     /\ rollbackAuthorized' = [x \in Server |-> x = s]
+ 
+@@ -521,7 +525,7 @@
+     /\ syncCommits' = [syncCommits EXCEPT ![s] = <<>>]
+     /\ UNCHANGED <<up, electionVars, proposed, queued, appended, durable,
+                     snapshot, acked, commitCertified, messages, syncSource,
+-                    syncJustified, nlAckSent, nlAcks, usedTxn, zkState, pending>>
++                    syncJustified, nlAckSent, nlAcks, nlSlotUsed, usedTxn, zkState, pending>>
+     /\ rollbackAuthorized' = [x \in Server |-> x = s]
+ 
+ (* NEWLEADER and UPTODATE are read by the same learner thread; no packet is  *)
+@@ -549,7 +553,7 @@
+     /\ messages' = messages \ {m}
+     /\ UNCHANGED <<up, electionVars, histVars, acked, commitCertified,
+                     syncMode, syncSource, syncJustified, syncCommits,
+-                    nlAckSent, nlAcks, usedTxn, zkState, syncStarted, pending>>
++                    nlAckSent, nlAcks, nlSlotUsed, usedTxn, zkState, syncStarted, pending>>
+     /\ NoRollback
+ 
+ (* L:643-669 COMMIT during synchronization: applied in memory while         *)
+@@ -577,7 +581,7 @@
+     /\ messages' = messages \ {m}
+     /\ UNCHANGED <<up, electionVars, proposed, queued, appended, durable,
+                     snapshot, acked, commitCertified, syncMode, syncSource,
+-                    syncJustified, nlAckSent, nlAcks, usedTxn, zkState, syncStarted, pending>>
++                    syncJustified, nlAckSent, nlAcks, nlSlotUsed, usedTxn, zkState, syncStarted, pending>>
+     /\ NoRollback
+ 
+ (* NEWLEADER, part 1 (L:726-746): SNAP/TRUNC take a snapshot of the data     *)
+@@ -606,7 +610,7 @@
+     /\ UNCHANGED <<up, role, phase, leaderOf, acceptedEpoch, votes,
+                     leadersByEpoch, committed, applied, acked,
+                     commitCertified, messages, syncMode, syncSource,
+-                    syncBuf, syncCommits, nlAckSent, nlAcks, usedTxn,
++                    syncBuf, syncCommits, nlAckSent, nlAcks, nlSlotUsed, usedTxn,
+                     epochSet, zkState, syncStarted, pending>>
+ 
+ (* UPDATE-MAP                                                                *)
+@@ -620,7 +624,7 @@
+     /\ syncMode' = [syncMode EXCEPT ![s] = "NONE"]
+     /\ UNCHANGED <<up, electionVars, histVars, acked, commitCertified,
+                     messages, syncSource, syncJustified, syncBuf, syncCommits,
+-                    nlAckSent, nlAcks, usedTxn, zkState, syncStarted, pending>>
++                    nlAckSent, nlAcks, nlSlotUsed, usedTxn, zkState, syncStarted, pending>>
+     /\ NoRollback
+ 
+ (* UPDATE-MAP                                                                *)
+@@ -659,7 +663,7 @@
+     /\ syncBuf' = [syncBuf EXCEPT ![s] = Tail(@)]
+     /\ UNCHANGED <<up, electionVars, appended, durable, committed, applied,
+                     snapshot, acked, commitCertified, messages, syncMode,
+-                    syncSource, syncJustified, syncCommits, nlAckSent, nlAcks,
++                    syncSource, syncJustified, syncCommits, nlAckSent, nlAcks, nlSlotUsed,
+                     usedTxn, zkState, syncStarted>>
+     /\ NoRollback
+ 
+@@ -676,21 +680,29 @@
+     /\ syncBuf[s] = <<>>
+     /\ l \in Server
+     /\ nlAckSent' = [nlAckSent EXCEPT ![s] = TRUE]
+-    /\ messages' = messages \cup
+-          {[kind |-> "nlack", from |-> s, to |-> l, id |-> Nil,
+-            epoch |-> acceptedEpoch[s]]}
++    \* REPAIR R1: if a SendAckRequestProcessor ACK already occupied the
++    \* LearnerHandler's first-ACK slot (nlSlotUsed), this NEWLEADER ACK is read
++    \* later by the LH main loop and dropped by Ldr:988-995 processAck
++    \* ((zxid & 0xffffffff) == 0); it never reaches waitForNewLeaderAck.
++    /\ messages' = IF nlSlotUsed[s] THEN messages
++                   ELSE messages \cup
++                          {[kind |-> "nlack", from |-> s, to |-> l, id |-> Nil,
++                            epoch |-> acceptedEpoch[s]]}
+     /\ UNCHANGED <<up, electionVars, histVars, acked, commitCertified,
+                     syncMode, syncSource, syncJustified, syncBuf, syncCommits,
+-                    nlAcks, usedTxn, zkState, syncStarted, pending>>
++                    nlAcks, nlSlotUsed, usedTxn, zkState, syncStarted, pending>>
+     /\ NoRollback
+ 
+ (* LH:613-624 first packet after NEWLEADER; Ldr:1546-1586 addAck while the   *)
+ (* NEWLEADER quorum is not formed (later acks are consumed without effect).  *)
++(* REPAIR R1: an "nlack" whose id /= Nil is a proposal ACK that occupied the  *)
++(* first-ACK slot; Ldr:1556-1563 rejects its zxid (/= newLeaderZxid).        *)
+ ReceiveNewLeaderAck(m) ==
+     LET l == m.to IN
+     /\ m \in messages /\ m.kind = "nlack"
+     /\ up[l]
+     /\ nlAcks' = IF /\ role[l] = "leading"
++                    /\ m.id = Nil
+                     /\ acceptedEpoch[l] = m.epoch
+                     /\ zkState[l] = "NONE"
+                  THEN [nlAcks EXCEPT ![l] = @ \cup {m.from}]
+@@ -698,7 +710,7 @@
+     /\ messages' = messages \ {m}
+     /\ UNCHANGED <<up, electionVars, histVars, acked, commitCertified,
+                     syncMode, syncSource, syncJustified, syncBuf, syncCommits,
+-                    nlAckSent, usedTxn, zkState, syncStarted, pending>>
++                    nlAckSent, nlSlotUsed, usedTxn, zkState, syncStarted, pending>>
+     /\ NoRollback
+ 
+ (* LH:635-643 the leader sends UPTODATE after waitForStartup; L:711-725      *)
+@@ -736,7 +748,7 @@
+     /\ UNCHANGED <<up, electionVars, proposed, queued, appended, durable,
+                     applied, snapshot, acked, commitCertified, messages,
+                     syncMode, syncSource, syncJustified, syncBuf, nlAckSent,
+-                    nlAcks, usedTxn, zkState, syncStarted>>
++                    nlAcks, nlSlotUsed, usedTxn, zkState, syncStarted>>
+     /\ NoRollback
+ 
+ (* F:110 setZabState(BROADCAST) after syncWithLeader returns.                *)
+@@ -819,7 +831,7 @@
+     /\ UNCHANGED <<up, electionVars, appended, durable, committed, applied,
+                     snapshot, acked, commitCertified, syncMode, syncSource,
+                     syncJustified, syncBuf, syncCommits, syncStarted, nlAckSent,
+-                    nlAcks, usedTxn, zkState>>
++                    nlAcks, nlSlotUsed, usedTxn, zkState>>
+     /\ NoRollback
+ 
+ (* SRP:181-183 ZKDatabase.append (buffered FileTxnLog stream).               *)
+@@ -834,6 +846,17 @@
+ 
+ (* SRP:227-249 flush: ZKDatabase.commit (fsync) then the ACK processor       *)
+ (* (leader AckRequestProcessor / learner SendAckRequestProcessor).           *)
++(* REPAIR R1 (updated L:751-760): the learner's SyncRequestProcessor now runs *)
++(* before the NEWLEADER ACK is written.  The ACK of a record logged in this   *)
++(* window (SendAckRequestProcessor:41-60, Learner.writePacket) can precede    *)
++(* the NEWLEADER ACK on the FIFO stream; the first such ACK is consumed by    *)
++(* LH:612-623 as the NEWLEADER ACK (rejected by zxid in Ldr:1556-1563, or     *)
++(* ignored if quorumFormed) and is not processed by processAck.               *)
++NewLeaderSlotAck(s, e) ==
++    /\ role[s] = "following" /\ phase[s] = "sync"
++    /\ InNewLeaderWindow(s) /\ zkState[s] = "INITIAL"
++    /\ e \in Range(pending[s])
++    /\ ~nlSlotUsed[s]
+ FsyncOne(s) ==
+     /\ up[s]
+     /\ Len(durable[s]) < Len(appended[s])
+@@ -842,16 +865,24 @@
+        /\ IF role[s] = "leading"
+           THEN /\ acked' = [acked EXCEPT ![e.id] = @ \cup {s}]
+                /\ messages' = messages
++               /\ UNCHANGED nlSlotUsed
+           ELSE /\ acked' = acked
+-               /\ messages' =
+-                    IF role[s] = "following" /\ leaderOf[s] \in Server
+-                    THEN messages \cup
+-                           {[kind |-> "ack", from |-> s, to |-> leaderOf[s],
+-                             id |-> e.id, epoch |-> e.epoch]}
+-                    ELSE messages
++               /\ IF role[s] = "following" /\ leaderOf[s] \in Server
++                  THEN IF NewLeaderSlotAck(s, e)
++                       THEN /\ messages' = messages \cup
++                                 {[kind |-> "nlack", from |-> s, to |-> leaderOf[s],
++                                   id |-> e.id, epoch |-> acceptedEpoch[s]]}
++                            /\ nlSlotUsed' = [nlSlotUsed EXCEPT ![s] = TRUE]
++                       ELSE /\ messages' = messages \cup
++                                 {[kind |-> "ack", from |-> s, to |-> leaderOf[s],
++                                   id |-> e.id, epoch |-> e.epoch]}
++                            /\ UNCHANGED nlSlotUsed
++                  ELSE /\ messages' = messages
++                       /\ UNCHANGED nlSlotUsed
+     /\ UNCHANGED <<up, electionVars, proposed, queued, appended, committed,
+-                    applied, snapshot, commitCertified, syncVars, usedTxn,
+-                    zkState>>
++                    applied, snapshot, commitCertified, syncMode, syncSource,
++                    syncJustified, syncBuf, syncCommits, syncStarted, pending,
++                    nlAckSent, nlAcks, usedTxn, zkState>>
+     /\ NoRollback
+ 
+ (* LH:654-662 ACK in the handler loop -> Ldr:975-1030 processAck: counted    *)
+@@ -902,7 +933,7 @@
+     /\ UNCHANGED <<up, electionVars, proposed, queued, appended, durable,
+                     applied, snapshot, acked, commitCertified, syncMode,
+                     syncSource, syncJustified, syncBuf, syncCommits, syncStarted,
+-                    nlAckSent, nlAcks, usedTxn, zkState>>
++                    nlAckSent, nlAcks, nlSlotUsed, usedTxn, zkState>>
+     /\ NoRollback
+ 
+ (* CommitProcessor -> FinalRequestProcessor -> ZKS:1761-1790 processTxn.      *)
+@@ -958,6 +989,7 @@
+     /\ pending' = [pending EXCEPT ![s] = <<>>]
+     /\ nlAckSent' = [nlAckSent EXCEPT ![s] = FALSE]
+     /\ nlAcks' = [nlAcks EXCEPT ![s] = {}]
++    /\ nlSlotUsed' = [nlSlotUsed EXCEPT ![s] = FALSE]
+     /\ zkState' = [zkState EXCEPT ![s] = "NONE"]
+     /\ messages' = DropTo(s)
+     /\ rollbackAuthorized' = [x \in Server |-> x = s]
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/RepairChecks-CanaryNlackCountedBeforeFsync.cfg repaired/RepairChecks-CanaryNlackCountedBeforeFsync.cfg
+--- provisional/RepairChecks-CanaryNlackCountedBeforeFsync.cfg	1970-01-01 00:00:00.000000000 +0000
++++ repaired/RepairChecks-CanaryNlackCountedBeforeFsync.cfg	2026-12-21 19:23:20.247908393 +0000
+@@ -0,0 +1,15 @@
++\* REPAIR R1 reachability canary (expected violation = witness path)
++SPECIFICATION UpdateFullFromFocusSpec
++CONSTANTS
++    Server = {s1, s2, s3}
++    Txn = {t1}
++    MaxEpoch = 3
++    Nil = Nil
++    MaxCrash = 0
++    MaxDrop = 0
++    MaxSnapshot = 0
++    MaxDepth = 200
++CHECK_DEADLOCK FALSE
++SYMMETRY ModelSymmetry
++INVARIANTS
++    CanaryNlackCountedBeforeFsync
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/RepairChecks-CanaryR1ServingUncounted.cfg repaired/RepairChecks-CanaryR1ServingUncounted.cfg
+--- provisional/RepairChecks-CanaryR1ServingUncounted.cfg	1970-01-01 00:00:00.000000000 +0000
++++ repaired/RepairChecks-CanaryR1ServingUncounted.cfg	2026-12-21 19:29:32.712950511 +0000
+@@ -0,0 +1,16 @@
++\* REPAIR R1 reachability canary (expected violation = witness path)
++SPECIFICATION UpdateFullFromFocusSpec
++CONSTANTS
++    Server = {s1, s2, s3}
++    Txn = {t1}
++    MaxEpoch = 3
++    Nil = Nil
++    MaxCrash = 0
++    MaxDrop = 0
++    MaxSnapshot = 0
++    MaxDepth = 200
++CHECK_DEADLOCK FALSE
++SYMMETRY ModelSymmetry
++ACTION_CONSTRAINT WitnessNoStepDown
++INVARIANTS
++    CanaryR1ServingUncounted
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/RepairChecks-CanaryR1SlotTaken.cfg repaired/RepairChecks-CanaryR1SlotTaken.cfg
+--- provisional/RepairChecks-CanaryR1SlotTaken.cfg	1970-01-01 00:00:00.000000000 +0000
++++ repaired/RepairChecks-CanaryR1SlotTaken.cfg	2026-12-21 19:23:20.250908460 +0000
+@@ -0,0 +1,15 @@
++\* REPAIR R1 reachability canary (expected violation = witness path)
++SPECIFICATION UpdateFullFromFocusSpec
++CONSTANTS
++    Server = {s1, s2, s3}
++    Txn = {t1}
++    MaxEpoch = 3
++    Nil = Nil
++    MaxCrash = 0
++    MaxDrop = 0
++    MaxSnapshot = 0
++    MaxDepth = 200
++CHECK_DEADLOCK FALSE
++SYMMETRY ModelSymmetry
++INVARIANTS
++    CanaryR1SlotTaken
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/RepairChecks-guard.cfg repaired/RepairChecks-guard.cfg
+--- provisional/RepairChecks-guard.cfg	1970-01-01 00:00:00.000000000 +0000
++++ repaired/RepairChecks-guard.cfg	2026-12-21 19:29:48.135282225 +0000
+@@ -0,0 +1,17 @@
++\* REPAIR R1 guard property over full MCNext (bounded by depth/time).
++SPECIFICATION UpdateFullFromFocusSpec
++CONSTANTS
++    Server = {s1, s2, s3}
++    Txn = {t1}
++    MaxEpoch = 3
++    Nil = Nil
++    MaxCrash = 1
++    MaxDrop = 0
++    MaxSnapshot = 0
++    MaxDepth = 26
++CHECK_DEADLOCK FALSE
++CONSTRAINT DepthBound
++INVARIANTS
++    TypeOK
++PROPERTIES
++    SlotAckNeverCounted
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/RepairChecks.tla repaired/RepairChecks.tla
+--- provisional/RepairChecks.tla	1970-01-01 00:00:00.000000000 +0000
++++ repaired/RepairChecks.tla	2026-12-21 19:30:08.992719729 +0000
+@@ -0,0 +1,31 @@
++---------------------------- MODULE RepairChecks ----------------------------
++(***************************************************************************)
++(* Reachability canaries for REPAIR R1 (expected violations = witnesses).   *)
++(* Kept separate so that no existing invariant/canary is edited.           *)
++(***************************************************************************)
++EXTENDS Update
++
++\* R1 path: a proposal ACK took the LearnerHandler first-ACK slot and the
++\* learner then wrote its NEWLEADER ACK (which the leader will not count).
++CanaryR1SlotTaken == ~\E s \in Server : nlSlotUsed[s] /\ nlAckSent[s]
++\* R1 path through to service: the learner reached RUNNING although its
++\* NEWLEADER ACK was never counted (LH still sends UPTODATE, LH:641-648).
++CanaryR1ServingUncounted ==
++    ~\E s \in Server : nlSlotUsed[s] /\ zkState[s] = "RUNNING"
++\* Unrepaired path still present: NEWLEADER ACK counted before fsync.
++CanaryNlackCountedBeforeFsync ==
++    ~\E s, l \in Server : s /= l /\ s \in nlAcks[l] /\ Len(queued[s]) > Len(durable[s])
++
++\* R1 guard check (should hold): a slot ACK is never counted as a NEWLEADER ack
++\* nor as a proposal ack.
++SlotAckNeverCounted ==
++    [][\A m \in messages : (m.kind = "nlack" /\ m.id /= Nil /\ m \notin messages')
++         => /\ (m.from \in nlAcks'[m.to] => m.from \in nlAcks[m.to])
++            /\ (m.from \in acked'[m.id] => m.from \in acked[m.id])]_vars
++\* Witness-search restriction only (ACTION_CONSTRAINT, never a spec): no
++\* server steps down and no vote set shrinks.  Any path found is a behavior
++\* of the unrestricted specification.
++WitnessNoStepDown ==
++    \A s \in Server : /\ (role[s] /= "looking" => role'[s] = role[s])
++                     /\ votes[s] \subseteq votes'[s]
++=============================================================================
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/Trace.tla repaired/Trace.tla
+--- provisional/Trace.tla	2026-12-21 05:30:29.000000000 +0000
++++ repaired/Trace.tla	2026-12-21 19:13:45.500257032 +0000
+@@ -411,6 +411,7 @@
+          /\ nlAckSent = [s \in Server |-> FALSE]
+          /\ nlAcks = [s \in Server |-> {}]
+          /\ zkState = [s \in Server |-> IF s = ld THEN "RUNNING" ELSE "NONE"]
++         /\ nlSlotUsed = [s \in Server |-> FALSE]
+ 
+ TraceSpec == TraceInit /\ [][TraceNext]_traceVars /\ WF_traceVars(TraceNext)
+ 
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/Update.tla repaired/Update.tla
+--- provisional/Update.tla	2026-12-21 05:30:29.000000000 +0000
++++ repaired/Update.tla	2026-12-21 19:13:45.482256652 +0000
+@@ -175,6 +175,7 @@
+     /\ nlAckSent = [s \in Server |-> FALSE]
+     /\ nlAcks = [s \in Server |-> {}]
+     /\ zkState = [s \in Server |-> "NONE"]
++    /\ nlSlotUsed = [s \in Server |-> FALSE]
+ CanaryFocusInitExact == ~\E a, b \in Server : a /= b /\ FocusStateWith(a, b)
+ 
+ FocusInit ==
+@@ -212,6 +213,7 @@
+     /\ nlAckSent = [s \in Server |-> FALSE]
+     /\ nlAcks = [s \in Server |-> {}]
+     /\ zkState = [s \in Server |-> "NONE"]
++    /\ nlSlotUsed = [s \in Server |-> FALSE]
+     /\ counters = [crash |-> 0, drop |-> 0, snapshot |-> 0]
+ 
+ (* FocusInit2: the final state of the TLC counterexample to               *)
+@@ -258,6 +260,7 @@
+     /\ nlAcks = [s \in Server |-> IF s = a THEN {a, b} ELSE {}]
+     /\ zkState = [s \in Server |-> IF s = a THEN "RUNNING"
+                                    ELSE IF s = b THEN "INITIAL" ELSE "NONE"]
++    /\ nlSlotUsed = [s \in Server |-> FALSE]
+     /\ counters = [crash |-> 0, drop |-> 0, snapshot |-> 0]
+ 
+ (* Hunt-only search restriction (never part of a specification): exclude  *)

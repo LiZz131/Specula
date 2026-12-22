@@ -1,0 +1,60 @@
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/base.tla repaired/base.tla
+--- provisional/base.tla	2026-12-21 05:30:29.000000000 +0000
++++ repaired/base.tla	2026-12-21 17:50:25.301121929 +0000
+@@ -258,14 +258,33 @@
+     /\ vote[i].term < MaxTerm
+     /\ ~votePersistPending[i]
+     /\ ~replyPending[i]
+-    /\ LET nv == Vote(vote[i].term + 1, i, FALSE) IN
++    \* REPAIR R1 (out/repaired-spec, this stage): do_elect's
++    \* update_vote(&new_vote) ends with update_internal_server_state()
++    \* (vote_handler/mod.rs:148,154-162). For a node that is still a voter
++    \* this is is_leading -> no-op (the baseline behaviour). The Pre-Vote win
++    \* path (engine_impl.rs:536-539 -> elect(), no is_voter gate) can reach
++    \* do_elect on a node that has meanwhile left the voter set; then, under
++    \* this model's convention that a non-voter is not "contained" (the same
++    \* Follows() used at every other become_following site), it runs
++    \* become_following(): leader := None, candidate := None,
++    \* pre_candidate := None (vote_handler/mod.rs:234-250) and the server
++    \* state becomes Learner (raft_state/mod.rs:416-440). The new vote and its
++    \* SaveVote are kept. The SendVote command is still queued; as for every
++    \* other become_following site in this model, the cleared candidate stops
++    \* further SendVoteRequest steps (inherited dispatch abstraction).
++    /\ LET nv == Vote(vote[i].term + 1, i, FALSE)
++           demoted == Follows(i, nv)
++       IN
+        /\ vote' = [vote EXCEPT ![i] = nv]
+-       /\ candidateActive' = [candidateActive EXCEPT ![i] = TRUE]
++       /\ candidateActive' = [candidateActive EXCEPT ![i] = ~demoted]
+        /\ candidateVote' = [candidateVote EXCEPT ![i] = nv]
++       /\ role' = [role EXCEPT ![i] = IF demoted
++                                         THEN RoleFrom(i, nv, effectiveConfig[i])
++                                         ELSE "Candidate"]
++       /\ leaderActive' = [leaderActive EXCEPT ![i] = IF demoted THEN FALSE ELSE @]
+     /\ candidateConfig' = [candidateConfig EXCEPT ![i] = effectiveConfig[i]]
+     /\ grants' = [grants EXCEPT ![i] = {}]
+     /\ sentVoteReq' = [sentVoteReq EXCEPT ![i] = {}]
+-    /\ role' = [role EXCEPT ![i] = "Candidate"]
+     /\ votePersistPending' = [votePersistPending EXCEPT ![i] = TRUE]
+     /\ sendVotePending' = [sendVotePending EXCEPT ![i] = TRUE]
+     /\ leaseValid' = [leaseValid EXCEPT ![i] = FALSE]
+@@ -275,12 +294,16 @@
+     /\ seenGreaterLog' = IF resetGreaterLog
+                          THEN [seenGreaterLog EXCEPT ![i] = FALSE]
+                          ELSE seenGreaterLog
+-    /\ UNCHANGED <<durableVote, replyPending, replyMessage, leaderVars,
++    /\ UNCHANGED <<durableVote, replyPending, replyMessage,
++                    leaderVote, leaderCertified, leaderConfig, leaderGrants,
+                     logVars, configVars, crashed,
+                     preCandidateVote, preCandidateConfig, preGrants>>
+ 
+-\* ExternalCommand::Elect{pre_vote:false} and elect_by_leadership_transfer
+-\* require the node to be a voter (raft_core.rs:1683-1686).
++\* ExternalCommand::Elect{pre_vote:false} requires the node to be a voter
++\* (raft_core.rs:1683-1686). NOTE (review, not a behaviour change): the
++\* HandleTransferLeader path (raft_core.rs:1666-1677) has no is_voter check;
++\* its voter guard and the unused `transfer` flag are inherited from the
++\* prior model and recorded as an open item.
+ StartElection(i, transfer) ==
+     /\ InConfig(i, effectiveConfig[i])
+     /\ DoElect(i, transfer, messages, FALSE)

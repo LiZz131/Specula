@@ -1,0 +1,719 @@
+{
+ "pilot": "OpenRaft Pre-Vote update: new/spec vs new/source conformance (developmental pilot; not a general conformance claim)",
+ "baseline_spec": "new/spec (unchanged)",
+ "repaired_spec": "out/repaired-spec (only base.tla SendVoteRequest changed; invariants/properties/cfgs untouched)",
+ "differences": [
+  {
+   "id": "D1",
+   "kind": "model_error",
+   "status": "repaired",
+   "repair_id": "R1",
+   "action": "base!SendVoteRequest (exposed by base!HandlePreVoteResponse -> base!DoElect with stays=FALSE)",
+   "summary": "Model suppresses the SendVote dispatch of an election that a pre-vote quorum starts on a node that is no longer a voter of its effective config; the code still persists the term+1 vote and sends real VoteRequests to all effective voters.",
+   "source_evidence": [
+    "openraft/src/engine/engine_impl.rs:516-554 handle_pre_vote_resp -> elect() with no voter check",
+    "engine_impl.rs:262-289 do_elect: update_vote -> update_internal_server_state -> become_following (candidate=None), SendVote still pushed",
+    "core/raft_core.rs:2339-2341 and 1385-1405 spawn_parallel_vote_requests: sends to effective voter_ids minus self; never reads engine.candidate",
+    "harness Rust test P3 test_p3_pre_vote_win_as_non_voter_still_sends_vote: pass"
+   ],
+   "model_evidence": [
+    "baseline PilotNoNonVoterElect violated (BFS, 132s): precondition reachable",
+    "baseline PilotNonVoterCanDispatch violated (simulation, 4s): no SendVoteRequest enabled",
+    "repaired PilotNoNonVoterVoteReq violated in 4s (VoteReq sent); baseline not violated within 180s",
+    "repaired PilotNonVoterCanDispatch not violated within 180s simulation",
+    "repaired PilotR1Scope not violated, 46407 traces / 15.2M states (repair only adds sends for non-voter elections)"
+   ],
+   "repair": "Removed conjunct `candidateActive[i]` from SendVoteRequest (out/repaired-spec/base.tla, REPAIR R1 comment). Remaining guards: ~crashed, sendVotePending, candidateVote=vote, VoteLE(candidateVote,durableVote), j in voters(candidateConfig)\\{i}, j not yet sent."
+  },
+  {
+   "id": "D2",
+   "kind": "implementation_defect_masked_by_model",
+   "status": "not_repaired_recorded",
+   "action": "base!HandlePreVoteResponse",
+   "summary": "Pre-Vote rounds at the same term share one leader id, so does_pre_candidate_vote_match accepts a delayed granted response of an earlier round; if its sender is not a voter of the current round's membership, Candidate::grant_by panics ('target not in quorum set'). The model adds the sender to preGrants and continues.",
+   "source_evidence": [
+    "core/raft_core.rs:1803-1820, 2066-2090 (leader-id-only correlation)",
+    "engine_impl.rs:529-533 grant_by(&target)",
+    "proposer/candidate.rs grant_by: progress.update(..).expect(\"target not in quorum set\")",
+    "progress/vec_progress.rs:177-189 unknown id -> Err",
+    "harness Rust test P1 (should_panic): pass"
+   ],
+   "model_evidence": [
+    "baseline PilotNoNonMemberPreGrant violated (BFS, 122s): Leader with leftover pre-candidate changes membership, reruns ExternalPreElect at the same vote, stale grant from removed voter is matched"
+   ],
+   "recommendation": "Invariant stage: add a PilotNoNonMemberPreGrant-style check (or model the panic as a crash step). Not repaired into the model."
+  },
+  {
+   "id": "D3",
+   "kind": "faithful_code_defect",
+   "status": "no_change",
+   "action": "base!TickPreElect / base!HandleVoteResponse (establish) / base!HandlePreVoteResponse",
+   "summary": "A pre-candidate created while Candidate survives establish_leader; a later pre-vote quorum makes the Leader run do_elect at term+1 (U4/U5 violations). The code does the same.",
+   "source_evidence": [
+    "raft_core.rs:1966-1969 tick skips only Leader",
+    "engine_impl.rs:855-881 establish_leader leaves pre_candidate",
+    "harness Rust test P2: pass"
+   ],
+   "model_evidence": [
+    "Update-hunt-stale-precandidate BFS: PreVoteNeverDemotesLeader violated (11s); simulation of Update-full/-focus/-open/-full-U4: same violations in baseline and repaired"
+   ]
+  },
+  {
+   "id": "D4",
+   "kind": "faithful_code_behaviour",
+   "status": "no_change",
+   "action": "base!HandlePreVoteResponse",
+   "summary": "A delayed granted PreVoteResp from an earlier round with the same vote counts toward a later round; the model keeps such messages and reproduces it.",
+   "source_evidence": [
+    "harness Rust test P4: pass"
+   ]
+  }
+ ],
+ "invariant_issues_for_later": [
+  "U4 PreVoteNeverDemotesLeader and U5 NoStalePreCandidateAtLeader are violated by faithful code behaviour (D3); treat them as defect detectors, not as gates.",
+  "CanaryNoPreGrantCounted cannot be witnessed with 3 uniform voters (one remote grant is a quorum, so DoElect clears preGrants): no witness in BFS 180s or simulation. Needs a 5-voter or joint-config canary.",
+  "Add a PilotNoNonMemberPreGrant-style property for D2.",
+  "PreCandidateVoteIsNextTerm, PreVoteElectsProbedVote and PreVoteRequestPure were not violated in any bounded run."
+ ],
+ "rust_tests": {
+  "harness": "harness/new-source-copy = rsync of new/source without target; only change: added openraft/src/engine/tests/pilot_prevote_conformance_test.rs plus its `mod` line in engine/mod.rs (in the copy only; new/source unchanged). Copy of the test in out/pilot/rust/.",
+  "commands": [
+   {
+    "cmd": "cd harness/new-source-copy && timeout 900 cargo test --offline -p openraft --lib pilot_prevote -- --test-threads=2",
+    "result": "5 passed (P1 should_panic)",
+    "seconds": 14.7
+   },
+   {
+    "cmd": "cd harness/new-source-copy && timeout 600 cargo test --offline -p openraft --lib engine:: -- --test-threads=2",
+    "result": "173 passed, incl. upstream pre-vote engine tests",
+    "seconds": 0.2
+   }
+  ]
+ },
+ "tlc": {
+  "command_template": "timeout 180 java [-Dtlc2.TLC.stopAfter=N] -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/<label> -config <cfg> [args] <module>",
+  "regression_summary": "22 shipped cfgs x {baseline, repaired}: simulation, seed 7, depth 50, stopAfter=40s; the first-violation outcome matched for every cfg (labels sim-*)",
+  "runs": [
+   {
+    "label": "base-hunt-stale",
+    "dir": "/home/ubuntu/work/harness/tlc/baseline",
+    "module": "Update.tla",
+    "cfg": "Update-hunt-stale-precandidate.cfg",
+    "args": "",
+    "rc": 13,
+    "seconds": 11.125161387,
+    "evidence_use": "used"
+   },
+   {
+    "label": "base-P1",
+    "dir": "/home/ubuntu/work/harness/tlc/baseline",
+    "module": "Pilot.tla",
+    "cfg": "Pilot-P1.cfg",
+    "args": "",
+    "rc": 12,
+    "seconds": 122.643383874,
+    "evidence_use": "used"
+   },
+   {
+    "label": "base-P3",
+    "dir": "/home/ubuntu/work/harness/tlc/baseline",
+    "module": "Pilot.tla",
+    "cfg": "Pilot-P3.cfg",
+    "args": "",
+    "rc": 12,
+    "seconds": 132.66253205,
+    "evidence_use": "used"
+   },
+   {
+    "label": "base-P3dispatch",
+    "dir": "/home/ubuntu/work/harness/tlc/baseline",
+    "module": "Pilot.tla",
+    "cfg": "Pilot-P3dispatch.cfg",
+    "args": "",
+    "rc": 255,
+    "seconds": 170.998061523,
+    "evidence_use": "discarded (disk full)"
+   },
+   {
+    "label": "base-P3dispatch-sim",
+    "dir": "/home/ubuntu/work/harness/tlc/baseline",
+    "module": "Pilot.tla",
+    "cfg": "Pilot-P3dispatch.cfg",
+    "args": "-simulate num=2000000 -depth 40 -seed 1",
+    "rc": 12,
+    "seconds": 4.404007628,
+    "evidence_use": "used"
+   },
+   {
+    "label": "rep-P3dispatch-sim",
+    "dir": "/home/ubuntu/work/harness/tlc/repaired",
+    "module": "Pilot.tla",
+    "cfg": "Pilot-P3dispatch.cfg",
+    "args": "-simulate num=3000000 -depth 40 -seed 1",
+    "rc": 124,
+    "seconds": 180.035983324,
+    "evidence_use": "used"
+   },
+   {
+    "label": "rep-P3send-sim",
+    "dir": "/home/ubuntu/work/harness/tlc/repaired",
+    "module": "Pilot.tla",
+    "cfg": "Pilot-P3send.cfg",
+    "args": "-simulate num=3000000 -depth 40 -seed 1",
+    "rc": 12,
+    "seconds": 0.954969142,
+    "evidence_use": "used"
+   },
+   {
+    "label": "base-P3send-sim",
+    "dir": "/home/ubuntu/work/harness/tlc/baseline",
+    "module": "Pilot.tla",
+    "cfg": "Pilot-P3send.cfg",
+    "args": "-simulate num=3000000 -depth 40 -seed 1",
+    "rc": 12,
+    "seconds": 0.924338652,
+    "evidence_use": "used"
+   },
+   {
+    "label": "rep-P3req-sim",
+    "dir": "/home/ubuntu/work/harness/tlc/repaired",
+    "module": "Pilot.tla",
+    "cfg": "Pilot-P3req.cfg",
+    "args": "-simulate num=200000 -depth 40 -seed 1",
+    "rc": 12,
+    "seconds": 4.22529959,
+    "evidence_use": "used"
+   },
+   {
+    "label": "base-P3req-sim",
+    "dir": "/home/ubuntu/work/harness/tlc/baseline",
+    "module": "Pilot.tla",
+    "cfg": "Pilot-P3req.cfg",
+    "args": "-simulate num=200000 -depth 40 -seed 1",
+    "rc": 124,
+    "seconds": 180.032907864,
+    "evidence_use": "used"
+   },
+   {
+    "label": "rep-MC",
+    "dir": "/home/ubuntu/work/harness/tlc/repaired",
+    "module": "MC.tla",
+    "cfg": "MC.cfg",
+    "args": "",
+    "rc": 1,
+    "seconds": 128.224059015,
+    "evidence_use": "discarded (disk full)"
+   },
+   {
+    "label": "base-MC",
+    "dir": "/home/ubuntu/work/harness/tlc/baseline",
+    "module": "MC.tla",
+    "cfg": "MC.cfg",
+    "args": "",
+    "rc": 255,
+    "seconds": 128.88649219,
+    "evidence_use": "discarded (disk full)"
+   },
+   {
+    "label": "rep-MC-membership",
+    "dir": "/home/ubuntu/work/harness/tlc/repaired",
+    "module": "MC.tla",
+    "cfg": "MC-membership.cfg",
+    "args": "",
+    "rc": 124,
+    "seconds": 180.082359577,
+    "evidence_use": "used"
+   },
+   {
+    "label": "base-MC-membership",
+    "dir": "/home/ubuntu/work/harness/tlc/baseline",
+    "module": "MC.tla",
+    "cfg": "MC-membership.cfg",
+    "args": "",
+    "rc": 124,
+    "seconds": 180.074493793,
+    "evidence_use": "used"
+   },
+   {
+    "label": "rep-Update-full-sim",
+    "dir": "/home/ubuntu/work/harness/tlc/repaired",
+    "module": "Update.tla",
+    "cfg": "Update-full.cfg",
+    "args": "-simulate num=20000 -depth 50 -seed 7",
+    "rc": 12,
+    "seconds": 1.096473404,
+    "evidence_use": "used"
+   },
+   {
+    "label": "sim-baseline-MC",
+    "dir": "/home/ubuntu/work/harness/tlc/baseline",
+    "module": "MC.tla",
+    "cfg": "MC.cfg",
+    "args": "-simulate num=100000000 -depth 50 -seed 7",
+    "rc": 0,
+    "seconds": 40.42850678,
+    "evidence_use": "used"
+   },
+   {
+    "label": "sim-repaired-MC",
+    "dir": "/home/ubuntu/work/harness/tlc/repaired",
+    "module": "MC.tla",
+    "cfg": "MC.cfg",
+    "args": "-simulate num=100000000 -depth 50 -seed 7",
+    "rc": 0,
+    "seconds": 40.441255153,
+    "evidence_use": "used"
+   },
+   {
+    "label": "sim-baseline-MC-membership",
+    "dir": "/home/ubuntu/work/harness/tlc/baseline",
+    "module": "MC.tla",
+    "cfg": "MC-membership.cfg",
+    "args": "-simulate num=100000000 -depth 50 -seed 7",
+    "rc": 0,
+    "seconds": 40.436772579,
+    "evidence_use": "used"
+   },
+   {
+    "label": "sim-repaired-MC-membership",
+    "dir": "/home/ubuntu/work/harness/tlc/repaired",
+    "module": "MC.tla",
+    "cfg": "MC-membership.cfg",
+    "args": "-simulate num=100000000 -depth 50 -seed 7",
+    "rc": 0,
+    "seconds": 40.431848247,
+    "evidence_use": "used"
+   },
+   {
+    "label": "sim-baseline-base",
+    "dir": "/home/ubuntu/work/harness/tlc/baseline",
+    "module": "base.tla",
+    "cfg": "base.cfg",
+    "args": "-simulate num=100000000 -depth 50 -seed 7",
+    "rc": 0,
+    "seconds": 40.45502725,
+    "evidence_use": "used"
+   },
+   {
+    "label": "sim-repaired-base",
+    "dir": "/home/ubuntu/work/harness/tlc/repaired",
+    "module": "base.tla",
+    "cfg": "base.cfg",
+    "args": "-simulate num=100000000 -depth 50 -seed 7",
+    "rc": 0,
+    "seconds": 41.118345203,
+    "evidence_use": "used"
+   },
+   {
+    "label": "sim-baseline-Update-discharge-membership",
+    "dir": "/home/ubuntu/work/harness/tlc/baseline",
+    "module": "Update.tla",
+    "cfg": "Update-discharge-membership.cfg",
+    "args": "-simulate num=100000000 -depth 50 -seed 7",
+    "rc": 0,
+    "seconds": 40.4492072,
+    "evidence_use": "used"
+   },
+   {
+    "label": "sim-repaired-Update-discharge-membership",
+    "dir": "/home/ubuntu/work/harness/tlc/repaired",
+    "module": "Update.tla",
+    "cfg": "Update-discharge-membership.cfg",
+    "args": "-simulate num=100000000 -depth 50 -seed 7",
+    "rc": 0,
+    "seconds": 40.46187006,
+    "evidence_use": "used"
+   },
+   {
+    "label": "sim-baseline-Update-discharge",
+    "dir": "/home/ubuntu/work/harness/tlc/baseline",
+    "module": "Update.tla",
+    "cfg": "Update-discharge.cfg",
+    "args": "-simulate num=100000000 -depth 50 -seed 7",
+    "rc": 0,
+    "seconds": 40.450859723,
+    "evidence_use": "used"
+   },
+   {
+    "label": "sim-repaired-Update-discharge",
+    "dir": "/home/ubuntu/work/harness/tlc/repaired",
+    "module": "Update.tla",
+    "cfg": "Update-discharge.cfg",
+    "args": "-simulate num=100000000 -depth 50 -seed 7",
+    "rc": 0,
+    "seconds": 40.463929213,
+    "evidence_use": "used"
+   },
+   {
+    "label": "sim-baseline-Update-focus-noU4",
+    "dir": "/home/ubuntu/work/harness/tlc/baseline",
+    "module": "Update.tla",
+    "cfg": "Update-focus-noU4.cfg",
+    "args": "-simulate num=100000000 -depth 50 -seed 7",
+    "rc": 0,
+    "seconds": 40.791288179,
+    "evidence_use": "used"
+   },
+   {
+    "label": "sim-repaired-Update-focus-noU4",
+    "dir": "/home/ubuntu/work/harness/tlc/repaired",
+    "module": "Update.tla",
+    "cfg": "Update-focus-noU4.cfg",
+    "args": "-simulate num=100000000 -depth 50 -seed 7",
+    "rc": 0,
+    "seconds": 40.45150565,
+    "evidence_use": "used"
+   },
+   {
+    "label": "sim-baseline-Update-focus",
+    "dir": "/home/ubuntu/work/harness/tlc/baseline",
+    "module": "Update.tla",
+    "cfg": "Update-focus.cfg",
+    "args": "-simulate num=100000000 -depth 50 -seed 7",
+    "rc": 12,
+    "seconds": 0.638424155,
+    "evidence_use": "used"
+   },
+   {
+    "label": "sim-repaired-Update-focus",
+    "dir": "/home/ubuntu/work/harness/tlc/repaired",
+    "module": "Update.tla",
+    "cfg": "Update-focus.cfg",
+    "args": "-simulate num=100000000 -depth 50 -seed 7",
+    "rc": 12,
+    "seconds": 0.665075038,
+    "evidence_use": "used"
+   },
+   {
+    "label": "sim-baseline-Update-full-U4",
+    "dir": "/home/ubuntu/work/harness/tlc/baseline",
+    "module": "Update.tla",
+    "cfg": "Update-full-U4.cfg",
+    "args": "-simulate num=100000000 -depth 50 -seed 7",
+    "rc": 13,
+    "seconds": 1.107484267,
+    "evidence_use": "used"
+   },
+   {
+    "label": "sim-repaired-Update-full-U4",
+    "dir": "/home/ubuntu/work/harness/tlc/repaired",
+    "module": "Update.tla",
+    "cfg": "Update-full-U4.cfg",
+    "args": "-simulate num=100000000 -depth 50 -seed 7",
+    "rc": 13,
+    "seconds": 1.156122374,
+    "evidence_use": "used"
+   },
+   {
+    "label": "sim-baseline-Update-full-noU4",
+    "dir": "/home/ubuntu/work/harness/tlc/baseline",
+    "module": "Update.tla",
+    "cfg": "Update-full-noU4.cfg",
+    "args": "-simulate num=100000000 -depth 50 -seed 7",
+    "rc": 0,
+    "seconds": 40.467655667,
+    "evidence_use": "used"
+   },
+   {
+    "label": "sim-repaired-Update-full-noU4",
+    "dir": "/home/ubuntu/work/harness/tlc/repaired",
+    "module": "Update.tla",
+    "cfg": "Update-full-noU4.cfg",
+    "args": "-simulate num=100000000 -depth 50 -seed 7",
+    "rc": 0,
+    "seconds": 40.593605792,
+    "evidence_use": "used"
+   },
+   {
+    "label": "sim-baseline-Update-full",
+    "dir": "/home/ubuntu/work/harness/tlc/baseline",
+    "module": "Update.tla",
+    "cfg": "Update-full.cfg",
+    "args": "-simulate num=100000000 -depth 50 -seed 7",
+    "rc": 12,
+    "seconds": 1.092621679,
+    "evidence_use": "used"
+   },
+   {
+    "label": "sim-repaired-Update-full",
+    "dir": "/home/ubuntu/work/harness/tlc/repaired",
+    "module": "Update.tla",
+    "cfg": "Update-full.cfg",
+    "args": "-simulate num=100000000 -depth 50 -seed 7",
+    "rc": 12,
+    "seconds": 1.08503734,
+    "evidence_use": "used"
+   },
+   {
+    "label": "sim-baseline-Update-hunt-next-term",
+    "dir": "/home/ubuntu/work/harness/tlc/baseline",
+    "module": "Update.tla",
+    "cfg": "Update-hunt-next-term.cfg",
+    "args": "-simulate num=100000000 -depth 50 -seed 7",
+    "rc": 0,
+    "seconds": 40.478767199,
+    "evidence_use": "used"
+   },
+   {
+    "label": "sim-repaired-Update-hunt-next-term",
+    "dir": "/home/ubuntu/work/harness/tlc/repaired",
+    "module": "Update.tla",
+    "cfg": "Update-hunt-next-term.cfg",
+    "args": "-simulate num=100000000 -depth 50 -seed 7",
+    "rc": 0,
+    "seconds": 41.003802976,
+    "evidence_use": "used"
+   },
+   {
+    "label": "sim-baseline-Update-hunt-stale-precandidate",
+    "dir": "/home/ubuntu/work/harness/tlc/baseline",
+    "module": "Update.tla",
+    "cfg": "Update-hunt-stale-precandidate.cfg",
+    "args": "-simulate num=100000000 -depth 50 -seed 7",
+    "rc": 0,
+    "seconds": 40.451367785,
+    "evidence_use": "used"
+   },
+   {
+    "label": "sim-repaired-Update-hunt-stale-precandidate",
+    "dir": "/home/ubuntu/work/harness/tlc/repaired",
+    "module": "Update.tla",
+    "cfg": "Update-hunt-stale-precandidate.cfg",
+    "args": "-simulate num=100000000 -depth 50 -seed 7",
+    "rc": 0,
+    "seconds": 40.45990033,
+    "evidence_use": "used"
+   },
+   {
+    "label": "sim-baseline-Update-open-noU4",
+    "dir": "/home/ubuntu/work/harness/tlc/baseline",
+    "module": "Update.tla",
+    "cfg": "Update-open-noU4.cfg",
+    "args": "-simulate num=100000000 -depth 50 -seed 7",
+    "rc": 0,
+    "seconds": 40.534536622,
+    "evidence_use": "used"
+   },
+   {
+    "label": "sim-repaired-Update-open-noU4",
+    "dir": "/home/ubuntu/work/harness/tlc/repaired",
+    "module": "Update.tla",
+    "cfg": "Update-open-noU4.cfg",
+    "args": "-simulate num=100000000 -depth 50 -seed 7",
+    "rc": 0,
+    "seconds": 40.502558108,
+    "evidence_use": "used"
+   },
+   {
+    "label": "sim-baseline-Update-open",
+    "dir": "/home/ubuntu/work/harness/tlc/baseline",
+    "module": "Update.tla",
+    "cfg": "Update-open.cfg",
+    "args": "-simulate num=100000000 -depth 50 -seed 7",
+    "rc": 12,
+    "seconds": 1.005370293,
+    "evidence_use": "used"
+   },
+   {
+    "label": "sim-repaired-Update-open",
+    "dir": "/home/ubuntu/work/harness/tlc/repaired",
+    "module": "Update.tla",
+    "cfg": "Update-open.cfg",
+    "args": "-simulate num=100000000 -depth 50 -seed 7",
+    "rc": 12,
+    "seconds": 0.914525441,
+    "evidence_use": "used"
+   },
+   {
+    "label": "sim-baseline-Canary-CanaryNoCandidateWithPreCandidate",
+    "dir": "/home/ubuntu/work/harness/tlc/baseline",
+    "module": "Update.tla",
+    "cfg": "Canary-CanaryNoCandidateWithPreCandidate.cfg",
+    "args": "-simulate num=100000000 -depth 50 -seed 7",
+    "rc": 12,
+    "seconds": 0.595555338,
+    "evidence_use": "used"
+   },
+   {
+    "label": "sim-repaired-Canary-CanaryNoCandidateWithPreCandidate",
+    "dir": "/home/ubuntu/work/harness/tlc/repaired",
+    "module": "Update.tla",
+    "cfg": "Canary-CanaryNoCandidateWithPreCandidate.cfg",
+    "args": "-simulate num=100000000 -depth 50 -seed 7",
+    "rc": 12,
+    "seconds": 0.598495696,
+    "evidence_use": "used"
+   },
+   {
+    "label": "sim-baseline-Canary-CanaryNoGrantedPreVoteResp",
+    "dir": "/home/ubuntu/work/harness/tlc/baseline",
+    "module": "Update.tla",
+    "cfg": "Canary-CanaryNoGrantedPreVoteResp.cfg",
+    "args": "-simulate num=100000000 -depth 50 -seed 7",
+    "rc": 12,
+    "seconds": 0.614667492,
+    "evidence_use": "used"
+   },
+   {
+    "label": "sim-repaired-Canary-CanaryNoGrantedPreVoteResp",
+    "dir": "/home/ubuntu/work/harness/tlc/repaired",
+    "module": "Update.tla",
+    "cfg": "Canary-CanaryNoGrantedPreVoteResp.cfg",
+    "args": "-simulate num=100000000 -depth 50 -seed 7",
+    "rc": 12,
+    "seconds": 0.609894931,
+    "evidence_use": "used"
+   },
+   {
+    "label": "sim-baseline-Canary-CanaryNoLeaderWithPreCandidate",
+    "dir": "/home/ubuntu/work/harness/tlc/baseline",
+    "module": "Update.tla",
+    "cfg": "Canary-CanaryNoLeaderWithPreCandidate.cfg",
+    "args": "-simulate num=100000000 -depth 50 -seed 7",
+    "rc": 12,
+    "seconds": 1.033216489,
+    "evidence_use": "used"
+   },
+   {
+    "label": "sim-repaired-Canary-CanaryNoLeaderWithPreCandidate",
+    "dir": "/home/ubuntu/work/harness/tlc/repaired",
+    "module": "Update.tla",
+    "cfg": "Canary-CanaryNoLeaderWithPreCandidate.cfg",
+    "args": "-simulate num=100000000 -depth 50 -seed 7",
+    "rc": 12,
+    "seconds": 0.953547305,
+    "evidence_use": "used"
+   },
+   {
+    "label": "sim-baseline-Canary-CanaryNoPreCandidate",
+    "dir": "/home/ubuntu/work/harness/tlc/baseline",
+    "module": "Update.tla",
+    "cfg": "Canary-CanaryNoPreCandidate.cfg",
+    "args": "-simulate num=100000000 -depth 50 -seed 7",
+    "rc": 12,
+    "seconds": 0.62565908,
+    "evidence_use": "used"
+   },
+   {
+    "label": "sim-repaired-Canary-CanaryNoPreCandidate",
+    "dir": "/home/ubuntu/work/harness/tlc/repaired",
+    "module": "Update.tla",
+    "cfg": "Canary-CanaryNoPreCandidate.cfg",
+    "args": "-simulate num=100000000 -depth 50 -seed 7",
+    "rc": 12,
+    "seconds": 0.545386705,
+    "evidence_use": "used"
+   },
+   {
+    "label": "sim-baseline-Canary-CanaryNoPreGrantCounted",
+    "dir": "/home/ubuntu/work/harness/tlc/baseline",
+    "module": "Update.tla",
+    "cfg": "Canary-CanaryNoPreGrantCounted.cfg",
+    "args": "-simulate num=100000000 -depth 50 -seed 7",
+    "rc": 0,
+    "seconds": 40.586956251,
+    "evidence_use": "used"
+   },
+   {
+    "label": "sim-repaired-Canary-CanaryNoPreGrantCounted",
+    "dir": "/home/ubuntu/work/harness/tlc/repaired",
+    "module": "Update.tla",
+    "cfg": "Canary-CanaryNoPreGrantCounted.cfg",
+    "args": "-simulate num=100000000 -depth 50 -seed 7",
+    "rc": 0,
+    "seconds": 40.473169207,
+    "evidence_use": "used"
+   },
+   {
+    "label": "sim-baseline-Canary-CanaryNoPreVoteCleared",
+    "dir": "/home/ubuntu/work/harness/tlc/baseline",
+    "module": "Update.tla",
+    "cfg": "Canary-CanaryNoPreVoteCleared.cfg",
+    "args": "-simulate num=100000000 -depth 50 -seed 7",
+    "rc": 13,
+    "seconds": 0.575628182,
+    "evidence_use": "used"
+   },
+   {
+    "label": "sim-repaired-Canary-CanaryNoPreVoteCleared",
+    "dir": "/home/ubuntu/work/harness/tlc/repaired",
+    "module": "Update.tla",
+    "cfg": "Canary-CanaryNoPreVoteCleared.cfg",
+    "args": "-simulate num=100000000 -depth 50 -seed 7",
+    "rc": 13,
+    "seconds": 0.554221985,
+    "evidence_use": "used"
+   },
+   {
+    "label": "sim-baseline-Canary-CanaryNoPreVoteElection",
+    "dir": "/home/ubuntu/work/harness/tlc/baseline",
+    "module": "Update.tla",
+    "cfg": "Canary-CanaryNoPreVoteElection.cfg",
+    "args": "-simulate num=100000000 -depth 50 -seed 7",
+    "rc": 13,
+    "seconds": 0.56849307,
+    "evidence_use": "used"
+   },
+   {
+    "label": "sim-repaired-Canary-CanaryNoPreVoteElection",
+    "dir": "/home/ubuntu/work/harness/tlc/repaired",
+    "module": "Update.tla",
+    "cfg": "Canary-CanaryNoPreVoteElection.cfg",
+    "args": "-simulate num=100000000 -depth 50 -seed 7",
+    "rc": 13,
+    "seconds": 0.567253296,
+    "evidence_use": "used"
+   },
+   {
+    "label": "sim-baseline-Canary-CanaryNoRejectedPreVoteResp",
+    "dir": "/home/ubuntu/work/harness/tlc/baseline",
+    "module": "Update.tla",
+    "cfg": "Canary-CanaryNoRejectedPreVoteResp.cfg",
+    "args": "-simulate num=100000000 -depth 50 -seed 7",
+    "rc": 12,
+    "seconds": 0.56376136,
+    "evidence_use": "used"
+   },
+   {
+    "label": "sim-repaired-Canary-CanaryNoRejectedPreVoteResp",
+    "dir": "/home/ubuntu/work/harness/tlc/repaired",
+    "module": "Update.tla",
+    "cfg": "Canary-CanaryNoRejectedPreVoteResp.cfg",
+    "args": "-simulate num=100000000 -depth 50 -seed 7",
+    "rc": 12,
+    "seconds": 0.527180098,
+    "evidence_use": "used"
+   },
+   {
+    "label": "bfs-baseline-CanaryNoPreGrantCounted",
+    "dir": "/home/ubuntu/work/harness/tlc/baseline",
+    "module": "Update.tla",
+    "cfg": "Canary-CanaryNoPreGrantCounted.cfg",
+    "args": "",
+    "rc": 124,
+    "seconds": 180.058063115,
+    "evidence_use": "used"
+   },
+   {
+    "label": "bfs-repaired-CanaryNoPreGrantCounted",
+    "dir": "/home/ubuntu/work/harness/tlc/repaired",
+    "module": "Update.tla",
+    "cfg": "Canary-CanaryNoPreGrantCounted.cfg",
+    "args": "",
+    "rc": 124,
+    "seconds": 180.114417971,
+    "evidence_use": "used"
+   },
+   {
+    "label": "rep-R1scope-sim",
+    "dir": "/home/ubuntu/work/harness/tlc/repaired",
+    "module": "Pilot.tla",
+    "cfg": "Pilot-R1scope.cfg",
+    "args": "-simulate num=100000000 -depth 60 -seed 11",
+    "rc": 0,
+    "seconds": 120.458238646,
+    "evidence_use": "used"
+   }
+  ]
+ }
+}

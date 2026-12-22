@@ -1,0 +1,199 @@
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/base.tla repaired/base.tla
+--- provisional/base.tla	2026-12-21 17:34:53.328110977 +0000
++++ repaired/base.tla	2026-12-21 20:23:03.084862879 +0000
+@@ -1,6 +1,8 @@
+ ------------------------------ MODULE base ------------------------------
+ (***************************************************************************
+  * etcd Raft core, V1 reference for the supplied updated source tree.
++ * out/repaired-spec: V1 plus source-backed repairs R1-R4 (see the REPAIR
++ * comments and out/report.md).  Invariants are unchanged.
+  * Category A: distributed/message-passing, crash faults.
+  *
+  * V0 -> V1 source delta (read_only.go:100-105, advance):
+@@ -228,6 +230,10 @@
+                  /\ IsUpToDate(i, m.index, m.logTerm)
+         resp == Msg(MsgVoteResp, i, m.from, nt, 0, 0, 0, 0,
+                     Nil, Nil, ~grant)
++        \* REPAIR R3 (out/report.md): raft.go:713-731 -- a lower-term MsgVote
++        \* is ignored (logged, no response; the checkQuorum MsgAppResp reply is
++        \* only for MsgHeartbeat/MsgApp).  V0/V1 answered it with a reject.
++        reply == IF m.term < term[i] THEN {} ELSE {resp}
+     IN
+     /\ alive[i]
+     /\ m.mtype = MsgVote
+@@ -242,7 +248,7 @@
+     /\ pendingReads' = [pendingReads EXCEPT ![i] =
+                           IF higher THEN ClearedPending ELSE @]
+     /\ readQueue' = [readQueue EXCEPT ![i] = IF higher THEN <<>> ELSE @]
+-    /\ messages' = (messages \ {m}) \cup {resp}
++    /\ messages' = (messages \ {m}) \cup reply
+     /\ UNCHANGED <<logs, commitIndex, appliedIndex, durableVars, leaderVars,
+                     producedReads, publishedReads, interfaceVars, alive,
+                     historyVars, readGhostVars>>
+@@ -347,10 +353,17 @@
+         lastNew == m.index + IF hasEntry THEN 1 ELSE 0
+         nc == IF accept THEN Max2(commitIndex[i], Min2(m.commit, lastNew))
+               ELSE commitIndex[i]
+-        resp == Msg(MsgAppResp, i, m.from,
+-                    IF m.term > term[i] THEN m.term ELSE term[i],
+-                    IF accept THEN lastNew ELSE m.index,
+-                    0, 0, 0, Nil, Nil, ~accept)
++        \* REPAIR R4 (out/report.md): a lower-term MsgApp is answered by
++        \* raft.go:713-728 (checkQuorum) with pb.Message{To, Type: MsgAppResp}:
++        \* Term = r.Term, Index 0, Reject false.  V0/V1 sent a rejection at
++        \* m.index.
++        resp == IF ~termOK
++                THEN Msg(MsgAppResp, i, m.from, term[i], 0,
++                         0, 0, 0, Nil, Nil, FALSE)
++                ELSE Msg(MsgAppResp, i, m.from,
++                         IF m.term > term[i] THEN m.term ELSE term[i],
++                         IF accept THEN lastNew ELSE m.index,
++                         0, 0, 0, Nil, Nil, ~accept)
+     IN
+     /\ alive[i]
+     /\ m.mtype = MsgApp
+@@ -437,8 +450,16 @@
+         \* Ghost tag: the requesting leader's incarnation counter for m.ctx at
+         \* the moment this response is generated (evidence only).
+         respInc == IF m.ctx \in ReadContexts THEN readInc[m.from][m.ctx] ELSE 0
+-        resp == MsgR(MsgHeartbeatResp, i, m.from, nt, 0, 0, 0, 0,
+-                     Nil, m.ctx, FALSE, respInc)
++        \* REPAIR R4 (out/report.md): a lower-term MsgHeartbeat never reaches
++        \* handleHeartbeat; raft.go:713-728 (checkQuorum) replies with an
++        \* empty MsgAppResp at r.Term (no Context).  V0/V1 sent a
++        \* MsgHeartbeatResp echoing m.ctx, i.e. a read acknowledgement the
++        \* implementation never produces.
++        resp == IF ~termOK
++                THEN Msg(MsgAppResp, i, m.from, term[i], 0, 0, 0, 0,
++                         Nil, Nil, FALSE)
++                ELSE MsgR(MsgHeartbeatResp, i, m.from, nt, 0, 0, 0, 0,
++                          Nil, m.ctx, FALSE, respInc)
+     IN
+     /\ alive[i]
+     /\ m.mtype = MsgHeartbeat
+@@ -618,8 +639,19 @@
+ \* stepFollower MsgReadIndexResp (raft.go:1075-1080).  Ghost justification
+ \* is looked up in the release history because the updated leader no longer
+ \* retains the released pending entry.
++\* REPAIR R1 (out/report.md): MsgReadIndexResp carries the leader's term
++\* (send(), raft.go:352-362), so raft.Step applies term handling first:
++\*   m.Term > r.Term : becomeFollower(m.Term, m.From) -> reset (raft.go:684-711,
++\*                     489-511), then stepFollower appends the ReadState;
++\*   m.Term < r.Term : ignored (raft.go:713-731);
++\*   m.Term = r.Term : only stepFollower handles it; stepLeader and
++\*                     stepCandidate have no MsgReadIndexResp case.
++\* Every delivered message is consumed.  V0/V1 accepted it in any role/term
++\* and never adopted the higher term.
+ HandleReadIndexResponse(i, m) ==
+-    LET matches == {r \in readReleases :
++    LET higher == m.term > term[i]
++        accept == higher \/ (m.term = term[i] /\ role[i] = Follower)
++        matches == {r \in readReleases :
+                       /\ r.leader = m.from /\ r.owner = i
+                       /\ r.ctx = m.ctx /\ r.index = m.index
+                       /\ r.term = m.term}
+@@ -633,13 +665,43 @@
+     /\ m.mtype = MsgReadIndexResp
+     /\ m.to = i
+     /\ m.ctx \in ReadContexts
+-    /\ producedReads' = [producedReads EXCEPT ![i] = Append(@, rr)]
++    /\ term' = [term EXCEPT ![i] = IF higher THEN m.term ELSE @]
++    /\ vote' = [vote EXCEPT ![i] = IF higher THEN Nil ELSE @]
++    /\ role' = [role EXCEPT ![i] = IF higher THEN Follower ELSE @]
++    /\ leader' = [leader EXCEPT ![i] = IF higher THEN m.from ELSE @]
++    /\ pendingReads' = [pendingReads EXCEPT ![i] =
++                          IF higher THEN ClearedPending ELSE @]
++    /\ readQueue' = [readQueue EXCEPT ![i] = IF higher THEN <<>> ELSE @]
++    /\ producedReads' = [producedReads EXCEPT ![i] =
++                           IF accept THEN Append(@, rr) ELSE @]
+     /\ messages' = messages \ {m}
+-    /\ scenarioSeen' = [scenarioSeen EXCEPT !.readResponse = TRUE]
+-    /\ UNCHANGED <<serverVars, durableVars, leaderVars, pendingReads,
+-                    readQueue, publishedReads, interfaceVars, alive,
++    /\ scenarioSeen' = [scenarioSeen EXCEPT !.readResponse = @ \/ accept]
++    /\ UNCHANGED <<logs, commitIndex, appliedIndex, durableVars, leaderVars,
++                    publishedReads, interfaceVars, alive,
+                     leaderHistory, commitHistory, readGhostVars>>
+ 
++\* REPAIR R2 (out/report.md): any non-vote message with a higher term makes
++\* raft.Step call becomeFollower(m.Term, m.From) (raft.go:684-711; lead is
++\* m.From for every type except MsgVote/MsgPreVote), whose reset installs a
++\* new readOnly (raft.go:510).  stepFollower then ignores MsgVoteResp,
++\* MsgAppResp and MsgHeartbeatResp.  V0/V1 had no transition for a
++\* higher-term response, so a leader could never step down through it.
++HandleHigherTermResponse(i, m) ==
++    /\ alive[i]
++    /\ m.mtype \in {MsgVoteResp, MsgAppResp, MsgHeartbeatResp}
++    /\ m.to = i
++    /\ m.term > term[i]
++    /\ term' = [term EXCEPT ![i] = m.term]
++    /\ vote' = [vote EXCEPT ![i] = Nil]
++    /\ role' = [role EXCEPT ![i] = Follower]
++    /\ leader' = [leader EXCEPT ![i] = m.from]
++    /\ pendingReads' = [pendingReads EXCEPT ![i] = ClearedPending]
++    /\ readQueue' = [readQueue EXCEPT ![i] = <<>>]
++    /\ messages' = messages \ {m}
++    /\ UNCHANGED <<logs, commitIndex, appliedIndex, durableVars, leaderVars,
++                    producedReads, publishedReads, interfaceVars, alive,
++                    historyVars, readGhostVars>>
++
+ (***************************************************************************
+  * node Ready/Advance boundary. node.go:286-296, 355-383, 506-525.
+  *************************************************************************)
+@@ -768,6 +830,8 @@
+           PublishedBySender(m) /\ HandleHeartbeatResponse(i, m)
+     \/ \E i \in Server, m \in messages :
+           PublishedBySender(m) /\ HandleReadIndexResponse(i, m)
++    \/ \E i \in Server, m \in messages :
++          PublishedBySender(m) /\ HandleHigherTermResponse(i, m)
+     \/ \E i \in Server : ReadyPublish(i)
+     \/ \E i \in Server : ReadyAdvance(i)
+     \/ \E i \in Server : CheckQuorum(i)
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/MC.tla repaired/MC.tla
+--- provisional/MC.tla	2026-12-21 17:34:53.346111365 +0000
++++ repaired/MC.tla	2026-12-21 20:22:51.522600077 +0000
+@@ -106,6 +106,12 @@
+     /\ Base!HandleReadIndexResponse(i, m)
+     /\ UNCHANGED faultVars
+ 
++\* REPAIR R2 wrapper.
++MCHandleHigherTermResponse(i, m) ==
++    /\ PublishedBySender(m)
++    /\ Base!HandleHigherTermResponse(i, m)
++    /\ UNCHANGED faultVars
++
+ MCReadyAdvance(i) ==
+     /\ Base!ReadyAdvance(i)
+     /\ UNCHANGED faultVars
+@@ -131,6 +137,7 @@
+        \/ \E i \in Server, m \in messages : MCHandleReadIndexRequest(i, m)
+        \/ \E i \in Server, m \in messages : MCHandleHeartbeatResponse(i, m)
+        \/ \E i \in Server, m \in messages : MCHandleReadIndexResponse(i, m)
++       \/ \E i \in Server, m \in messages : MCHandleHigherTermResponse(i, m)
+        \/ \E i \in Server : MCReadyPublish(i)
+        \/ \E i \in Server : MCReadyAdvance(i)
+        \/ \E i \in Server : MCCheckQuorum(i)
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/Trace.tla repaired/Trace.tla
+--- provisional/Trace.tla	2026-12-21 17:34:53.340111236 +0000
++++ repaired/Trace.tla	2026-12-21 20:22:51.523600100 +0000
+@@ -132,6 +132,8 @@
+               ConsumeBag(e, i, s, HandleHeartbeatResponse)
+          [] e.name = "HandleReadIndexResponse" ->
+               ConsumeBag(e, i, s, HandleReadIndexResponse)
++         [] e.name = "HandleHigherTermResponse" ->
++              ConsumeStandard(HandleHigherTermResponse(i, TraceMsg(e.msg)), i, s)
+          [] e.name = "ReadyPublish" -> ConsumeReady(i, s)
+          [] e.name = "ReadyAdvance" ->
+               ConsumeStandard(ReadyAdvance(i), i, s)
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/Update.tla repaired/Update.tla
+--- provisional/Update.tla	2026-12-21 17:34:53.362111709 +0000
++++ repaired/Update.tla	2026-12-21 20:22:51.522600077 +0000
+@@ -62,6 +62,8 @@
+     \/ \E i \in Server : MCReadyPublish(i)
+     \/ \E i \in Server : MCReadyAdvance(i)
+     \/ \E i \in Server, m \in messages : MCHandleReadIndexResponse(i, m)
++    \* REPAIR R2: higher-term responses step down and reset readOnly
++    \/ \E i \in Server, m \in messages : MCHandleHigherTermResponse(i, m)
+     \* volatile-state loss (Restart clears readOnly)
+     \/ \E i \in Server : MCCrash(i)
+     \/ \E i \in Server : MCRestart(i)

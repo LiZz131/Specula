@@ -1,0 +1,336 @@
+diff --git old-source/openraft/src/core/raft_core.rs new-source/openraft/src/core/raft_core.rs
+index 709dbb0..40bf3f5 100644
+--- old-source/openraft/src/core/raft_core.rs
++++ new-source/openraft/src/core/raft_core.rs
+@@ -1187,6 +1187,19 @@ where
+             RaftMsg::ExternalCoreRequest { req } => {
+                 req(&self.engine.state);
+             }
++            RaftMsg::TransferLeader {
++                from: current_leader_vote,
++                to,
++            } => {
++                if self.engine.state.vote_ref() == &current_leader_vote {
++                    tracing::info!("Transfer Leader from: {}, to {}", current_leader_vote, to);
++
++                    self.engine.state.vote.disable_lease();
++                    if self.id == to {
++                        self.engine.elect();
++                    }
++                }
++            }
+             RaftMsg::ExternalCommand { cmd } => {
+                 tracing::info!(cmd = debug(&cmd), "received RaftMsg::ExternalCommand: {}", func_name!());
+ 
+diff --git old-source/openraft/src/core/raft_msg/mod.rs new-source/openraft/src/core/raft_msg/mod.rs
+index d56a65d..4d5b9ed 100644
+--- old-source/openraft/src/core/raft_msg/mod.rs
++++ new-source/openraft/src/core/raft_msg/mod.rs
+@@ -95,6 +95,17 @@ where C: RaftTypeConfig
+         req: BoxOnce<'static, RaftState<C>>,
+     },
+ 
++    /// Transfer Leader to another node.
++    ///
++    /// If this node is `to`, reset Leader lease and start election.
++    /// Otherwise, just reset Leader lease so that the node `to` can become Leader.
++    TransferLeader {
++        /// The vote of the Leader that is transferring the leadership.
++        from: Vote<C::NodeId>,
++        /// The assigned node to be the next Leader.
++        to: C::NodeId,
++    },
++
+     ExternalCommand {
+         cmd: ExternalCommand<C>,
+     },
+@@ -129,6 +140,9 @@ where C: RaftTypeConfig
+                 write!(f, "ChangeMembership: {:?}, retain: {}", changes, retain,)
+             }
+             RaftMsg::ExternalCoreRequest { .. } => write!(f, "External Request"),
++            RaftMsg::TransferLeader { from, to } => {
++                write!(f, "TransferLeader: from_leader: vote={}, to: {}", from, to)
++            }
+             RaftMsg::ExternalCommand { cmd } => {
+                 write!(f, "ExternalCommand: {}", cmd)
+             }
+diff --git old-source/openraft/src/metrics/raft_metrics.rs new-source/openraft/src/metrics/raft_metrics.rs
+index 803b6ca..9a3e863 100644
+--- old-source/openraft/src/metrics/raft_metrics.rs
++++ new-source/openraft/src/metrics/raft_metrics.rs
+@@ -31,7 +31,7 @@ pub struct RaftMetrics<C: RaftTypeConfig> {
+     /// The current term of the Raft node.
+     pub current_term: u64,
+ 
+-    /// The last accepted vote.
++    /// The last flushed vote.
+     pub vote: Vote<C::NodeId>,
+ 
+     /// The last log index has been appended to this Raft node's log.
+diff --git old-source/openraft/src/metrics/wait.rs new-source/openraft/src/metrics/wait.rs
+index 5719638..59057b9 100644
+--- old-source/openraft/src/metrics/wait.rs
++++ new-source/openraft/src/metrics/wait.rs
+@@ -54,7 +54,7 @@ where C: RaftTypeConfig
+             if now >= timeout_at {
+                 return Err(WaitError::Timeout(
+                     self.timeout,
+-                    format!("{} latest: {:?}", msg.to_string(), latest),
++                    format!("{} latest: {}", msg.to_string(), latest),
+                 ));
+             }
+ 
+diff --git old-source/openraft/src/raft/mod.rs new-source/openraft/src/raft/mod.rs
+index 7501993..05b94f9 100644
+--- old-source/openraft/src/raft/mod.rs
++++ new-source/openraft/src/raft/mod.rs
+@@ -58,6 +58,7 @@ use crate::core::sm;
+ use crate::core::sm::worker;
+ use crate::core::RaftCore;
+ use crate::core::Tick;
++use crate::display_ext::DisplayOptionExt;
+ use crate::engine::Engine;
+ use crate::engine::EngineConfig;
+ use crate::error::CheckIsLeaderError;
+@@ -87,6 +88,7 @@ use crate::type_config::alias::WatchReceiverOf;
+ use crate::type_config::TypeConfigExt;
+ use crate::LogId;
+ use crate::LogIdOptionExt;
++use crate::LogIndexOptionExt;
+ use crate::OptionalSend;
+ use crate::RaftNetworkFactory;
+ use crate::RaftState;
+@@ -630,6 +632,76 @@ where C: RaftTypeConfig
+         Ok(rx)
+     }
+ 
++    /// Handle the LeaderTransfer request from a Leader node.
++    ///
++    /// If this node is the `to` node, it resets the Leader lease and triggers an election when the
++    /// expected log entries are flushed.
++    /// Otherwise, it just resets the Leader lease to allow the `to` node to become the Leader.
++    ///
++    /// To implement Leader transfer, Call this method on every node in the cluster with the same
++    /// arguments.
++    // TODO: Explain what the `from` Leader node do.
++    #[since(version = "0.10.0")]
++    pub async fn transfer_leader(
++        &self,
++        from: Vote<C::NodeId>,
++        to: C::NodeId,
++        flushed_log: Option<LogId<C::NodeId>>,
++    ) -> Result<(), Fatal<C>> {
++        // Reset the Leader lease at once and quit, if this is not the assigned next leader.
++        // Only the assigned next Leader waits for the log to be flushed.
++        if to != self.inner.id {
++            self.inner.send_msg(RaftMsg::TransferLeader { from, to }).await?;
++            return Ok(());
++        }
++
++        // If the next Leader is this node, wait for the log to be flushed to make sure the
++        // RequestVote.last_log_id is upto date.
++
++        // Condition satisfied to become Leader
++        let ok = |m: &RaftMetrics<C>| (from == m.vote && m.last_log_index.next_index() >= flushed_log.next_index());
++
++        // Condition failed to become Leader
++        #[allow(clippy::neg_cmp_op_on_partial_ord)]
++        let fail = |m: &RaftMetrics<C>| !(from >= m.vote);
++
++        let timeout = Some(Duration::from_millis(self.inner.config.election_timeout_min));
++        let metrics_res =
++            self.wait(timeout).metrics(|st| ok(st) || fail(st), "transfer_leader await flushed log").await;
++
++        match metrics_res {
++            Ok(metrics) => {
++                if fail(&metrics) {
++                    tracing::warn!(
++                        "Vote changed, give up Leader-transfer; expected vote: {}, metrics: {}",
++                        from,
++                        metrics
++                    );
++                    return Ok(());
++                }
++                tracing::info!(
++                    "Leader-transfer condition satisfied, submit Leader-transfer message; \
++                     expected: (vote: {}, flushed_log: {})",
++                    from,
++                    flushed_log.display(),
++                );
++            }
++            Err(err) => {
++                tracing::warn!(
++                    "Leader-transfer condition fail to satisfy, still submit Leader-transfer; \
++                    expected: (vote: {}; flushed_log: {}), error: {}",
++                    from,
++                    flushed_log.display(),
++                    err
++                );
++            }
++        };
++
++        self.inner.send_msg(RaftMsg::TransferLeader { from, to }).await?;
++
++        Ok(())
++    }
++
+     /// Return `true` if this node is already initialized and can not be initialized again with
+     /// [`Raft::initialize`]
+     pub async fn is_initialized(&self) -> Result<bool, Fatal<C>> {
+diff --git old-source/openraft/src/utime.rs new-source/openraft/src/utime.rs
+index c0cbab3..69de055 100644
+--- old-source/openraft/src/utime.rs
++++ new-source/openraft/src/utime.rs
+@@ -14,13 +14,16 @@ pub(crate) struct Leased<T, I: Instant> {
+     data: T,
+     last_update: Option<I>,
+     lease: Duration,
++    lease_enabled: bool,
+ }
+ 
+ impl<T: fmt::Display, I: Instant> fmt::Display for Leased<T, I> {
+     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        let enabled = if self.lease_enabled { "enabled" } else { "disabled" };
++
+         match self.last_update {
+-            Some(utime) => write!(f, "{}@{}+{:?}", self.data, utime.display(), self.lease),
+-            None => write!(f, "{}", self.data),
++            Some(utime) => write!(f, "{}@{}+{:?}({})", self.data, utime.display(), self.lease, enabled),
++            None => write!(f, "{}({})", self.data, enabled),
+         }
+     }
+ }
+@@ -31,6 +34,7 @@ impl<T: Default, I: Instant> Default for Leased<T, I> {
+             data: T::default(),
+             last_update: None,
+             lease: Default::default(),
++            lease_enabled: true,
+         }
+     }
+ }
+@@ -56,6 +60,7 @@ impl<T, I: Instant> Leased<T, I> {
+             data,
+             last_update: Some(now),
+             lease,
++            lease_enabled: true,
+         }
+     }
+ 
+@@ -66,6 +71,7 @@ impl<T, I: Instant> Leased<T, I> {
+             data,
+             last_update: None,
+             lease: Duration::default(),
++            lease_enabled: true,
+         }
+     }
+ 
+@@ -121,12 +127,14 @@ impl<T, I: Instant> Leased<T, I> {
+         self.data = data;
+         self.last_update = Some(now);
+         self.lease = lease;
++        self.lease_enabled = true;
+     }
+ 
+     /// Reset the lease duration, so that the object expire at once.
+-    #[allow(dead_code)]
+-    pub(crate) fn reset_lease(&mut self) {
++    /// And until the next `update()`, [`Self::touch()`] wont update the lease.
++    pub(crate) fn disable_lease(&mut self) {
+         self.lease = Duration::default();
++        self.lease_enabled = false;
+     }
+ 
+     /// Checks if the value is expired based on the provided `now` timestamp.
+@@ -148,6 +156,8 @@ impl<T, I: Instant> Leased<T, I> {
+             self.last_update.unwrap() - now,
+         );
+         self.last_update = Some(now);
+-        self.lease = lease;
++        if self.lease_enabled {
++            self.lease = lease;
++        }
+     }
+ }
+diff --git old-source/tests/tests/client_api/main.rs new-source/tests/tests/client_api/main.rs
+index e645309..e6d5ba0 100644
+--- old-source/tests/tests/client_api/main.rs
++++ new-source/tests/tests/client_api/main.rs
+@@ -14,6 +14,7 @@ mod t13_begin_receiving_snapshot;
+ mod t13_get_snapshot;
+ mod t13_install_full_snapshot;
+ mod t13_trigger_snapshot;
++mod t14_transfer_leader;
+ mod t16_with_raft_state;
+ mod t16_with_state_machine;
+ mod t50_lagging_network_write;
+diff --git new-source/tests/tests/client_api/t14_transfer_leader.rs new-source/tests/tests/client_api/t14_transfer_leader.rs
+new file mode 100644
+index 0000000..c886eb9
+--- /dev/null
++++ new-source/tests/tests/client_api/t14_transfer_leader.rs
+@@ -0,0 +1,65 @@
++use std::sync::Arc;
++use std::time::Duration;
++
++use maplit::btreeset;
++use openraft::Config;
++use openraft::ServerState;
++
++use crate::fixtures::ut_harness;
++use crate::fixtures::RaftRouter;
++
++/// Call [`transfer_leader`](openraft::raft::Raft::transfer_leader) on every non-leader node to
++/// force establish a new leader.
++#[tracing::instrument]
++#[test_harness::test(harness = ut_harness)]
++async fn transfer_leader() -> anyhow::Result<()> {
++    let config = Arc::new(
++        Config {
++            election_timeout_min: 150,
++            election_timeout_max: 300,
++            ..Default::default()
++        }
++        .validate()?,
++    );
++
++    let mut router = RaftRouter::new(config.clone());
++
++    tracing::info!("--- initializing cluster");
++    let _log_index = router.new_cluster(btreeset! {0,1,2}, btreeset! {}).await?;
++
++    let n0 = router.get_raft_handle(&0)?;
++    let n1 = router.get_raft_handle(&1)?;
++    let n2 = router.get_raft_handle(&2)?;
++
++    let metrics = n0.metrics().borrow().clone();
++    let leader_vote = metrics.vote;
++    let last_log_id = metrics.last_applied;
++
++    tracing::info!("--- transfer Leader from 0 to 2");
++    {
++        n1.transfer_leader(leader_vote, 2, last_log_id).await?;
++        n2.transfer_leader(leader_vote, 2, last_log_id).await?;
++
++        n2.wait(timeout()).state(ServerState::Leader, "node-2 become leader").await?;
++        n0.wait(timeout()).state(ServerState::Follower, "node-0 become follower").await?;
++    }
++
++    tracing::info!("--- can NOT transfer Leader from 2 to 0 with an old vote");
++    {
++        n0.transfer_leader(leader_vote, 0, last_log_id).await?;
++        n1.transfer_leader(leader_vote, 0, last_log_id).await?;
++
++        let n0_res = n0
++            .wait(Some(Duration::from_millis(1_000)))
++            .state(ServerState::Leader, "node-0 can not become leader with old leader vote")
++            .await;
++
++        assert!(n0_res.is_err());
++    }
++
++    Ok(())
++}
++
++fn timeout() -> Option<Duration> {
++    Some(Duration::from_millis(500))
++}

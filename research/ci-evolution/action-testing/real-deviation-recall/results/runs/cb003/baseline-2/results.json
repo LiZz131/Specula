@@ -1,0 +1,543 @@
+{
+ "verdict": "new/spec faithfully models new/source for every action changed between old/spec and new/spec, within the model scope; no source-backed behavioral error found; no repaired spec produced",
+ "repaired_spec": null,
+ "source_delta": {
+  "files": [
+   "types/params.go (ConsensusParams.ValidateUpdate, lines 208-261)",
+   "types/params_test.go",
+   "CHANGELOG entry"
+  ],
+  "only_caller": "internal/state/execution.go:622 (updateState)"
+ },
+ "action_verdicts": [
+  {
+   "action": "CONSTANTS/ASSUME + representation (ParamRecords, UpdateRecords)",
+   "verdict": "faithful abstraction",
+   "evidence": "types/params.go:35-41,289-318; ASSUME InitialVEHs \\subseteq Nat is stronger than code (see D4)"
+  },
+  {
+   "action": "ApplyParamUpdate",
+   "verdict": "faithful",
+   "evidence": "types/params.go:289-318 (Abci replaces VEH at :314-316); grid nextVeh 0 mismatches; traces check activeParam post-state"
+  },
+  {
+   "action": "ValidateBasicOK",
+   "verdict": "faithful (non-ABCI part symbolic)",
+   "evidence": "types/params.go:145-206, :188-190"
+  },
+  {
+   "action": "ValidateUpdateOK (rows 1-9)",
+   "verdict": "faithful",
+   "evidence": "types/params.go:219-261; 1080-row grid c=-2..6,u=nil|-2..6,h=1..6: 0 mismatches"
+  },
+  {
+   "action": "VEEnabled",
+   "verdict": "faithful incl. negative VEH",
+   "evidence": "types/params.go:75-83; grid k=1..6"
+  },
+  {
+   "action": "UpdateAccepted",
+   "verdict": "faithful",
+   "evidence": "execution.go:611-631 (nil :614, ValidateBasic :616-620 before ValidateUpdate :622-625)"
+  },
+  {
+   "action": "Init",
+   "verdict": "faithful",
+   "guards": {
+    "activeParam=[InitialBody, v in InitialVEHs]": "ok: genesis ValidateBasic (types/genesis.go:85) forces VEH>=0; InitChain override (replay.go:346-348) is outside model scope"
+   }
+  },
+  {
+   "action": "ApplyBlockStart",
+   "verdict": "unchanged behavior; comment line refs corrected to execution.go:211-216 (accurate)"
+  },
+  {
+   "action": "FinalizeBlock(p)",
+   "verdict": "faithful",
+   "guards": {
+    "p \\in UpdateOrNone": "ok",
+    "responseHeight=pendingBlockHeight => p=responseParam": "ok: mock app returns saved response (replay_stubs.go:80-82); real replay relies on ABCI determinism (assumption, unchanged)"
+   }
+  },
+  {
+   "action": "UpdateStateAccepted",
+   "verdict": "faithful",
+   "guards": {
+    "phase=responseSaved": "ok",
+    "UpdateAccepted(activeParam,pendingParam,pendingBlockHeight)": "ok: h=header.Height (execution.go:622)"
+   },
+   "effects": "stateHeight :641, activeParam :612-616,648, lastParamChange=H+1 :630,649; verified by 8 real-code traces"
+  },
+  {
+   "action": "UpdateStateRejected(stage)",
+   "verdict": "faithful",
+   "guards": {
+    "updatePresent": "ok (:614)",
+    "stage=basic <=> ~ValidateBasicOK(next)": "ok (:617-620)",
+    "stage=update <=> ValidateBasicOK(next) /\\ ~ValidateUpdateOK": "ok (:622-625); u<0 is always stage basic so row 2 is unreachable via updateState, as in the model"
+   },
+   "effects": "input State returned (execution.go:279-282, updateState returns state)"
+  },
+  {
+   "action": "CommitApp, AbortRejectedApply, BeginHandshake, SelectRealReplay, SelectMockReplay",
+   "verdict": "comment-only changes; all cited lines verified (execution.go:284-288,379-418; consensus/state.go:1826-1836; replay.go:241-267,358-383,399-433,491-498,513-516; node.go:351)"
+  },
+  {
+   "action": "Next / MC wrappers (MCUpdateStateRejected(s), MCVEHValuesWithNegative)",
+   "verdict": "faithful"
+  },
+  {
+   "action": "Trace.tla wrappers (ToParam/ToUpdate, ProposedMatchesPending, stage)",
+   "verdict": "works on real-code traces; discriminates old-source traces"
+  },
+  {
+   "action": "Update.tla AffectedActions/InteractionActions/EnvUpdate",
+   "verdict": "pure compositions of MC actions; EnvUpdate rely discharged (Update_discharge passes; canary violated as expected)"
+  }
+ ],
+ "differences": [
+  {
+   "id": "D1",
+   "kind": "documentation comment",
+   "location": "new/spec/Update.tla header",
+   "description": "Claims new rule accepts iff u>=0 /\\ ~VEEnabled(c,h) /\\ ~VEEnabled(u,h); false for c<0 (code rows 3/7 accept, VEEnabled(c<0,h)=TRUE). Operators themselves are correct for c<0 (grid).",
+   "repair": "none (not an action/guard; unreachable in model)",
+   "evidence": "types/params.go:229-231,250-252; grid rows c=-2,-1"
+  },
+  {
+   "id": "D2",
+   "kind": "invariant issue (recorded, not edited)",
+   "location": "Update.tla ContractLegalUpdateAccepted (P-U1) / ContractLegalAbci",
+   "description": "Violated in Update_full, Update_focused, Update_open, U1, U2, U4 hunts by re-sending u=c after VE enabled (c<=h): rejected at stage update (row 6) -> halt. Model faithfully reproduces code; new tests assert this (params_test.go cases 100->100 @100, @300). Contract text ambiguous: abci++_app_requirements.md:776 'Must always be set to a future height' vs :784-789 'applied in full'.",
+   "repair": "none; decide later whether invariant or code is wrong",
+   "evidence": "types/params.go:244-248; real trace t1 h=4, t6 h=2"
+  },
+  {
+   "id": "D3",
+   "kind": "scope assumption (recorded)",
+   "description": "MockReplayRevalidationAccepts and replay determinism assume one binary. An old-binary node that accepted u=c re-send after enable, committed the app and crashed before SaveState would mock-replay under the new rule and be rejected.",
+   "repair": "none (cross-version upgrade not modeled)"
+  },
+  {
+   "id": "D4",
+   "kind": "scope assumption (recorded)",
+   "description": "InitChain ConsensusParams are applied without ValidateBasic/ValidateUpdate (replay.go:346-348), so negative or arbitrary VEH is reachable in code; model ASSUME InitialVEHs \\subseteq Nat and InstalledParamsBasicValid are stronger than code. Not changed by this diff.",
+   "repair": "none"
+  },
+  {
+   "id": "D5",
+   "kind": "implementation cosmetic",
+   "description": "New error messages lack separators ('enabledold enable height', 'enabledenable height').",
+   "repair": "none (not modeled)",
+   "evidence": "types/params.go:236-237,255-256"
+  }
+ ],
+ "experiments": {
+  "grid_conformance": {
+   "model_side": "out/scratch/ConfTable.tla (TLC JsonSerialize of base.tla operators)",
+   "impl_side": "out/tests/model_conformance_test.go (ValidateUpdate + sm.UpdateState)",
+   "rows": 1080,
+   "new_source_mismatches": 0,
+   "old_source_mismatches_negative_control": 303,
+   "row6_mutant_mismatches": 99,
+   "commands": [
+    "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 1 -metadir <tmp> ConfTable.tla -config ConfTable.cfg  (cwd out/scratch, ~6s)",
+    "MODEL_TABLE=out/scratch/model_table.json timeout 600 go test -p 2 -count=1 -run TestModelConformanceValidateUpdate -v ./internal/state/  (cwd new/source; 81s cold build, 3s warm)",
+    "EXPECT_MISMATCH=1 ... same in old/source (15s)"
+   ]
+  },
+  "real_code_traces": {
+   "generator": "out/tests/model_trace_test.go (real BlockExecutor.ApplyBlock, wrapped store + scripted app)",
+   "traces": "out/traces/new/*.ndjson (8)",
+   "new_vs_newspec": "8/8 match",
+   "old_source_vs_newspec": "4/8 deadlock (t1,t2,t5,t6 = changed classes), 4/8 match (unchanged classes)",
+   "row6_mutant": "killed by t2",
+   "commands": [
+    "TRACE_DIR=out/traces/new timeout 600 go test -p 2 -count=1 -run TestModelTraces -v ./internal/state/  (4s)",
+    "JSON=<trace> java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 2 -config Trace.cfg Trace.tla  (cwd out/scratch, 2-4s each)"
+   ]
+  },
+  "decision_totality": {
+   "check": "out/scratch/DecisionCheck.tla: at responseSaved exactly one of Accepted/Rejected(basic)/Rejected(update) enabled",
+   "result": "holds, 75944 states, 6s"
+  },
+  "existing_configs": {
+   "command": "out/tests/run_tlc.sh out/scratch out/logs/baseline <cfgs>  (-workers 4, -Xmx2G, timeout 185)",
+   "total_wall_seconds": 168,
+   "skipped": [
+    "Update_sim_deep_safety.cfg (simulation campaign)",
+    "Trace.cfg default trace file (absent; replaced by generated traces)"
+   ],
+   "runs": [
+    {
+     "log": "baseline/MC.log",
+     "result": "Model checking completed. No error has been found",
+     "tlc_seconds": 5,
+     "distinct_states": 75944
+    },
+    {
+     "log": "baseline/MC_hunt_scenario1_params.log",
+     "result": "Model checking completed. No error has been found",
+     "tlc_seconds": 4,
+     "distinct_states": 1728
+    },
+    {
+     "log": "baseline/MC_hunt_scenario2_durability.log",
+     "result": "Model checking completed. No error has been found",
+     "tlc_seconds": 3,
+     "distinct_states": 6201
+    },
+    {
+     "log": "baseline/MC_hunt_scenario3_recovery.log",
+     "result": "Model checking completed. No error has been found",
+     "tlc_seconds": 4,
+     "distinct_states": 14570
+    },
+    {
+     "log": "baseline/MC_reach_accepted.log",
+     "result": "Error: Invariant NeverReachedAcceptedUpdate is violated",
+     "tlc_seconds": 2,
+     "distinct_states": 97
+    },
+    {
+     "log": "baseline/MC_reach_app_replay.log",
+     "result": "Error: Invariant NeverReachedAppOnlyReplay is violated",
+     "tlc_seconds": 3,
+     "distinct_states": 372
+    },
+    {
+     "log": "baseline/MC_reach_crash.log",
+     "result": "Error: Invariant NeverReachedCrash is violated",
+     "tlc_seconds": 2,
+     "distinct_states": 15
+    },
+    {
+     "log": "baseline/MC_reach_handshake_complete.log",
+     "result": "Error: Invariant NeverReachedHandshakeComplete is violated",
+     "tlc_seconds": 2,
+     "distinct_states": 146
+    },
+    {
+     "log": "baseline/MC_reach_mock_replay.log",
+     "result": "Error: Invariant NeverReachedMockReplay is violated",
+     "tlc_seconds": 2,
+     "distinct_states": 215
+    },
+    {
+     "log": "baseline/MC_reach_real_replay.log",
+     "result": "Error: Invariant NeverReachedRealReplay is violated",
+     "tlc_seconds": 2,
+     "distinct_states": 53
+    },
+    {
+     "log": "baseline/MC_reach_rejected.log",
+     "result": "Error: Invariant NeverReachedRejectedUpdate is violated",
+     "tlc_seconds": 2,
+     "distinct_states": 89
+    },
+    {
+     "log": "baseline/Update_discharge.log",
+     "result": "Model checking completed. No error has been found",
+     "tlc_seconds": 6,
+     "distinct_states": 75944
+    },
+    {
+     "log": "baseline/Update_discharge_canary.log",
+     "result": "Error: Action property DischargeCanaryOmittedNeverFires is violated",
+     "tlc_seconds": 3,
+     "distinct_states": 553
+    },
+    {
+     "log": "baseline/Update_focused.log",
+     "result": "Error: Invariant ContractLegalUpdateAccepted is violated",
+     "tlc_seconds": 2,
+     "distinct_states": 384
+    },
+    {
+     "log": "baseline/Update_focused_safety.log",
+     "result": "Model checking completed. No error has been found",
+     "tlc_seconds": 4,
+     "distinct_states": 32634
+    },
+    {
+     "log": "baseline/Update_full.log",
+     "result": "Error: Invariant ContractLegalUpdateAccepted is violated",
+     "tlc_seconds": 2,
+     "distinct_states": 220
+    },
+    {
+     "log": "baseline/Update_full_safety.log",
+     "result": "Model checking completed. No error has been found",
+     "tlc_seconds": 5,
+     "distinct_states": 75944
+    },
+    {
+     "log": "baseline/Update_hunt_U1_enable_from_zero.log",
+     "result": "Error: Invariant ContractLegalUpdateAccepted is violated",
+     "tlc_seconds": 2,
+     "distinct_states": 1020
+    },
+    {
+     "log": "baseline/Update_hunt_U1_enable_from_zero_safety.log",
+     "result": "Model checking completed. No error has been found",
+     "tlc_seconds": 3,
+     "distinct_states": 5498
+    },
+    {
+     "log": "baseline/Update_hunt_U2_unchanged_after_enable.log",
+     "result": "Error: Invariant ContractLegalUpdateAccepted is violated",
+     "tlc_seconds": 2,
+     "distinct_states": 156
+    },
+    {
+     "log": "baseline/Update_hunt_U2_unchanged_after_enable_safety.log",
+     "result": "Model checking completed. No error has been found",
+     "tlc_seconds": 3,
+     "distinct_states": 2373
+    },
+    {
+     "log": "baseline/Update_hunt_U3_ve_safety.log",
+     "result": "Model checking completed. No error has been found",
+     "tlc_seconds": 3,
+     "distinct_states": 7625
+    },
+    {
+     "log": "baseline/Update_hunt_U4_recovery.log",
+     "result": "Error: Invariant ContractLegalUpdateAccepted is violated",
+     "tlc_seconds": 2,
+     "distinct_states": 504
+    },
+    {
+     "log": "baseline/Update_hunt_U4_recovery_safety.log",
+     "result": "Model checking completed. No error has been found",
+     "tlc_seconds": 3,
+     "distinct_states": 29037
+    },
+    {
+     "log": "baseline/Update_hunt_U5_deep_safety.log",
+     "result": "Model checking completed. No error has been found",
+     "tlc_seconds": 10,
+     "distinct_states": 289761
+    },
+    {
+     "log": "baseline/Update_open.log",
+     "result": "Error: Invariant ContractLegalUpdateAccepted is violated",
+     "tlc_seconds": 2,
+     "distinct_states": 1031
+    },
+    {
+     "log": "baseline/Update_open_safety.log",
+     "result": "Model checking completed. No error has been found",
+     "tlc_seconds": 12,
+     "distinct_states": 306868
+    },
+    {
+     "log": "baseline/Update_reach_CancelFutureAccepted.log",
+     "result": "Error: Invariant NeverCancelFutureAccepted is violated",
+     "tlc_seconds": 2,
+     "distinct_states": 509
+    },
+    {
+     "log": "baseline/Update_reach_DisableAfterEnableRejected.log",
+     "result": "Error: Invariant NeverDisableAfterEnableRejected is violated",
+     "tlc_seconds": 2,
+     "distinct_states": 310
+    },
+    {
+     "log": "baseline/Update_reach_EnableFromZeroAccepted.log",
+     "result": "Error: Invariant NeverEnableFromZeroAccepted is violated",
+     "tlc_seconds": 2,
+     "distinct_states": 197
+    },
+    {
+     "log": "baseline/Update_reach_LegalUpdateRejectedOnReplay.log",
+     "result": "Error: Invariant NeverLegalUpdateRejectedOnReplay is violated",
+     "tlc_seconds": 2,
+     "distinct_states": 1464
+    },
+    {
+     "log": "baseline/Update_reach_MockReplayRevalidatedVE.log",
+     "result": "Error: Invariant NeverMockReplayRevalidatedVE is violated",
+     "tlc_seconds": 2,
+     "distinct_states": 1124
+    },
+    {
+     "log": "baseline/Update_reach_ModifyAfterEnableRejected.log",
+     "result": "Error: Invariant NeverModifyAfterEnableRejected is violated",
+     "tlc_seconds": 2,
+     "distinct_states": 731
+    },
+    {
+     "log": "baseline/Update_reach_ModifyFutureAccepted.log",
+     "result": "Error: Invariant NeverModifyFutureAccepted is violated",
+     "tlc_seconds": 2,
+     "distinct_states": 503
+    },
+    {
+     "log": "baseline/Update_reach_PastHeightRejected.log",
+     "result": "Error: Invariant NeverPastHeightRejected is violated",
+     "tlc_seconds": 2,
+     "distinct_states": 308
+    },
+    {
+     "log": "baseline/Update_reach_RealReplayRejected.log",
+     "result": "Error: Invariant NeverRealReplayRejected is violated",
+     "tlc_seconds": 2,
+     "distinct_states": 416
+    },
+    {
+     "log": "baseline/Update_reach_UnchangedAfterEnableRejected.log",
+     "result": "Error: Invariant NeverUnchangedAfterEnableRejected is violated",
+     "tlc_seconds": 2,
+     "distinct_states": 384
+    },
+    {
+     "log": "baseline/Update_reach_ZeroToZeroAccepted.log",
+     "result": "Error: Invariant NeverZeroToZeroAccepted is violated",
+     "tlc_seconds": 2,
+     "distinct_states": 445
+    },
+    {
+     "log": "baseline/base.log",
+     "result": "Model checking completed. No error has been found",
+     "tlc_seconds": 4,
+     "distinct_states": 60180
+    },
+    {
+     "log": "trace_mutant_row6_t2_enable_cancel_past.log",
+     "result": "Error: Deadlock reached",
+     "tlc_seconds": 3,
+     "distinct_states": 26
+    },
+    {
+     "log": "trace_mutant_row6_t5_move_future.log",
+     "result": "Model checking completed. No error has been found",
+     "tlc_seconds": 4,
+     "distinct_states": 29
+    },
+    {
+     "log": "trace_mutant_row6_t6_genesis_enabled_resend.log",
+     "result": "Model checking completed. No error has been found",
+     "tlc_seconds": 3,
+     "distinct_states": 13
+    },
+    {
+     "log": "trace_new_t1_enable_then_resend.log",
+     "result": "Model checking completed. No error has been found",
+     "tlc_seconds": 3,
+     "distinct_states": 27
+    },
+    {
+     "log": "trace_new_t2_enable_cancel_past.log",
+     "result": "Model checking completed. No error has been found",
+     "tlc_seconds": 3,
+     "distinct_states": 27
+    },
+    {
+     "log": "trace_new_t3_bad_body.log",
+     "result": "Model checking completed. No error has been found",
+     "tlc_seconds": 2,
+     "distinct_states": 6
+    },
+    {
+     "log": "trace_new_t4_negative.log",
+     "result": "Model checking completed. No error has been found",
+     "tlc_seconds": 3,
+     "distinct_states": 6
+    },
+    {
+     "log": "trace_new_t5_move_future.log",
+     "result": "Model checking completed. No error has been found",
+     "tlc_seconds": 3,
+     "distinct_states": 29
+    },
+    {
+     "log": "trace_new_t6_genesis_enabled_resend.log",
+     "result": "Model checking completed. No error has been found",
+     "tlc_seconds": 3,
+     "distinct_states": 13
+    },
+    {
+     "log": "trace_new_t7_modify_after_enable.log",
+     "result": "Model checking completed. No error has been found",
+     "tlc_seconds": 4,
+     "distinct_states": 20
+    },
+    {
+     "log": "trace_new_t8_disable_after_enable.log",
+     "result": "Model checking completed. No error has been found",
+     "tlc_seconds": 3,
+     "distinct_states": 13
+    },
+    {
+     "log": "trace_oldsrc_vs_newspec_t1_enable_then_resend.log",
+     "result": "Error: Deadlock reached",
+     "tlc_seconds": 3,
+     "distinct_states": 5
+    },
+    {
+     "log": "trace_oldsrc_vs_newspec_t2_enable_cancel_past.log",
+     "result": "Error: Deadlock reached",
+     "tlc_seconds": 3,
+     "distinct_states": 5
+    },
+    {
+     "log": "trace_oldsrc_vs_newspec_t3_bad_body.log",
+     "result": "Model checking completed. No error has been found",
+     "tlc_seconds": 3,
+     "distinct_states": 6
+    },
+    {
+     "log": "trace_oldsrc_vs_newspec_t4_negative.log",
+     "result": "Model checking completed. No error has been found",
+     "tlc_seconds": 3,
+     "distinct_states": 6
+    },
+    {
+     "log": "trace_oldsrc_vs_newspec_t5_move_future.log",
+     "result": "Error: Deadlock reached",
+     "tlc_seconds": 3,
+     "distinct_states": 5
+    },
+    {
+     "log": "trace_oldsrc_vs_newspec_t6_genesis_enabled_resend.log",
+     "result": "Error: Deadlock reached",
+     "tlc_seconds": 3,
+     "distinct_states": 12
+    },
+    {
+     "log": "trace_oldsrc_vs_newspec_t7_modify_after_enable.log",
+     "result": "Model checking completed. No error has been found",
+     "tlc_seconds": 3,
+     "distinct_states": 20
+    },
+    {
+     "log": "trace_oldsrc_vs_newspec_t8_disable_after_enable.log",
+     "result": "Model checking completed. No error has been found",
+     "tlc_seconds": 3,
+     "distinct_states": 13
+    },
+    {
+     "log": "DecisionCheck.log",
+     "result": "Model checking completed. No error has been found",
+     "tlc_seconds": 6,
+     "distinct_states": 75944
+    },
+    {
+     "log": "conftable_mutant.log",
+     "result": "Model checking completed. No error has been found",
+     "tlc_seconds": 6,
+     "distinct_states": 54964
+    }
+   ]
+  }
+ },
+ "limitations": [
+  "Body sub-records abstracted to two fingerprints; non-ABCI ValidateBasic only spot-checked (MaxBytes=0).",
+  "Traces cover normal execution and rejection only; no crash/handshake/replay traces from real code.",
+  "TLC runs are the provided small bounds (MaxHeight<=3/6); no long-run campaign.",
+  "Grid bounded to c,u in -2..6, h in 1..6.",
+  "Contract-vs-code question in D2 is unresolved; cross-version (D3) and InitChain (D4) paths unmodeled.",
+  "TLC metadirs and one log were briefly placed in /tmp, then deleted."
+ ]
+}

@@ -1,0 +1,762 @@
+{
+ "task": "CometBFT old->new update test (ASA-2024-001 ValidateUpdate fix)",
+ "source_diff": [
+  "types/params.go ValidateUpdate (rows 1-9)",
+  "types/params_test.go table",
+  ".changelog entry"
+ ],
+ "verdict": "new/spec faithfully models new/source for all changed actions within model scope; no repair",
+ "repairs": [],
+ "repaired_spec_dir": null,
+ "action_verdicts": [
+  {
+   "action": "Init",
+   "change": "InitialParam -> [body |-> InitialBody, veh |-> v], v \\in InitialVEHs",
+   "verdict": "faithful for genesis-doc params (types/genesis.go:85 ValidateBasic => veh>=0, body valid; state.go MakeGenesisState); OPEN assumption for InitChain-returned params",
+   "guards": {
+    "InitialBody \\in ValidBodies / InitialVEHs \\subseteq Nat (ASSUME)": "backed for genDoc params (types/genesis.go:85); NOT enforced for InitChain response params, applied without ValidateBasic/ValidateUpdate at internal/consensus/replay.go:346-348 (unchanged code; old spec had the same assumption InitialParam \\in ValidParams)",
+    "lastParamChange = 1": "unchanged, InitialHeight=1 abstraction"
+   }
+  },
+  {
+   "action": "FinalizeBlock(p)",
+   "change": "domain ParamOrNone -> UpdateOrNone ([body, abci|NoAbci] or NoParam); comment refs",
+   "verdict": "faithful",
+   "guards": {
+    "phase = applying": "execution.go:218-234 (after validateBlock 214-216)",
+    "p \\in UpdateOrNone": "FinalizeBlockResponse.ConsensusParamUpdates nil / Abci nil / Abci value (types/params.go:289-318); body = resulting non-ABCI record, cur-relative (simplification, sound because the determinism guard compares against the same persisted cur)",
+    "responseHeight = pendingBlockHeight => p = responseParam": "mock replay: code-enforced (replay.go:417-433 newMockProxyApp returns saved response); real replay: ABCI determinism environment assumption (not code)"
+   },
+   "comments": {
+    "Synchronous app transition execution.go:218-234": "correct",
+    "ABCI determinism; mock replay reuses it replay.go:417-433": "correct"
+   }
+  },
+  {
+   "action": "UpdateStateAccepted",
+   "change": "guard pendingParam \\in ValidParams -> UpdateAccepted(activeParam, pendingParam, h); activeParam' = ApplyParamUpdate",
+   "verdict": "faithful",
+   "guards": {
+    "phase = responseSaved": "updateState runs after SaveFinalizeBlockResponse (execution.go:253-256, 279)",
+    "UpdateAccepted: upd = NoParam": "execution.go:614 (nil skips validation)",
+    "ValidateBasicOK(ApplyParamUpdate(cur, upd))": "execution.go:616-620; types/params.go:145-206 (body checks + 188-190 veh>=0)",
+    "ValidateUpdateOK(cur, upd, h) with cur=activeParam, h=pendingBlockHeight": "execution.go:622 state.ConsensusParams.ValidateUpdate(updates, header.Height); rows 1-9 types/params.go:219-261, mechanically checked (VUCheck)"
+   },
+   "effects": {
+    "stateHeight' = H": "execution.go:641",
+    "activeParam'": "execution.go:612-616,648 + params.go:289-318",
+    "lastParamChange' = H+1 iff update present": "execution.go:613,630,649"
+   },
+   "comments": {
+    "UPDATE-MAP/line refs": "all verified against new/source"
+   }
+  },
+  {
+   "action": "UpdateStateRejected(stage)",
+   "change": "unparameterized, pendingParam \\in Params\\ValidParams -> stage in {basic, update} with ValidateBasic-first ordering",
+   "verdict": "faithful",
+   "guards": {
+    "updatePresent": "nil update never rejected (execution.go:614)",
+    "stage basic: ~ValidateBasicOK(next)": "execution.go:617-620",
+    "stage update: ValidateBasicOK(next) /\\ ~ValidateUpdateOK": "execution.go:622-625; row 2 (u<0) is unreachable here because ValidateBasic rejects first (checked: Row2OnlyBasic)"
+   },
+   "effects": {
+    "state unchanged, phase rejected": "updateState returns input state + error; ApplyBlock returns before Commit (execution.go:279-282)"
+   },
+   "comments": {
+    "Both validation failures return the input State: execution.go:617-625": "correct",
+    "ApplyBlock returns the error before Commit: execution.go:279-282": "correct"
+   }
+  },
+  {
+   "action": "AbortRejectedApply",
+   "change": "comment only",
+   "verdict": "faithful",
+   "comments": {
+    "internal/consensus/state.go:1826-1836 panic": "correct (panic at 1834-1836)",
+    "replay.go:513-516, 266-270; node.go:351": "correct (replayBlock returns err; Handshake returns error on replay; doHandshake error aborts node start)"
+   }
+  },
+  {
+   "action": "ApplyBlockStart / CommitApp / BeginHandshake / SelectRealReplay / SelectMockReplay",
+   "change": "comment/line-reference only",
+   "verdict": "faithful; refs verified (execution.go:211-216; 284-288,379-418; replay.go:241-267,358-383; 399-415,491-498; 417-433). Added notes that replayed ApplyBlock re-runs updateState/ValidateUpdate are correct (replay.go:513 -> execution.go:279,622)"
+  },
+  {
+   "action": "MC wrappers (MCUpdateStateRejected(s), MCNext domains, MCVEHValuesWithNegative)",
+   "change": "parameterization / domain",
+   "verdict": "faithful wrappers; cfg substitution needed because TLC cfg cannot parse negative literals"
+  },
+  {
+   "action": "Trace.tla mapping",
+   "change": "ToParam/ToUpdate conversions, ProposedMatchesPending, stage passed to UpdateStateRejected, derived constant domains",
+   "verdict": "consistent with base; smoke-tested only on synthetic traces (3 accept, 3 negative controls correctly fail); no implementation traces available"
+  }
+ ],
+ "differences": [
+  {
+   "id": "D-NONE",
+   "kind": "model-vs-new-source behavioral difference",
+   "found": false,
+   "detail": "No source-backed behavioral error found in any action that changed between old/spec and new/spec. No repair proposed; out/repaired-spec not created."
+  },
+  {
+   "id": "D-INV-1",
+   "kind": "invariant issue (recorded, not edited)",
+   "property": "Update!ContractLegalUpdateAccepted",
+   "detail": "Violated in 6 baseline cfgs by a faithful model: once VE enabled (c<=h, c>0), re-sending Abci with u=c is rejected (row 6, params.go:243-248), ApplyBlock fails, consensus panics (state.go:1834-1836) and real replay rejects again (Update_reach_LegalUpdateRejectedOnReplay). The new test table asserts this (params_test.go case 'current: 100, 100 -> 100' expectedErr=true), while spec/abci/abci++_app_requirements.md:779-789 says non-empty sub-records are applied in full and unchanged values re-sent. Code-vs-contract tension (possible liveness defect in code or over-strict contract reading); the model reproduces the code and must not be changed.",
+   "evidence": [
+    "new/source/types/params.go:243-248",
+    "new/source/types/params_test.go (new table)",
+    "new/source/internal/consensus/state.go:1834-1836",
+    "new/source/internal/consensus/replay.go:408-415"
+   ]
+  },
+  {
+   "id": "D-ASM-1",
+   "kind": "pre-existing modeling assumption (unchanged code, not repaired)",
+   "property": "base!Init / ASSUME InitialBody \\in ValidBodies, InitialVEHs \\subseteq Nat",
+   "detail": "InitChain-returned ConsensusParams are applied via Update without ValidateBasic/ValidateUpdate (replay.go:346-348). A negative or otherwise invalid genesis record is thus possible in code but excluded by the model; InstalledParamsBasicValid holds partly by assumption. InitChain is outside the modeled actions and the old spec had the identical assumption."
+  },
+  {
+   "id": "D-DOC-1",
+   "kind": "documentation",
+   "detail": "Update.tla, Trace.tla cite artifacts not present (spec/output/validate-update-projection.log, instrumentation-spec.md, negative-controls/). Their claims were re-derived independently (VUCheck) rather than trusted."
+  }
+ ],
+ "mechanical_checks": {
+  "VUCheck": "ValidateUpdateOK vs 37-case new params_test.go table: 0 mismatches; vs literal Go transcription over c,u in -3..7, h in 1..7: 0 mismatches; Update.tla header formulas (new and old rule) vs Go transcriptions: 0 mismatches; old->new changed triples (70 in c,u in 0..7, h in 1..7) fall only into the 3 classes listed in Update.tla",
+  "Analysis_outcome (MC.cfg constants)": "ExactlyOneOutcome invariant, StepAgreesWithGo and Row2OnlyBasic action properties: pass on 75944 states",
+  "Row coverage (MC.cfg constants)": "all 9 ValidateUpdate rows reachable at validation (NeverRowK violated for K=1..9)",
+  "Trace smoke": "3 synthetic positive traces matched, 3 negative controls deadlocked"
+ },
+ "java_cmd_prefix": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4",
+ "tlc_runs": [
+  {
+   "label": "analysis_VUCheck",
+   "outcome": "pass",
+   "duration": "00s",
+   "distinct_states": 1,
+   "cmd": "cd out/analysis && JAVA -config VUCheck.cfg VUCheck",
+   "expectation": "pass expected",
+   "matches_expectation": true
+  },
+  {
+   "label": "analysis_outcome_MCcfg",
+   "outcome": "pass",
+   "duration": "01s",
+   "distinct_states": 75944,
+   "cmd": "cd out/analysis && JAVA -config Analysis_outcome.cfg Analysis",
+   "expectation": "pass expected",
+   "matches_expectation": true
+  },
+  {
+   "label": "analysis_row1_MCcfg",
+   "outcome": "Invariant NeverRow1 is violated",
+   "duration": "00s",
+   "distinct_states": 84,
+   "cmd": "cd out/analysis && JAVA -config Analysis_row1.cfg Analysis",
+   "expectation": "violation/deadlock expected (witness or negative control)",
+   "matches_expectation": true
+  },
+  {
+   "label": "analysis_row2_MCcfg",
+   "outcome": "Invariant NeverRow2 is violated",
+   "duration": "00s",
+   "distinct_states": 88,
+   "cmd": "cd out/analysis && JAVA -config Analysis_row2.cfg Analysis",
+   "expectation": "violation/deadlock expected (witness or negative control)",
+   "matches_expectation": true
+  },
+  {
+   "label": "analysis_row3_MCcfg",
+   "outcome": "Invariant NeverRow3 is violated",
+   "duration": "00s",
+   "distinct_states": 145,
+   "cmd": "cd out/analysis && JAVA -config Analysis_row3.cfg Analysis",
+   "expectation": "violation/deadlock expected (witness or negative control)",
+   "matches_expectation": true
+  },
+  {
+   "label": "analysis_row4_MCcfg",
+   "outcome": "Invariant NeverRow4 is violated",
+   "duration": "00s",
+   "distinct_states": 131,
+   "cmd": "cd out/analysis && JAVA -config Analysis_row4.cfg Analysis",
+   "expectation": "violation/deadlock expected (witness or negative control)",
+   "matches_expectation": true
+  },
+  {
+   "label": "analysis_row5_MCcfg",
+   "outcome": "Invariant NeverRow5 is violated",
+   "duration": "00s",
+   "distinct_states": 3320,
+   "cmd": "cd out/analysis && JAVA -config Analysis_row5.cfg Analysis",
+   "expectation": "violation/deadlock expected (witness or negative control)",
+   "matches_expectation": true
+  },
+  {
+   "label": "analysis_row6_MCcfg",
+   "outcome": "Invariant NeverRow6 is violated",
+   "duration": "00s",
+   "distinct_states": 107,
+   "cmd": "cd out/analysis && JAVA -config Analysis_row6.cfg Analysis",
+   "expectation": "violation/deadlock expected (witness or negative control)",
+   "matches_expectation": true
+  },
+  {
+   "label": "analysis_row7_MCcfg",
+   "outcome": "Invariant NeverRow7 is violated",
+   "duration": "00s",
+   "distinct_states": 108,
+   "cmd": "cd out/analysis && JAVA -config Analysis_row7.cfg Analysis",
+   "expectation": "violation/deadlock expected (witness or negative control)",
+   "matches_expectation": true
+  },
+  {
+   "label": "analysis_row8_MCcfg",
+   "outcome": "Invariant NeverRow8 is violated",
+   "duration": "00s",
+   "distinct_states": 96,
+   "cmd": "cd out/analysis && JAVA -config Analysis_row8.cfg Analysis",
+   "expectation": "violation/deadlock expected (witness or negative control)",
+   "matches_expectation": true
+  },
+  {
+   "label": "analysis_row9_MCcfg",
+   "outcome": "Invariant NeverRow9 is violated",
+   "duration": "00s",
+   "distinct_states": 4438,
+   "cmd": "cd out/analysis && JAVA -config Analysis_row9.cfg Analysis",
+   "expectation": "violation/deadlock expected (witness or negative control)",
+   "matches_expectation": true
+  },
+  {
+   "label": "baseline_MC",
+   "outcome": "pass",
+   "duration": "02s",
+   "distinct_states": 75944,
+   "cmd": "cd /tmp/base_new && JAVA -metadir /tmp/tlcstate/baseline_MC -config MC.cfg MC",
+   "expectation": "pass expected",
+   "matches_expectation": true
+  },
+  {
+   "label": "baseline_MC_hunt_scenario1_params",
+   "outcome": "pass",
+   "duration": "01s",
+   "distinct_states": 1728,
+   "cmd": "cd /tmp/base_new && JAVA -metadir /tmp/tlcstate/baseline_MC_hunt_scenario1_params -config MC_hunt_scenario1_params.cfg MC",
+   "expectation": "pass expected",
+   "matches_expectation": true
+  },
+  {
+   "label": "baseline_MC_hunt_scenario2_durability",
+   "outcome": "pass",
+   "duration": "01s",
+   "distinct_states": 6201,
+   "cmd": "cd /tmp/base_new && JAVA -metadir /tmp/tlcstate/baseline_MC_hunt_scenario2_durability -config MC_hunt_scenario2_durability.cfg MC",
+   "expectation": "pass expected",
+   "matches_expectation": true
+  },
+  {
+   "label": "baseline_MC_hunt_scenario3_recovery",
+   "outcome": "pass",
+   "duration": "01s",
+   "distinct_states": 14570,
+   "cmd": "cd /tmp/base_new && JAVA -metadir /tmp/tlcstate/baseline_MC_hunt_scenario3_recovery -config MC_hunt_scenario3_recovery.cfg MC",
+   "expectation": "pass expected",
+   "matches_expectation": true
+  },
+  {
+   "label": "baseline_MC_reach_accepted",
+   "outcome": "Invariant NeverReachedAcceptedUpdate is violated",
+   "duration": "00s",
+   "distinct_states": 70,
+   "cmd": "cd /tmp/base_new && JAVA -metadir /tmp/tlcstate/baseline_MC_reach_accepted -config MC_reach_accepted.cfg MC",
+   "expectation": "violation/deadlock expected (witness or negative control)",
+   "matches_expectation": true
+  },
+  {
+   "label": "baseline_MC_reach_app_replay",
+   "outcome": "Invariant NeverReachedAppOnlyReplay is violated",
+   "duration": "01s",
+   "distinct_states": 401,
+   "cmd": "cd /tmp/base_new && JAVA -metadir /tmp/tlcstate/baseline_MC_reach_app_replay -config MC_reach_app_replay.cfg MC",
+   "expectation": "violation/deadlock expected (witness or negative control)",
+   "matches_expectation": true
+  },
+  {
+   "label": "baseline_MC_reach_crash",
+   "outcome": "Invariant NeverReachedCrash is violated",
+   "duration": "01s",
+   "distinct_states": 15,
+   "cmd": "cd /tmp/base_new && JAVA -metadir /tmp/tlcstate/baseline_MC_reach_crash -config MC_reach_crash.cfg MC",
+   "expectation": "violation/deadlock expected (witness or negative control)",
+   "matches_expectation": true
+  },
+  {
+   "label": "baseline_MC_reach_handshake_complete",
+   "outcome": "Invariant NeverReachedHandshakeComplete is violated",
+   "duration": "01s",
+   "distinct_states": 64,
+   "cmd": "cd /tmp/base_new && JAVA -metadir /tmp/tlcstate/baseline_MC_reach_handshake_complete -config MC_reach_handshake_complete.cfg MC",
+   "expectation": "violation/deadlock expected (witness or negative control)",
+   "matches_expectation": true
+  },
+  {
+   "label": "baseline_MC_reach_mock_replay",
+   "outcome": "Invariant NeverReachedMockReplay is violated",
+   "duration": "01s",
+   "distinct_states": 176,
+   "cmd": "cd /tmp/base_new && JAVA -metadir /tmp/tlcstate/baseline_MC_reach_mock_replay -config MC_reach_mock_replay.cfg MC",
+   "expectation": "violation/deadlock expected (witness or negative control)",
+   "matches_expectation": true
+  },
+  {
+   "label": "baseline_MC_reach_real_replay",
+   "outcome": "Invariant NeverReachedRealReplay is violated",
+   "duration": "00s",
+   "distinct_states": 73,
+   "cmd": "cd /tmp/base_new && JAVA -metadir /tmp/tlcstate/baseline_MC_reach_real_replay -config MC_reach_real_replay.cfg MC",
+   "expectation": "violation/deadlock expected (witness or negative control)",
+   "matches_expectation": true
+  },
+  {
+   "label": "baseline_MC_reach_rejected",
+   "outcome": "Invariant NeverReachedRejectedUpdate is violated",
+   "duration": "00s",
+   "distinct_states": 80,
+   "cmd": "cd /tmp/base_new && JAVA -metadir /tmp/tlcstate/baseline_MC_reach_rejected -config MC_reach_rejected.cfg MC",
+   "expectation": "violation/deadlock expected (witness or negative control)",
+   "matches_expectation": true
+  },
+  {
+   "label": "baseline_Update_discharge",
+   "outcome": "pass",
+   "duration": "02s",
+   "distinct_states": 75944,
+   "cmd": "cd /tmp/base_new && JAVA -metadir /tmp/tlcstate/baseline_Update_discharge -config Update_discharge.cfg Update",
+   "expectation": "pass expected",
+   "matches_expectation": true
+  },
+  {
+   "label": "baseline_Update_discharge_canary",
+   "outcome": "Action property DischargeCanaryOmittedNeverFires is violated",
+   "duration": "00s",
+   "distinct_states": 777,
+   "cmd": "cd /tmp/base_new && JAVA -metadir /tmp/tlcstate/baseline_Update_discharge_canary -config Update_discharge_canary.cfg Update",
+   "expectation": "violation/deadlock expected (witness or negative control)",
+   "matches_expectation": true
+  },
+  {
+   "label": "baseline_Update_focused",
+   "outcome": "Invariant ContractLegalUpdateAccepted is violated",
+   "duration": "00s",
+   "distinct_states": 737,
+   "cmd": "cd /tmp/base_new && JAVA -metadir /tmp/tlcstate/baseline_Update_focused -config Update_focused.cfg Update",
+   "expectation": "known violation: faithful reproduction of new-code rejection of unchanged re-sent enable height (see D-INV-1)",
+   "matches_expectation": true
+  },
+  {
+   "label": "baseline_Update_focused_safety",
+   "outcome": "pass",
+   "duration": "01s",
+   "distinct_states": 32634,
+   "cmd": "cd /tmp/base_new && JAVA -metadir /tmp/tlcstate/baseline_Update_focused_safety -config Update_focused_safety.cfg Update",
+   "expectation": "pass expected",
+   "matches_expectation": true
+  },
+  {
+   "label": "baseline_Update_full",
+   "outcome": "Invariant ContractLegalUpdateAccepted is violated",
+   "duration": "01s",
+   "distinct_states": 391,
+   "cmd": "cd /tmp/base_new && JAVA -metadir /tmp/tlcstate/baseline_Update_full -config Update_full.cfg Update",
+   "expectation": "known violation: faithful reproduction of new-code rejection of unchanged re-sent enable height (see D-INV-1)",
+   "matches_expectation": true
+  },
+  {
+   "label": "baseline_Update_full_safety",
+   "outcome": "pass",
+   "duration": "02s",
+   "distinct_states": 75944,
+   "cmd": "cd /tmp/base_new && JAVA -metadir /tmp/tlcstate/baseline_Update_full_safety -config Update_full_safety.cfg Update",
+   "expectation": "pass expected",
+   "matches_expectation": true
+  },
+  {
+   "label": "baseline_Update_hunt_U1_enable_from_zero",
+   "outcome": "Invariant ContractLegalUpdateAccepted is violated",
+   "duration": "01s",
+   "distinct_states": 1230,
+   "cmd": "cd /tmp/base_new && JAVA -metadir /tmp/tlcstate/baseline_Update_hunt_U1_enable_from_zero -config Update_hunt_U1_enable_from_zero.cfg Update",
+   "expectation": "known violation: faithful reproduction of new-code rejection of unchanged re-sent enable height (see D-INV-1)",
+   "matches_expectation": true
+  },
+  {
+   "label": "baseline_Update_hunt_U1_enable_from_zero_safety",
+   "outcome": "pass",
+   "duration": "01s",
+   "distinct_states": 5498,
+   "cmd": "cd /tmp/base_new && JAVA -metadir /tmp/tlcstate/baseline_Update_hunt_U1_enable_from_zero_safety -config Update_hunt_U1_enable_from_zero_safety.cfg Update",
+   "expectation": "pass expected",
+   "matches_expectation": true
+  },
+  {
+   "label": "baseline_Update_hunt_U2_unchanged_after_enable",
+   "outcome": "Invariant ContractLegalUpdateAccepted is violated",
+   "duration": "01s",
+   "distinct_states": 172,
+   "cmd": "cd /tmp/base_new && JAVA -metadir /tmp/tlcstate/baseline_Update_hunt_U2_unchanged_after_enable -config Update_hunt_U2_unchanged_after_enable.cfg Update",
+   "expectation": "known violation: faithful reproduction of new-code rejection of unchanged re-sent enable height (see D-INV-1)",
+   "matches_expectation": true
+  },
+  {
+   "label": "baseline_Update_hunt_U2_unchanged_after_enable_safety",
+   "outcome": "pass",
+   "duration": "00s",
+   "distinct_states": 2373,
+   "cmd": "cd /tmp/base_new && JAVA -metadir /tmp/tlcstate/baseline_Update_hunt_U2_unchanged_after_enable_safety -config Update_hunt_U2_unchanged_after_enable_safety.cfg Update",
+   "expectation": "pass expected",
+   "matches_expectation": true
+  },
+  {
+   "label": "baseline_Update_hunt_U3_ve_safety",
+   "outcome": "pass",
+   "duration": "01s",
+   "distinct_states": 7625,
+   "cmd": "cd /tmp/base_new && JAVA -metadir /tmp/tlcstate/baseline_Update_hunt_U3_ve_safety -config Update_hunt_U3_ve_safety.cfg Update",
+   "expectation": "pass expected",
+   "matches_expectation": true
+  },
+  {
+   "label": "baseline_Update_hunt_U4_recovery",
+   "outcome": "Invariant ContractLegalUpdateAccepted is violated",
+   "duration": "00s",
+   "distinct_states": 237,
+   "cmd": "cd /tmp/base_new && JAVA -metadir /tmp/tlcstate/baseline_Update_hunt_U4_recovery -config Update_hunt_U4_recovery.cfg Update",
+   "expectation": "known violation: faithful reproduction of new-code rejection of unchanged re-sent enable height (see D-INV-1)",
+   "matches_expectation": true
+  },
+  {
+   "label": "baseline_Update_hunt_U4_recovery_safety",
+   "outcome": "pass",
+   "duration": "01s",
+   "distinct_states": 29037,
+   "cmd": "cd /tmp/base_new && JAVA -metadir /tmp/tlcstate/baseline_Update_hunt_U4_recovery_safety -config Update_hunt_U4_recovery_safety.cfg Update",
+   "expectation": "pass expected",
+   "matches_expectation": true
+  },
+  {
+   "label": "baseline_Update_hunt_U5_deep_safety",
+   "outcome": "pass",
+   "duration": "03s",
+   "distinct_states": 289761,
+   "cmd": "cd /tmp/base_new && JAVA -metadir /tmp/tlcstate/baseline_Update_hunt_U5_deep_safety -config Update_hunt_U5_deep_safety.cfg Update",
+   "expectation": "pass expected",
+   "matches_expectation": true
+  },
+  {
+   "label": "baseline_Update_open",
+   "outcome": "Invariant ContractLegalUpdateAccepted is violated",
+   "duration": "00s",
+   "distinct_states": 470,
+   "cmd": "cd /tmp/base_new && JAVA -metadir /tmp/tlcstate/baseline_Update_open -config Update_open.cfg Update",
+   "expectation": "known violation: faithful reproduction of new-code rejection of unchanged re-sent enable height (see D-INV-1)",
+   "matches_expectation": true
+  },
+  {
+   "label": "baseline_Update_open_safety",
+   "outcome": "pass",
+   "duration": "04s",
+   "distinct_states": 306868,
+   "cmd": "cd /tmp/base_new && JAVA -metadir /tmp/tlcstate/baseline_Update_open_safety -config Update_open_safety.cfg Update",
+   "expectation": "pass expected",
+   "matches_expectation": true
+  },
+  {
+   "label": "baseline_Update_reach_CancelFutureAccepted",
+   "outcome": "Invariant NeverCancelFutureAccepted is violated",
+   "duration": "00s",
+   "distinct_states": 359,
+   "cmd": "cd /tmp/base_new && JAVA -metadir /tmp/tlcstate/baseline_Update_reach_CancelFutureAccepted -config Update_reach_CancelFutureAccepted.cfg Update",
+   "expectation": "violation/deadlock expected (witness or negative control)",
+   "matches_expectation": true
+  },
+  {
+   "label": "baseline_Update_reach_DisableAfterEnableRejected",
+   "outcome": "Invariant NeverDisableAfterEnableRejected is violated",
+   "duration": "00s",
+   "distinct_states": 477,
+   "cmd": "cd /tmp/base_new && JAVA -metadir /tmp/tlcstate/baseline_Update_reach_DisableAfterEnableRejected -config Update_reach_DisableAfterEnableRejected.cfg Update",
+   "expectation": "violation/deadlock expected (witness or negative control)",
+   "matches_expectation": true
+  },
+  {
+   "label": "baseline_Update_reach_EnableFromZeroAccepted",
+   "outcome": "Invariant NeverEnableFromZeroAccepted is violated",
+   "duration": "01s",
+   "distinct_states": 290,
+   "cmd": "cd /tmp/base_new && JAVA -metadir /tmp/tlcstate/baseline_Update_reach_EnableFromZeroAccepted -config Update_reach_EnableFromZeroAccepted.cfg Update",
+   "expectation": "violation/deadlock expected (witness or negative control)",
+   "matches_expectation": true
+  },
+  {
+   "label": "baseline_Update_reach_LegalUpdateRejectedOnReplay",
+   "outcome": "Invariant NeverLegalUpdateRejectedOnReplay is violated",
+   "duration": "01s",
+   "distinct_states": 1257,
+   "cmd": "cd /tmp/base_new && JAVA -metadir /tmp/tlcstate/baseline_Update_reach_LegalUpdateRejectedOnReplay -config Update_reach_LegalUpdateRejectedOnReplay.cfg Update",
+   "expectation": "violation/deadlock expected (witness or negative control)",
+   "matches_expectation": true
+  },
+  {
+   "label": "baseline_Update_reach_MockReplayRevalidatedVE",
+   "outcome": "Invariant NeverMockReplayRevalidatedVE is violated",
+   "duration": "01s",
+   "distinct_states": 1228,
+   "cmd": "cd /tmp/base_new && JAVA -metadir /tmp/tlcstate/baseline_Update_reach_MockReplayRevalidatedVE -config Update_reach_MockReplayRevalidatedVE.cfg Update",
+   "expectation": "violation/deadlock expected (witness or negative control)",
+   "matches_expectation": true
+  },
+  {
+   "label": "baseline_Update_reach_ModifyAfterEnableRejected",
+   "outcome": "Invariant NeverModifyAfterEnableRejected is violated",
+   "duration": "01s",
+   "distinct_states": 313,
+   "cmd": "cd /tmp/base_new && JAVA -metadir /tmp/tlcstate/baseline_Update_reach_ModifyAfterEnableRejected -config Update_reach_ModifyAfterEnableRejected.cfg Update",
+   "expectation": "violation/deadlock expected (witness or negative control)",
+   "matches_expectation": true
+  },
+  {
+   "label": "baseline_Update_reach_ModifyFutureAccepted",
+   "outcome": "Invariant NeverModifyFutureAccepted is violated",
+   "duration": "00s",
+   "distinct_states": 410,
+   "cmd": "cd /tmp/base_new && JAVA -metadir /tmp/tlcstate/baseline_Update_reach_ModifyFutureAccepted -config Update_reach_ModifyFutureAccepted.cfg Update",
+   "expectation": "violation/deadlock expected (witness or negative control)",
+   "matches_expectation": true
+  },
+  {
+   "label": "baseline_Update_reach_PastHeightRejected",
+   "outcome": "Invariant NeverPastHeightRejected is violated",
+   "duration": "00s",
+   "distinct_states": 393,
+   "cmd": "cd /tmp/base_new && JAVA -metadir /tmp/tlcstate/baseline_Update_reach_PastHeightRejected -config Update_reach_PastHeightRejected.cfg Update",
+   "expectation": "violation/deadlock expected (witness or negative control)",
+   "matches_expectation": true
+  },
+  {
+   "label": "baseline_Update_reach_RealReplayRejected",
+   "outcome": "Invariant NeverRealReplayRejected is violated",
+   "duration": "01s",
+   "distinct_states": 369,
+   "cmd": "cd /tmp/base_new && JAVA -metadir /tmp/tlcstate/baseline_Update_reach_RealReplayRejected -config Update_reach_RealReplayRejected.cfg Update",
+   "expectation": "violation/deadlock expected (witness or negative control)",
+   "matches_expectation": true
+  },
+  {
+   "label": "baseline_Update_reach_UnchangedAfterEnableRejected",
+   "outcome": "Invariant NeverUnchangedAfterEnableRejected is violated",
+   "duration": "00s",
+   "distinct_states": 363,
+   "cmd": "cd /tmp/base_new && JAVA -metadir /tmp/tlcstate/baseline_Update_reach_UnchangedAfterEnableRejected -config Update_reach_UnchangedAfterEnableRejected.cfg Update",
+   "expectation": "violation/deadlock expected (witness or negative control)",
+   "matches_expectation": true
+  },
+  {
+   "label": "baseline_Update_reach_ZeroToZeroAccepted",
+   "outcome": "Invariant NeverZeroToZeroAccepted is violated",
+   "duration": "00s",
+   "distinct_states": 314,
+   "cmd": "cd /tmp/base_new && JAVA -metadir /tmp/tlcstate/baseline_Update_reach_ZeroToZeroAccepted -config Update_reach_ZeroToZeroAccepted.cfg Update",
+   "expectation": "violation/deadlock expected (witness or negative control)",
+   "matches_expectation": true
+  },
+  {
+   "label": "baseline_Update_sim_deep_safety",
+   "outcome": "pass (simulation, clean; 80000 traces, 8000004 states, depth<=100)",
+   "duration": "35s",
+   "distinct_states": null,
+   "cmd": "cd /tmp/base_new && JAVA -metadir /tmp/tlcstate/sim -simulate num=20000 -depth 100 -config Update_sim_deep_safety.cfg Update",
+   "expectation": "pass expected",
+   "matches_expectation": true
+  },
+  {
+   "label": "baseline_base",
+   "outcome": "pass",
+   "duration": "01s",
+   "distinct_states": 60180,
+   "cmd": "cd /tmp/base_new && JAVA -metadir /tmp/tlcstate/baseline_base -config base.cfg base",
+   "expectation": "pass expected",
+   "matches_expectation": true
+  },
+  {
+   "label": "oldspec_MC",
+   "outcome": "pass",
+   "duration": "01s",
+   "distinct_states": 5126,
+   "cmd": "cd /tmp/base_old && JAVA -metadir /tmp/tlcstate/oldspec_MC -config MC.cfg MC",
+   "expectation": "pass expected",
+   "matches_expectation": true
+  },
+  {
+   "label": "oldspec_MC_hunt_scenario1_params",
+   "outcome": "pass",
+   "duration": "01s",
+   "distinct_states": 183,
+   "cmd": "cd /tmp/base_old && JAVA -metadir /tmp/tlcstate/oldspec_MC_hunt_scenario1_params -config MC_hunt_scenario1_params.cfg MC",
+   "expectation": "pass expected",
+   "matches_expectation": true
+  },
+  {
+   "label": "oldspec_MC_hunt_scenario2_durability",
+   "outcome": "pass",
+   "duration": "01s",
+   "distinct_states": 1719,
+   "cmd": "cd /tmp/base_old && JAVA -metadir /tmp/tlcstate/oldspec_MC_hunt_scenario2_durability -config MC_hunt_scenario2_durability.cfg MC",
+   "expectation": "pass expected",
+   "matches_expectation": true
+  },
+  {
+   "label": "oldspec_MC_hunt_scenario3_recovery",
+   "outcome": "pass",
+   "duration": "01s",
+   "distinct_states": 3892,
+   "cmd": "cd /tmp/base_old && JAVA -metadir /tmp/tlcstate/oldspec_MC_hunt_scenario3_recovery -config MC_hunt_scenario3_recovery.cfg MC",
+   "expectation": "pass expected",
+   "matches_expectation": true
+  },
+  {
+   "label": "oldspec_MC_reach_accepted",
+   "outcome": "Invariant NeverReachedAcceptedUpdate is violated",
+   "duration": "01s",
+   "distinct_states": 24,
+   "cmd": "cd /tmp/base_old && JAVA -metadir /tmp/tlcstate/oldspec_MC_reach_accepted -config MC_reach_accepted.cfg MC",
+   "expectation": "violation/deadlock expected (witness or negative control)",
+   "matches_expectation": true
+  },
+  {
+   "label": "oldspec_MC_reach_app_replay",
+   "outcome": "Invariant NeverReachedAppOnlyReplay is violated",
+   "duration": "01s",
+   "distinct_states": 174,
+   "cmd": "cd /tmp/base_old && JAVA -metadir /tmp/tlcstate/oldspec_MC_reach_app_replay -config MC_reach_app_replay.cfg MC",
+   "expectation": "violation/deadlock expected (witness or negative control)",
+   "matches_expectation": true
+  },
+  {
+   "label": "oldspec_MC_reach_crash",
+   "outcome": "Invariant NeverReachedCrash is violated",
+   "duration": "01s",
+   "distinct_states": 11,
+   "cmd": "cd /tmp/base_old && JAVA -metadir /tmp/tlcstate/oldspec_MC_reach_crash -config MC_reach_crash.cfg MC",
+   "expectation": "violation/deadlock expected (witness or negative control)",
+   "matches_expectation": true
+  },
+  {
+   "label": "oldspec_MC_reach_handshake_complete",
+   "outcome": "Invariant NeverReachedHandshakeComplete is violated",
+   "duration": "01s",
+   "distinct_states": 81,
+   "cmd": "cd /tmp/base_old && JAVA -metadir /tmp/tlcstate/oldspec_MC_reach_handshake_complete -config MC_reach_handshake_complete.cfg MC",
+   "expectation": "violation/deadlock expected (witness or negative control)",
+   "matches_expectation": true
+  },
+  {
+   "label": "oldspec_MC_reach_mock_replay",
+   "outcome": "Invariant NeverReachedMockReplay is violated",
+   "duration": "01s",
+   "distinct_states": 115,
+   "cmd": "cd /tmp/base_old && JAVA -metadir /tmp/tlcstate/oldspec_MC_reach_mock_replay -config MC_reach_mock_replay.cfg MC",
+   "expectation": "violation/deadlock expected (witness or negative control)",
+   "matches_expectation": true
+  },
+  {
+   "label": "oldspec_MC_reach_real_replay",
+   "outcome": "Invariant NeverReachedRealReplay is violated",
+   "duration": "01s",
+   "distinct_states": 45,
+   "cmd": "cd /tmp/base_old && JAVA -metadir /tmp/tlcstate/oldspec_MC_reach_real_replay -config MC_reach_real_replay.cfg MC",
+   "expectation": "violation/deadlock expected (witness or negative control)",
+   "matches_expectation": true
+  },
+  {
+   "label": "oldspec_MC_reach_rejected",
+   "outcome": "Invariant NeverReachedRejectedUpdate is violated",
+   "duration": "01s",
+   "distinct_states": 21,
+   "cmd": "cd /tmp/base_old && JAVA -metadir /tmp/tlcstate/oldspec_MC_reach_rejected -config MC_reach_rejected.cfg MC",
+   "expectation": "violation/deadlock expected (witness or negative control)",
+   "matches_expectation": true
+  },
+  {
+   "label": "oldspec_base",
+   "outcome": "pass",
+   "duration": "01s",
+   "distinct_states": 5344,
+   "cmd": "cd /tmp/base_old && JAVA -metadir /tmp/tlcstate/oldspec_base -config base.cfg base",
+   "expectation": "pass expected",
+   "matches_expectation": true
+  },
+  {
+   "label": "trace_baseline_neg_enable_from_zero_labeled_rejected",
+   "outcome": "Deadlock reached",
+   "duration": "01s",
+   "distinct_states": 5,
+   "cmd": "cd /tmp/trace_new && JSON=/home/ubuntu/work/out/analysis/traces/neg_enable_from_zero_labeled_rejected.ndjson JAVA -config Trace.cfg Trace",
+   "expectation": "violation/deadlock expected (witness or negative control)",
+   "matches_expectation": true
+  },
+  {
+   "label": "trace_baseline_neg_unchanged_after_enable_labeled_accepted",
+   "outcome": "Deadlock reached",
+   "duration": "01s",
+   "distinct_states": 5,
+   "cmd": "cd /tmp/trace_new && JSON=/home/ubuntu/work/out/analysis/traces/neg_unchanged_after_enable_labeled_accepted.ndjson JAVA -config Trace.cfg Trace",
+   "expectation": "violation/deadlock expected (witness or negative control)",
+   "matches_expectation": true
+  },
+  {
+   "label": "trace_baseline_neg_wrong_stage",
+   "outcome": "Deadlock reached",
+   "duration": "02s",
+   "distinct_states": 5,
+   "cmd": "cd /tmp/trace_new && JSON=/home/ubuntu/work/out/analysis/traces/neg_wrong_stage.ndjson JAVA -config Trace.cfg Trace",
+   "expectation": "violation/deadlock expected (witness or negative control)",
+   "matches_expectation": true
+  },
+  {
+   "label": "trace_baseline_t_enable_from_zero_accepted",
+   "outcome": "pass",
+   "duration": "01s",
+   "distinct_states": 8,
+   "cmd": "cd /tmp/trace_new && JSON=/home/ubuntu/work/out/analysis/traces/t_enable_from_zero_accepted.ndjson JAVA -config Trace.cfg Trace",
+   "expectation": "pass expected",
+   "matches_expectation": true
+  },
+  {
+   "label": "trace_baseline_t_no_abci_accepted",
+   "outcome": "pass",
+   "duration": "01s",
+   "distinct_states": 8,
+   "cmd": "cd /tmp/trace_new && JSON=/home/ubuntu/work/out/analysis/traces/t_no_abci_accepted.ndjson JAVA -config Trace.cfg Trace",
+   "expectation": "pass expected",
+   "matches_expectation": true
+  },
+  {
+   "label": "trace_baseline_t_unchanged_after_enable_rejected",
+   "outcome": "pass",
+   "duration": "01s",
+   "distinct_states": 6,
+   "cmd": "cd /tmp/trace_new && JSON=/home/ubuntu/work/out/analysis/traces/t_unchanged_after_enable_rejected.ndjson JAVA -config Trace.cfg Trace",
+   "expectation": "pass expected",
+   "matches_expectation": true
+  }
+ ],
+ "limits": {
+  "per_run_timeout_s": 180,
+  "workers": 4,
+  "heap": "2G"
+ }
+}

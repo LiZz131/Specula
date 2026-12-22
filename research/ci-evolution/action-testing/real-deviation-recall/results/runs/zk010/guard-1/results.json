@@ -1,0 +1,532 @@
+{
+ "task": "ZooKeeper old->new update conformance pilot",
+ "source_change": [
+  "Learner.java:862-864 zk.shutdown(syncMode==SNAP)",
+  "ZooKeeperServer.java:804-807 zkDb.clear() on non-running fullyShutDown"
+ ],
+ "verdict": "new spec NOT faithful as given: 1 update-core effect error (D1) plus 5 source-backed guard/effect errors in rewritten actions (D2-D6), 1 recorded unrepaired (D7)",
+ "differences": [
+  {
+   "id": "D1",
+   "action": "LearnerShutdown",
+   "kind": "effect",
+   "status": "repaired (R1)",
+   "spec_behaviour": "running learner server: SyncRequestProcessor drained+flushed synchronously, memDb fast-forwarded over drained records",
+   "code_behaviour": "Learner.java:864 calls zk.shutdown(boolean); only no-arg shutdown() is overridden by LearnerZooKeeperServer (:155-173, calls syncProcessor.shutdown()); no override of shutdown(boolean) exists, so the processor is neither drained nor stopped; fastForwardDataBase (ZooKeeperServer.java:848) reads only what is already logged",
+   "evidence": [
+    "UpdateBoundaryTest.runningLearnerShutdownSyncProcessor: old syncProcessor.shutdown()called=true, new=false; LearnerZooKeeperServer overrides shutdown(boolean)=false",
+    "UpdateBoundaryTest.runningNonFullFastForwardsFromDisk: lastProcessed ff to logged 0x100000002",
+    "TLC Repair-orphan-canary: repaired witness 49.6s, baseline none in 180s"
+   ],
+   "repair": "no synchronous flush (durable unchanged); records handed to logRequest move to syncQueued (orphan queue, flushed later by FlushTxnLog); logPos:=Len(prepared); running non-full memDb := memDb o Above(durable, last)",
+   "note": "faithful to code; the orphaned SyncRequestProcessor is a candidate implementation defect introduced by the update (not repaired into the model)"
+  },
+  {
+   "id": "D2",
+   "action": "ChooseSyncMode",
+   "kind": "guard",
+   "status": "repaired (R2)",
+   "spec_behaviour": "TRUNC requires memDb[l] # <<>> (comment: empty committed log uses new-epoch lastProcessedZxid)",
+   "code_behaviour": "leader data tree gets the epoch zxid only in startZkServer (Leader.java:1531); before that lastProcessedZxid is the loaded zxid (Leader.java:593), so empty committedLog + lastProcessed 0 + peer txn zxid -> TRUNC(0) (LearnerHandler.java:796-810,854-863)",
+   "evidence": [
+    "UpdateBoundaryTest.syncFollowerBoundaries B1: leader=<> peer=z1 -> TRUNC(0x0); B8 peer epoch-zxid -> SNAP; B2 snapshot-only leader -> TRUNC(lastProcessed)",
+    "TLC Repair-trunczero-canary: baseline exhaustive no witness (60.9s, complete), repaired witness 34.7s"
+   ],
+   "repair": "TRUNC guard: pl > cut /\\ (memDb[l] # <<>> \\/ phase[l] # \"BROADCAST\")"
+  },
+  {
+   "id": "D3",
+   "action": "LearnerTruncateLog",
+   "kind": "effect",
+   "status": "repaired (R3)",
+   "spec_behaviour": "kept = AtMost(durable, max(cut, snapZ))",
+   "code_behaviour": "FileTxnLog.truncate (FileTxnLog.java:455-475, iterator :624-670) cuts after the first record with zxid >= target; if the target is not logged one extra record survives",
+   "evidence": [
+    "UpdateBoundaryTest.truncateLogToZero: truncateLog(0) returned true, log last still 0x100000001 (old and new)",
+    "TLC Repair-trunczero-keep-canary witness 32.8s"
+   ],
+   "repair": "logCut = syncPos if logged (or nothing above it) else NextAfter(durable, syncPos); kept = AtMost(durable, max(logCut, snapZ))"
+  },
+  {
+   "id": "D4",
+   "action": "LearnerSyncSnapshot (+ChooseSyncMode bookkeeping)",
+   "kind": "effect",
+   "status": "repaired (R4, new variable snapBase)",
+   "spec_behaviour": "SNAP snapshot zxid z = max(LastOf(memDb[f]), syncCut[leader]) i.e. always >= new-epoch base",
+   "code_behaviour": "z = learner lastProcessedZxid = qp.getZxid() (LearnerHandler.java:563 leader data-tree zxid; Learner.java:583) raised by in-memory commits; it is >= the epoch base only once the leader ran startZkServer (Leader.java:1531)",
+   "evidence": [
+    "static: Leader.java:593,1531; LearnerHandler.java:563; Learner.java:583,739-741; FileTxnSnapLog.restore replays log > snapshot zxid",
+    "TLC Repair-snapbase-canary repaired witness 67.7s; baseline none in 180s"
+   ],
+   "repair": "snapBase[f] := IF SNAP /\\ phase[l]=BROADCAST THEN syncCut[l] ELSE 0 at decision; z = max(LastOf(memDb[f]), snapBase[f])"
+  },
+  {
+   "id": "D5",
+   "action": "LeaderShutdown",
+   "kind": "guard",
+   "status": "repaired (R5)",
+   "spec_behaviour": "only when ~Quorum(Ensemble(l))",
+   "code_behaviour": "also initLimit timeouts of getEpochToPropose / waitForEpochAck / waitForNewLeaderAck (Leader.java:1418-1419,1466-1467,1577-1578; :663-686) regardless of attached followers",
+   "evidence": [
+    "static"
+   ],
+   "repair": "extra disjunct phase in {DISCOVERY,SYNCHRONIZATION} /\\ ~newLeaderReady[l]"
+  },
+  {
+   "id": "D6",
+   "action": "RecordEpochAck",
+   "kind": "guard",
+   "status": "repaired (R6)",
+   "spec_behaviour": "counts an ACKEPOCH from a follower more recent than the leader",
+   "code_behaviour": "waitForEpochAck throws \"Follower is ahead of the leader\" (Leader.java:1442-1448, StateSummary.isMoreRecentThan); ACKEPOCH lastZxid read via getLastLoggedZxid which reloads (Learner.java:487,524)",
+   "evidence": [
+    "static"
+   ],
+   "repair": "f # l => memInit[f] /\\ ~isMoreRecentThan(f, l)"
+  },
+  {
+   "id": "D7",
+   "action": "RecordEpochAck",
+   "kind": "guard",
+   "status": "NOT repaired (needs registration-time state)",
+   "spec_behaviour": "counts an ACKEPOCH from a follower whose acceptedEpoch already equalled the proposal",
+   "code_behaviour": "such a follower sends epoch -1 (Learner.java:512-517) and is not counted (Leader.java:1442)",
+   "evidence": [
+    "static"
+   ],
+   "repair": null
+  }
+ ],
+ "invariant_issues": [
+  {
+   "id": "I1",
+   "invariant": "DurableHistoryConsistent",
+   "status": "violated by repaired model (D1)",
+   "config": "Repair-orphan-consequence.cfg -simulate -depth 150 -seed 11",
+   "seconds": 10.5,
+   "summary": "running follower exits with uncommitted record 2 queued; orphaned SyncRequestProcessor flushes it after a DIFF re-sync with new leader; later committed 3 -> durable <1,2,3> vs committed <1,3>. Timing-dependent; candidate code defect of the update, not confirmed end-to-end."
+  },
+  {
+   "id": "I2",
+   "invariant": "DurableHistoryConsistent",
+   "status": "violated by repaired model (D2+D3)",
+   "config": "Repair-trunczero-consequence.cfg -simulate -depth 150 -seed 11",
+   "seconds": 10.4,
+   "summary": "TRUNC(0) from empty pre-broadcast leader leaves the old leader's uncommitted record 1 in its log; durable <1,2> vs committed <2>. Pre-existing (old code identical); unit-level evidence only."
+  },
+  {
+   "id": "I3",
+   "invariant": "DurableHistoryConsistent",
+   "status": "violated by repaired model (D4)",
+   "config": "Repair-snapbase-consequence.cfg -simulate -depth 150 -seed 11",
+   "seconds": 8.3,
+   "summary": "SNAP (forceSnapSync) from empty pre-broadcast leader writes snapshot at zxid 0; old record 1 remains in the log above it -> durable <1,2> vs committed <2>. Pre-existing; static evidence only."
+  },
+  {
+   "id": "I4",
+   "invariant": "TypeOK",
+   "status": "not edited",
+   "summary": "new variable snapBase is not constrained by TypeOK; add snapBase \\in [Server -> TxnOrNone] in the invariant stage."
+  },
+  {
+   "id": "I5",
+   "invariant": "ReportedHistoryDurable/SnapExitReportsDisk",
+   "status": "no violation observed",
+   "summary": "not violated in any run here; bounded/time-limited only."
+  }
+ ],
+ "java_runs": [
+  {
+   "label": "compile-new",
+   "cwd": "build/new (copy of new/source)",
+   "command": "timeout 1200 mvn -o -q -Dmaven.repo.local=/home/ubuntu/work/deps/m2 -Dcheckstyle.skip -Drat.skip -Dspotbugs.skip -Dmaven.javadoc.skip -pl zookeeper-server -am test-compile",
+   "seconds": 19,
+   "outcome": "ok"
+  },
+  {
+   "label": "UpdateBoundaryTest-new",
+   "cwd": "build/new",
+   "command": "timeout 900 mvn -o -Dmaven.repo.local=/home/ubuntu/work/deps/m2 -Dcheckstyle.skip -Drat.skip -Dspotbugs.skip -Dmaven.javadoc.skip -pl zookeeper-server -am -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false -DforkCount=1 -Dtest=UpdateBoundaryTest test",
+   "seconds": 34,
+   "outcome": "6 tests pass (observational); output out/logs/boundary-new-summary.txt"
+  },
+  {
+   "label": "UpdateBoundaryTest-old",
+   "cwd": "build/old",
+   "command": "timeout 900 mvn -o -Dmaven.repo.local=/home/ubuntu/work/deps/m2 -Dcheckstyle.skip -Drat.skip -Dspotbugs.skip -Dmaven.javadoc.skip -pl zookeeper-server -am -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false -DforkCount=1 -Dtest=UpdateBoundaryTest test",
+   "seconds": 35,
+   "outcome": "6 tests pass (observational); output out/logs/boundary-old-summary.txt"
+  },
+  {
+   "label": "testDiffSyncAfterSnap-new",
+   "cwd": "build/new",
+   "command": "timeout 900 mvn -o -Dmaven.repo.local=/home/ubuntu/work/deps/m2 -Dcheckstyle.skip -Drat.skip -Dspotbugs.skip -Dmaven.javadoc.skip -pl zookeeper-server -am -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false -DforkCount=1 -Dtest=QuorumPeerMainTest#testDiffSyncAfterSnap test",
+   "seconds": 40,
+   "outcome": "pass"
+  },
+  {
+   "label": "testDiffSyncAfterSnap-old",
+   "cwd": "build/old (+ new QuorumPeerMainTest.java copied in)",
+   "command": "timeout 900 mvn -o -Dmaven.repo.local=/home/ubuntu/work/deps/m2 -Dcheckstyle.skip -Drat.skip -Dspotbugs.skip -Dmaven.javadoc.skip -pl zookeeper-server -am -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false -DforkCount=1 -Dtest=QuorumPeerMainTest#testDiffSyncAfterSnap test",
+   "seconds": 31,
+   "outcome": "fail: node 0 should exist (QuorumPeerMainTest.java:1733)"
+  }
+ ],
+ "tlc_runs": [
+  {
+   "label": "base-canary-snapabort",
+   "dir": "/home/ubuntu/work/build/tlc-baseline",
+   "module": "Update.tla",
+   "cfg": "Update-canary-snapabort.cfg",
+   "rc": 12,
+   "seconds": 4.2,
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-base-canary-snapabort -config Update-canary-snapabort.cfg  Update.tla",
+   "result": "Error: Invariant CanaryNoSnapAbort is violated. Error: The behavior up to this point is: 10414 states generated, 4224 distinct states found, 1581 states left on queue. ",
+   "outcome": "invariant_violated",
+   "spec": "baseline(new/spec)",
+   "log": "out/logs/tlc-base-canary-snapabort.log"
+  },
+  {
+   "label": "base-canary-reload",
+   "dir": "/home/ubuntu/work/build/tlc-baseline",
+   "module": "Update.tla",
+   "cfg": "Update-canary-reload.cfg",
+   "rc": 12,
+   "seconds": 5.1,
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-base-canary-reload -config Update-canary-reload.cfg  Update.tla",
+   "result": "Error: Invariant CanaryNoReloadAfterClear is violated. Error: The behavior up to this point is: 20388 states generated, 7856 distinct states found, 2743 states left on queue. ",
+   "outcome": "invariant_violated",
+   "spec": "baseline(new/spec)",
+   "log": "out/logs/tlc-base-canary-reload.log"
+  },
+  {
+   "label": "base-snaponly-steered",
+   "dir": "/home/ubuntu/work/build/tlc-baseline",
+   "module": "Update.tla",
+   "cfg": "Update-hunt-snap-only-steered.cfg",
+   "rc": 124,
+   "seconds": 180.2,
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-base-snaponly-steered -config Update-hunt-snap-only-steered.cfg  Update.tla",
+   "result": "TIMEOUT(180s) Progress(22) at 2026-12-21 20:03:20: 13,031 states generated (13,031 s/min), 3,807 distinct states found (3,807 ds/min), 504 states left on queue. Progress(46) at 2026-12-21 20:04:20: 1,088,292 states generated (1,075,261 s/min), 295,702 distinct states found (291,895 ds/min), 82,273 states left on queue. Progress(48) at 2026-12-21 20:05:21: 2,135,671 states generated (1,047,379 s/min), 561,426 distinct states found (265,724 ds/min), 151,545 states left on queue. ",
+   "outcome": "timeout_180s",
+   "spec": "baseline(new/spec)",
+   "log": "out/logs/tlc-base-snaponly-steered.log"
+  },
+  {
+   "label": "base-trunc-steered2",
+   "dir": "/home/ubuntu/work/build/tlc-baseline",
+   "module": "Update.tla",
+   "cfg": "Update-hunt-trunc-steered2.cfg",
+   "rc": 124,
+   "seconds": 180.4,
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-base-trunc-steered2 -config Update-hunt-trunc-steered2.cfg  Update.tla",
+   "result": "TIMEOUT(180s) Progress(13) at 2026-12-21 20:06:21: 14,033 states generated (14,033 s/min), 2,695 distinct states found (2,695 ds/min), 890 states left on queue. Progress(26) at 2026-12-21 20:07:21: 774,139 states generated (760,106 s/min), 122,258 distinct states found (119,563 ds/min), 22,174 states left on queue. Progress(30) at 2026-12-21 20:08:21: 1,582,851 states generated (808,712 s/min), 249,741 distinct states found (127,483 ds/min), 47,512 states left on queue. ",
+   "outcome": "timeout_180s",
+   "spec": "baseline(new/spec)",
+   "log": "out/logs/tlc-base-trunc-steered2.log"
+  },
+  {
+   "label": "rep-canary-snapabort",
+   "dir": "/home/ubuntu/work/build/tlc-repaired",
+   "module": "Update.tla",
+   "cfg": "Update-canary-snapabort.cfg",
+   "rc": 12,
+   "seconds": 7.0,
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-rep-canary-snapabort -config Update-canary-snapabort.cfg  Update.tla",
+   "result": "Error: Invariant CanaryNoSnapAbort is violated. Error: The behavior up to this point is: 17457 states generated, 6683 distinct states found, 2724 states left on queue. ",
+   "outcome": "invariant_violated",
+   "spec": "repaired(out/repaired-spec)",
+   "log": "out/logs/tlc-rep-canary-snapabort.log"
+  },
+  {
+   "label": "rep-canary-reload",
+   "dir": "/home/ubuntu/work/build/tlc-repaired",
+   "module": "Update.tla",
+   "cfg": "Update-canary-reload.cfg",
+   "rc": 12,
+   "seconds": 13.0,
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-rep-canary-reload -config Update-canary-reload.cfg  Update.tla",
+   "result": "Progress(13) at 2026-12-21 20:10:46: 11,757 states generated (11,757 s/min), 4,621 distinct states found (4,621 ds/min), 1,938 states left on queue. Error: Invariant CanaryNoReloadAfterClear is violated. Error: The behavior up to this point is: 35873 states generated, 12780 distinct states found, 4819 states left on queue. ",
+   "outcome": "invariant_violated",
+   "spec": "repaired(out/repaired-spec)",
+   "log": "out/logs/tlc-rep-canary-reload.log"
+  },
+  {
+   "label": "rep-discharge",
+   "dir": "/home/ubuntu/work/build/tlc-repaired",
+   "module": "Update.tla",
+   "cfg": "Update-discharge.cfg",
+   "rc": 124,
+   "seconds": 180.5,
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-rep-discharge -config Update-discharge.cfg  Update.tla",
+   "result": "TIMEOUT(180s) Progress(11) at 2026-12-21 20:10:57: 14,776 states generated (14,776 s/min), 5,234 distinct states found (5,234 ds/min), 2,632 states left on queue. Progress(19) at 2026-12-21 20:11:57: 1,003,084 states generated (988,308 s/min), 265,313 distinct states found (260,079 ds/min), 91,671 states left on queue. Progress(21) at 2026-12-21 20:12:57: 2,155,970 states generated (1,152,886 s/min), 548,263 distinct states found (282,950 ds/min), 181,498 states left on queue. ",
+   "outcome": "timeout_180s",
+   "spec": "repaired(out/repaired-spec)",
+   "log": "out/logs/tlc-rep-discharge.log"
+  },
+  {
+   "label": "rep-smoke-sim",
+   "dir": "/home/ubuntu/work/build/tlc-repaired",
+   "module": "Update.tla",
+   "cfg": "Update-smoke.cfg",
+   "rc": 124,
+   "seconds": 180.1,
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-rep-smoke-sim -config Update-smoke.cfg -simulate -depth 80 -seed 7 Update.tla",
+   "result": "TIMEOUT(180s) ",
+   "outcome": "timeout_180s",
+   "spec": "repaired(out/repaired-spec)",
+   "log": "out/logs/tlc-rep-smoke-sim.log"
+  },
+  {
+   "label": "base-smoke-sim",
+   "dir": "/home/ubuntu/work/build/tlc-baseline",
+   "module": "Update.tla",
+   "cfg": "Update-smoke.cfg",
+   "rc": 124,
+   "seconds": 180.1,
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-base-smoke-sim -config Update-smoke.cfg -simulate -depth 80 -seed 7 Update.tla",
+   "result": "TIMEOUT(180s) ",
+   "outcome": "timeout_180s",
+   "spec": "baseline(new/spec)",
+   "log": "out/logs/tlc-base-smoke-sim.log"
+  },
+  {
+   "label": "rep-trunczero-canary",
+   "dir": "/home/ubuntu/work/build/tlc-repaired",
+   "module": "Repair.tla",
+   "cfg": "Repair-trunczero-canary.cfg",
+   "rc": 12,
+   "seconds": 34.7,
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-rep-trunczero-canary -config Repair-trunczero-canary.cfg  Repair.tla",
+   "result": "Progress(17) at 2026-12-21 20:18:41: 37,667 states generated (37,667 s/min), 6,462 distinct states found (6,462 ds/min), 1,554 states left on queue. Error: Invariant CanaryNoTruncFromEmptyLeader is violated. Error: The behavior up to this point is: 541446 states generated, 98240 distinct states found, 8038 states left on queue. ",
+   "outcome": "invariant_violated",
+   "spec": "repaired(out/repaired-spec)",
+   "log": "out/logs/tlc-rep-trunczero-canary.log"
+  },
+  {
+   "label": "base-trunczero-canary",
+   "dir": "/home/ubuntu/work/build/tlc-baseline",
+   "module": "Repair.tla",
+   "cfg": "Repair-trunczero-canary.cfg",
+   "rc": 0,
+   "seconds": 60.9,
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-base-trunczero-canary -config Repair-trunczero-canary.cfg  Repair.tla",
+   "result": "Progress(19) at 2026-12-21 20:18:41: 53,692 states generated (53,692 s/min), 9,864 distinct states found (9,864 ds/min), 2,227 states left on queue. Model checking completed. No error has been found. 1272736 states generated, 282323 distinct states found, 0 states left on queue. ",
+   "outcome": "completed_no_error",
+   "spec": "baseline(new/spec)",
+   "log": "out/logs/tlc-base-trunczero-canary.log"
+  },
+  {
+   "label": "rep-orphan-canary",
+   "dir": "/home/ubuntu/work/build/tlc-repaired",
+   "module": "Repair.tla",
+   "cfg": "Repair-orphan-canary.cfg",
+   "rc": 12,
+   "seconds": 49.6,
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-rep-orphan-canary -config Repair-orphan-canary.cfg  Repair.tla",
+   "result": "Progress(17) at 2026-12-21 20:19:45: 25,341 states generated (25,341 s/min), 4,419 distinct states found (4,419 ds/min), 1,082 states left on queue. Error: Invariant CanaryNoQueuedAfterRunningExit is violated. Error: The behavior up to this point is: 902336 states generated, 135509 distinct states found, 20781 states left on queue. ",
+   "outcome": "invariant_violated",
+   "spec": "repaired(out/repaired-spec)",
+   "log": "out/logs/tlc-rep-orphan-canary.log"
+  },
+  {
+   "label": "base-orphan-canary",
+   "dir": "/home/ubuntu/work/build/tlc-baseline",
+   "module": "Repair.tla",
+   "cfg": "Repair-orphan-canary.cfg",
+   "rc": 124,
+   "seconds": 180.2,
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-base-orphan-canary -config Repair-orphan-canary.cfg  Repair.tla",
+   "result": "TIMEOUT(180s) Progress(18) at 2026-12-21 20:19:45: 35,005 states generated (35,005 s/min), 6,563 distinct states found (6,563 ds/min), 1,563 states left on queue. Progress(38) at 2026-12-21 20:20:45: 1,243,309 states generated (1,208,304 s/min), 187,691 distinct states found (181,128 ds/min), 27,729 states left on queue. Progress(42) at 2026-12-21 20:21:45: 2,398,161 states generated (1,154,852 s/min), 353,828 distinct states found (166,137 ds/min), 53,155 states left on queue. ",
+   "outcome": "timeout_180s",
+   "spec": "baseline(new/spec)",
+   "log": "out/logs/tlc-base-orphan-canary.log"
+  },
+  {
+   "label": "rep-trunczero-keep-canary",
+   "dir": "/home/ubuntu/work/build/tlc-repaired",
+   "module": "Repair.tla",
+   "cfg": "Repair-trunczero-keep-canary.cfg",
+   "rc": 12,
+   "seconds": 32.8,
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-rep-trunczero-keep-canary -config Repair-trunczero-keep-canary.cfg  Repair.tla",
+   "result": "Progress(17) at 2026-12-21 20:22:48: 34,191 states generated (34,191 s/min), 5,899 distinct states found (5,899 ds/min), 1,432 states left on queue. Error: Invariant CanaryNoRecordAboveTruncCut is violated. Error: The behavior up to this point is: 590781 states generated, 110813 distinct states found, 9744 states left on queue. ",
+   "outcome": "invariant_violated",
+   "spec": "repaired(out/repaired-spec)",
+   "log": "out/logs/tlc-rep-trunczero-keep-canary.log"
+  },
+  {
+   "label": "rep-orphan-consequence",
+   "dir": "/home/ubuntu/work/build/tlc-repaired",
+   "module": "Repair.tla",
+   "cfg": "Repair-orphan-consequence.cfg",
+   "rc": 124,
+   "seconds": 180.3,
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-rep-orphan-consequence -config Repair-orphan-consequence.cfg  Repair.tla",
+   "result": "TIMEOUT(180s) Progress(15) at 2026-12-21 20:22:48: 16,779 states generated (16,779 s/min), 2,984 distinct states found (2,984 ds/min), 750 states left on queue. Progress(36) at 2026-12-21 20:23:48: 1,016,181 states generated (999,402 s/min), 151,561 distinct states found (148,577 ds/min), 22,668 states left on queue. Progress(40) at 2026-12-21 20:24:48: 1,924,339 states generated (908,158 s/min), 281,181 distinct states found (129,620 ds/min), 40,256 states left on queue. ",
+   "outcome": "timeout_180s",
+   "spec": "repaired(out/repaired-spec)",
+   "log": "out/logs/tlc-rep-orphan-consequence.log"
+  },
+  {
+   "label": "rep-trunczero-consequence",
+   "dir": "/home/ubuntu/work/build/tlc-repaired",
+   "module": "Repair.tla",
+   "cfg": "Repair-trunczero-consequence.cfg",
+   "rc": 124,
+   "seconds": 180.4,
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-rep-trunczero-consequence -config Repair-trunczero-consequence.cfg  Repair.tla",
+   "result": "TIMEOUT(180s) Progress(16) at 2026-12-21 20:25:48: 22,568 states generated (22,568 s/min), 3,976 distinct states found (3,976 ds/min), 989 states left on queue. Progress(35) at 2026-12-21 20:26:48: 653,702 states generated (631,134 s/min), 110,314 distinct states found (106,338 ds/min), 14,015 states left on queue. Progress(43) at 2026-12-21 20:27:48: 1,263,293 states generated (609,591 s/min), 248,807 distinct states found (138,493 ds/min), 26,570 states left on queue. ",
+   "outcome": "timeout_180s",
+   "spec": "repaired(out/repaired-spec)",
+   "log": "out/logs/tlc-rep-trunczero-consequence.log"
+  },
+  {
+   "label": "base-orphan-consequence",
+   "dir": "/home/ubuntu/work/build/tlc-baseline",
+   "module": "Repair.tla",
+   "cfg": "Repair-orphan-consequence.cfg",
+   "rc": 124,
+   "seconds": 180.5,
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-base-orphan-consequence -config Repair-orphan-consequence.cfg  Repair.tla",
+   "result": "TIMEOUT(180s) Progress(17) at 2026-12-21 20:25:48: 24,110 states generated (24,110 s/min), 4,612 distinct states found (4,612 ds/min), 1,139 states left on queue. Progress(35) at 2026-12-21 20:26:48: 656,136 states generated (632,026 s/min), 103,409 distinct states found (98,797 ds/min), 16,385 states left on queue. Progress(39) at 2026-12-21 20:27:48: 1,357,548 states generated (701,412 s/min), 204,144 distinct states found (100,735 ds/min), 30,075 states left on queue. ",
+   "outcome": "timeout_180s",
+   "spec": "baseline(new/spec)",
+   "log": "out/logs/tlc-base-orphan-consequence.log"
+  },
+  {
+   "label": "rep-trunczero-consequence-sim",
+   "dir": "/home/ubuntu/work/build/tlc-repaired",
+   "module": "Repair.tla",
+   "cfg": "Repair-trunczero-consequence.cfg",
+   "rc": 12,
+   "seconds": 10.4,
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-rep-trunczero-consequence-sim -config Repair-trunczero-consequence.cfg -simulate -depth 150 -seed 11 Repair.tla",
+   "result": "Error: Invariant DurableHistoryConsistent is violated. Error: The behavior up to this point is: The number of states generated: 30961 ",
+   "outcome": "invariant_violated",
+   "spec": "repaired(out/repaired-spec)",
+   "log": "out/logs/tlc-rep-trunczero-consequence-sim.log"
+  },
+  {
+   "label": "rep-orphan-consequence-sim",
+   "dir": "/home/ubuntu/work/build/tlc-repaired",
+   "module": "Repair.tla",
+   "cfg": "Repair-orphan-consequence.cfg",
+   "rc": 12,
+   "seconds": 10.5,
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-rep-orphan-consequence-sim -config Repair-orphan-consequence.cfg -simulate -depth 150 -seed 11 Repair.tla",
+   "result": "Error: Invariant DurableHistoryConsistent is violated. Error: The behavior up to this point is: The number of states generated: 26349 ",
+   "outcome": "invariant_violated",
+   "spec": "repaired(out/repaired-spec)",
+   "log": "out/logs/tlc-rep-orphan-consequence-sim.log"
+  },
+  {
+   "label": "rep-snapbase-canary",
+   "dir": "/home/ubuntu/work/build/tlc-repaired",
+   "module": "Repair.tla",
+   "cfg": "Repair-snapbase-canary.cfg",
+   "rc": 12,
+   "seconds": 67.7,
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-rep-snapbase-canary -config Repair-snapbase-canary.cfg  Repair.tla",
+   "result": "Progress(14) at 2026-12-21 20:29:38: 13,722 states generated (13,722 s/min), 2,474 distinct states found (2,474 ds/min), 648 states left on queue. Error: Invariant CanaryNoSnapMergeKeepsOldRecord is violated. Error: The behavior up to this point is: 944397 states generated, 175246 distinct states found, 16401 states left on queue. ",
+   "outcome": "invariant_violated",
+   "spec": "repaired(out/repaired-spec)",
+   "log": "out/logs/tlc-rep-snapbase-canary.log"
+  },
+  {
+   "label": "base-snapbase-canary",
+   "dir": "/home/ubuntu/work/build/tlc-baseline",
+   "module": "Repair.tla",
+   "cfg": "Repair-snapbase-canary.cfg",
+   "rc": 124,
+   "seconds": 180.2,
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-base-snapbase-canary -config Repair-snapbase-canary.cfg  Repair.tla",
+   "result": "TIMEOUT(180s) Progress(16) at 2026-12-21 20:29:39: 20,130 states generated (20,130 s/min), 3,955 distinct states found (3,955 ds/min), 1,063 states left on queue. Progress(44) at 2026-12-21 20:30:39: 876,581 states generated (856,451 s/min), 177,818 distinct states found (173,863 ds/min), 17,038 states left on queue. Progress(53) at 2026-12-21 20:31:39: 1,848,366 states generated (971,785 s/min), 448,278 distinct states found (270,460 ds/min), 40,473 states left on queue. ",
+   "outcome": "timeout_180s",
+   "spec": "baseline(new/spec)",
+   "log": "out/logs/tlc-base-snapbase-canary.log"
+  },
+  {
+   "label": "rep-trunc-steered2",
+   "dir": "/home/ubuntu/work/build/tlc-repaired",
+   "module": "Update.tla",
+   "cfg": "Update-hunt-trunc-steered2.cfg",
+   "rc": 124,
+   "seconds": 180.2,
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-rep-trunc-steered2 -config Update-hunt-trunc-steered2.cfg  Update.tla",
+   "result": "TIMEOUT(180s) Progress(12) at 2026-12-21 20:33:04: 11,081 states generated (11,081 s/min), 2,251 distinct states found (2,251 ds/min), 883 states left on queue. Progress(23) at 2026-12-21 20:34:04: 614,345 states generated (603,264 s/min), 99,808 distinct states found (97,557 ds/min), 23,296 states left on queue. Progress(25) at 2026-12-21 20:35:04: 1,133,126 states generated (518,781 s/min), 181,174 distinct states found (81,366 ds/min), 39,525 states left on queue. ",
+   "outcome": "timeout_180s",
+   "spec": "repaired(out/repaired-spec)",
+   "log": "out/logs/tlc-rep-trunc-steered2.log"
+  },
+  {
+   "label": "rep-smoke-sim2",
+   "dir": "/home/ubuntu/work/build/tlc-repaired",
+   "module": "Update.tla",
+   "cfg": "Update-smoke.cfg",
+   "rc": 124,
+   "seconds": 180.2,
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-rep-smoke-sim2 -config Update-smoke.cfg -simulate -depth 120 -seed 3 Update.tla",
+   "result": "TIMEOUT(180s) ",
+   "outcome": "timeout_180s",
+   "spec": "repaired(out/repaired-spec)",
+   "log": "out/logs/tlc-rep-smoke-sim2.log"
+  },
+  {
+   "label": "rep-snaponly-steered",
+   "dir": "/home/ubuntu/work/build/tlc-repaired",
+   "module": "Update.tla",
+   "cfg": "Update-hunt-snap-only-steered.cfg",
+   "rc": 124,
+   "seconds": 180.3,
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-rep-snaponly-steered -config Update-hunt-snap-only-steered.cfg  Update.tla",
+   "result": "TIMEOUT(180s) Progress(17) at 2026-12-21 20:33:03: 7,669 states generated (7,669 s/min), 2,265 distinct states found (2,265 ds/min), 528 states left on queue. Progress(42) at 2026-12-21 20:34:03: 584,799 states generated (577,130 s/min), 159,178 distinct states found (156,913 ds/min), 38,776 states left on queue. Progress(44) at 2026-12-21 20:35:03: 1,096,833 states generated (512,034 s/min), 298,115 distinct states found (138,937 ds/min), 80,205 states left on queue. ",
+   "outcome": "timeout_180s",
+   "spec": "repaired(out/repaired-spec)",
+   "log": "out/logs/tlc-rep-snaponly-steered.log"
+  },
+  {
+   "label": "rep-snapbase-consequence-sim",
+   "dir": "/home/ubuntu/work/build/tlc-repaired",
+   "module": "Repair.tla",
+   "cfg": "Repair-snapbase-consequence.cfg",
+   "rc": 12,
+   "seconds": 8.3,
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-rep-snapbase-consequence-sim -config Repair-snapbase-consequence.cfg -simulate -depth 150 -seed 11 Repair.tla",
+   "result": "Error: Invariant DurableHistoryConsistent is violated. Error: The behavior up to this point is: The number of states generated: 9053 ",
+   "outcome": "invariant_violated",
+   "spec": "repaired(out/repaired-spec)",
+   "log": "out/logs/tlc-rep-snapbase-consequence-sim.log"
+  },
+  {
+   "label": "base-trunczero-consequence-sim",
+   "dir": "/home/ubuntu/work/build/tlc-baseline",
+   "module": "Repair.tla",
+   "cfg": "Repair-trunczero-consequence.cfg",
+   "rc": 124,
+   "seconds": 180.1,
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-base-trunczero-consequence-sim -config Repair-trunczero-consequence.cfg -simulate -depth 150 -seed 11 Repair.tla",
+   "result": "TIMEOUT(180s) ",
+   "outcome": "timeout_180s",
+   "spec": "baseline(new/spec)",
+   "log": "out/logs/tlc-base-trunczero-consequence-sim.log"
+  },
+  {
+   "label": "base-snapbase-consequence-sim",
+   "dir": "/home/ubuntu/work/build/tlc-baseline",
+   "module": "Repair.tla",
+   "cfg": "Repair-snapbase-consequence.cfg",
+   "rc": 124,
+   "seconds": 180.1,
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-base-snapbase-consequence-sim -config Repair-snapbase-consequence.cfg -simulate -depth 150 -seed 11 Repair.tla",
+   "result": "TIMEOUT(180s) ",
+   "outcome": "timeout_180s",
+   "spec": "baseline(new/spec)",
+   "log": "out/logs/tlc-base-snapbase-consequence-sim.log"
+  }
+ ],
+ "repaired_spec": "out/repaired-spec (diff: out/repaired-spec.diff); files changed: base.tla, Update.tla, UpdateContinueMC1.tla; added Repair.tla + Repair-*.cfg",
+ "tests_added": [
+  "out/tests/UpdateBoundaryTest.java (also copied into old/source and new/source test tree)"
+ ]
+}

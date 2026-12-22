@@ -1,0 +1,261 @@
+{
+ "verdict": "new/spec faithfully models new/source on all changed surfaces; no source-backed behavioral difference found; no repair made",
+ "repaired_spec": null,
+ "repaired_spec_note": "out/repaired-spec not created: no behavioral repair warranted. Baseline new/spec left untouched.",
+ "source_diff": {
+  "file": "tokio/src/sync/broadcast.rs",
+  "line": 569,
+  "change": "Tail.closed initialised to receiver_count == 0 (was false)"
+ },
+ "spec_diff": [
+  "Init: two constructor branches (Sender::new rxCnt=0, channel() one receiver at 0); closed=(rxCnt=0)",
+  "New action SenderClosed (stutter, guard numTx>0 /\\ closed)",
+  "Next: adds SenderClosed and RecvClosed (RecvClosed body unchanged, previously defined but unused)",
+  "ReceiverDrop: simplification comment rewritten only",
+  "New module Update.tla with invariants/property and 3 cfgs"
+ ],
+ "differences": [],
+ "action_verdicts": [
+  {
+   "action": "Init",
+   "element": "tailPos = 0",
+   "verdict": "faithful",
+   "evidence": "broadcast.rs:567 pos: 0"
+  },
+  {
+   "action": "Init",
+   "element": "initial in {} \\cup {{r}}; rxCnt = |initial|; rxAlive",
+   "verdict": "faithful",
+   "evidence": "Sender::new passes 0 (526-528); channel() passes 1 and builds Receiver (508-516); only two public constructors call new_with_receiver_count"
+  },
+  {
+   "action": "Init",
+   "element": "closed = (rxCnt = 0)",
+   "verdict": "faithful",
+   "evidence": "broadcast.rs:569; probes init_sender_new_closed_ready/init_channel_open; mutants M1/M2 killed"
+  },
+  {
+   "action": "Init",
+   "element": "numTx=1, closePending=FALSE, waiters={}",
+   "verdict": "faithful",
+   "evidence": "572, 570"
+  },
+  {
+   "action": "Init",
+   "element": "rxNext = 0",
+   "verdict": "faithful",
+   "evidence": "channel() Receiver next: 0 (513) equals tail.pos 0"
+  },
+  {
+   "action": "Init",
+   "element": "slot init",
+   "verdict": "faithful",
+   "evidence": "555-560"
+  },
+  {
+   "action": "Init",
+   "element": "comment 'Sender::new passes zero (526-528). channel() counts and builds one receiver at position zero before returning either handle (508-516)'",
+   "verdict": "accurate"
+  },
+  {
+   "action": "SenderClosed",
+   "element": "guard numTx > 0",
+   "verdict": "faithful",
+   "evidence": "closed(&self) requires a live Sender; last Sender::drop window (1067-1073) has no callable handle. Type-system backed; not runtime-observable"
+  },
+  {
+   "action": "SenderClosed",
+   "element": "guard closed",
+   "verdict": "faithful",
+   "evidence": "894-898 returns iff tail.closed under lock; traces 1,5,6,12"
+  },
+  {
+   "action": "SenderClosed",
+   "element": "UNCHANGED vars",
+   "verdict": "faithful",
+   "evidence": "read-only observation"
+  },
+  {
+   "action": "SenderClosed",
+   "element": "comment 'locked observation of tail.closed (889-902)'",
+   "verdict": "accurate"
+  },
+  {
+   "action": "SenderClosed",
+   "element": "comment 'drop notification only prompts another check, even after a reopen'",
+   "verdict": "accurate",
+   "evidence": "loop 890-901; notify_waiters under tail lock before closed=true (1553-1556); probe closed_recheck_after_reopen"
+  },
+  {
+   "action": "RecvClosed",
+   "element": "guard rxAlive[r]",
+   "verdict": "faithful"
+  },
+  {
+   "action": "RecvClosed",
+   "element": "guards slotPos /= rxNext, slotPos+Cap = rxNext (empty)",
+   "verdict": "faithful",
+   "evidence": "1252-1256"
+  },
+  {
+   "action": "RecvClosed",
+   "element": "guard closed",
+   "verdict": "faithful",
+   "evidence": "1259-1260; mutant M4 killed"
+  },
+  {
+   "action": "RecvClosed",
+   "element": "no 'r \\notin waiters' guard (siblings have it)",
+   "verdict": "no reachable behavioral difference",
+   "evidence": "closed => waiters={} (NoStaleWaiter holds in bounded MC); every closed write clears waiters or leaves no live receiver"
+  },
+  {
+   "action": "RecvClosed",
+   "element": "UNCHANGED vars / comment 'caller receives Err(Closed)'",
+   "verdict": "faithful"
+  },
+  {
+   "action": "ReceiverDrop",
+   "element": "guard rxAlive; rxCnt-1; closed if last; waiters\\{r}",
+   "verdict": "faithful (unchanged)",
+   "evidence": "1547-1556"
+  },
+  {
+   "action": "ReceiverDrop",
+   "element": "loopRuns non-wrapping <",
+   "verdict": "faithful incl. reproduced u64-wrap defect at model scale",
+   "evidence": "1560"
+  },
+  {
+   "action": "ReceiverDrop",
+   "element": "comment 'abstracts away intermediate lag/Closed results'",
+   "verdict": "accurate for Lagged; Closed branch (1563) unreachable while next<until because position next is already written (slot never empty), so harmless overstatement. Corrects old comment's wrong claim that lagged slots break on Closed"
+  },
+  {
+   "action": "ReceiverDrop",
+   "element": "comment 'surviving sender can subscribe again at tailPos without resetting the slots'",
+   "verdict": "accurate",
+   "evidence": "new_receiver 929-937; probe resubscribe_after_last_drop_starts_at_tail; trace 10"
+  },
+  {
+   "action": "ReceiverDrop",
+   "element": "atomic cleanup vs loop after tail unlock",
+   "verdict": "argued equivalent, not mechanically verified",
+   "evidence": "concurrent reopen+send overwrites yield Lagged skip; slot mutex serialises decrement vs overwrite"
+  },
+  {
+   "action": "Next",
+   "element": "adds SenderClosed, RecvClosed",
+   "verdict": "faithful",
+   "evidence": "both are pure stutter steps, so behaviours of Spec are unchanged; they matter only for ENABLED-based invariants"
+  }
+ ],
+ "documentation_notes": [
+  "ReceiverDrop inline citations 1550/1552/1556/1563 are +3 off (actual 1547/1549/1553-1556/1560); pre-existing, non-behavioral, not repaired"
+ ],
+ "invariant_issues_for_later": [
+  {
+   "id": "NoOrphanedRem",
+   "issue": "violated after 16 Sends with a never-reading receiver: lag == MaxPos aliases PendingCount to 0. Model-scale artifact (u64 needs 2^64 sends); also violated by old spec",
+   "log": "out/runs/mc_new_NoOrphanedRem.log"
+  },
+  {
+   "id": "NoEmptyDuringClose",
+   "issue": "violated in 3 steps (RecvEmpty, SenderDrop); spec labels it EXPECTED; source-faithful window 1069-1070; also in old spec",
+   "log": "out/runs/mc_new_NoEmptyDuringClose.log"
+  },
+  {
+   "id": "Update.cfg",
+   "issue": "no state constraint; numTx unbounded via SenderClone, so TLC cannot terminate (175 s timeout, ~9.5M distinct, no violation)"
+  },
+  {
+   "id": "AtTailReceive/PendingCount",
+   "issue": "rxNext[r]=tailPos cannot distinguish lag of exactly MaxPos"
+  }
+ ],
+ "runs": [
+  {
+   "name": "baseline Update.cfg (unbounded)",
+   "cmd": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -config Update.cfg Update.tla",
+   "dir": "copy of new/spec",
+   "seconds": 175,
+   "result": "timeout, no violation, ~9.5M distinct states at depth 87"
+  },
+  {
+   "name": "bounded MaxPos=8",
+   "cmd": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -config MCUpdate_M8.cfg MCUpdate.tla",
+   "seconds": 3,
+   "result": "pass, 90384 distinct"
+  },
+  {
+   "name": "bounded MaxPos=16",
+   "cmd": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -config MCUpdate_M16.cfg MCUpdate.tla",
+   "seconds": 9,
+   "result": "pass, 568152 distinct"
+  },
+  {
+   "name": "bounded coverage MaxPos=8",
+   "cmd": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -coverage 60 -config MCUpdate_M8.cfg MCUpdate.tla",
+   "seconds": 5,
+   "result": "all actions enabled; Init 3 states; SenderClosed 9080, RecvClosed 5384 evaluations"
+  },
+  {
+   "name": "NoOrphanedRem new",
+   "cmd": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -config MC_UpdateNoOrphanedRem.cfg MCUpdate.tla",
+   "seconds": 2,
+   "result": "violated (17-state trace)"
+  },
+  {
+   "name": "NoEmptyDuringClose new",
+   "cmd": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -config MC_UpdateNoEmptyDuringClose.cfg MCUpdate.tla",
+   "seconds": 1,
+   "result": "violated (3-state trace)"
+  },
+  {
+   "name": "NoOrphanedRem/NoEmptyDuringClose old",
+   "cmd": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -config c.cfg MCOld.tla",
+   "seconds": 2,
+   "result": "both violated (pre-existing)"
+  },
+  {
+   "name": "trace replay new",
+   "cmd": "out/trace/run_traces.sh new/spec new",
+   "seconds": 11,
+   "result": "12/12 accepted"
+  },
+  {
+   "name": "trace replay old",
+   "cmd": "out/trace/run_traces.sh old/spec old old",
+   "seconds": 11,
+   "result": "accepted 3,4,11; rejected 1,12 (closed init) and 2,5-10 (no channel() init)"
+  },
+  {
+   "name": "trace mutants",
+   "cmd": "out/trace/run_traces.sh out/mutants/<M> <M>",
+   "seconds": 75,
+   "result": "6/6 killed: M1->1,12 M2->2,5,6 M3->4,5,10 M4->2,4,10 M5->9 M6->6"
+  },
+  {
+   "name": "cargo probes new",
+   "cmd": "timeout 590 cargo test --offline --manifest-path tokio/Cargo.toml --features full --test sync_broadcast_model_conformance -- --test-threads=2",
+   "seconds": 9,
+   "result": "12/12 pass"
+  },
+  {
+   "name": "cargo probes old",
+   "cmd": "same, in old/source",
+   "seconds": 9,
+   "result": "10/12; init_sender_new_closed_ready and sender_new_clone_closed_ready fail (expected: old closed=false)"
+  },
+  {
+   "name": "cargo upstream suite new",
+   "cmd": "timeout 590 cargo test --offline --manifest-path tokio/Cargo.toml --features full --test sync_broadcast -- --test-threads=2",
+   "seconds": 1,
+   "result": "32/32 pass incl. broadcast_sender_new_must_be_closed"
+  }
+ ],
+ "added_files_in_sources": [
+  "new/source/tokio/tests/sync_broadcast_model_conformance.rs",
+  "old/source/tokio/tests/sync_broadcast_model_conformance.rs"
+ ]
+}

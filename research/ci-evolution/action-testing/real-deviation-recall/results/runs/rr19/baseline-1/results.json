@@ -1,0 +1,263 @@
+{
+ "verdict": "NEW_SPEC_NOT_FAITHFUL_FOR_CHANGED_ACTION; repaired in out/repaired-spec/base.tla",
+ "scope_of_update": {
+  "source": "src/raft.rs post_conf_change: removed/demoted leader now calls become_follower(self.term, INVALID_ID) before returning (new raft.rs:2721-2726)",
+  "spec": "ApplyConfChange body replaced (placeholder -> step-down) and added to Next"
+ },
+ "differences": [
+  {
+   "id": "D1",
+   "kind": "guard",
+   "action": "ApplyConfChange",
+   "spec_text": "\\E idx \\in 1..commitIndex[i] : log[i][idx].type = ConfigEntry /\\ (idx > pendingConfIndex[i] \\/ pendingConfIndex[i] = 0)",
+   "problem": "Vacuous for the only path where it matters: a leader leaves its voter set only via its own AutoLeaveJoint entry, which sets pendingConfIndex to that entry's index (>0), and every config entry a leader has is at index <= pendingConfIndex. The step-down action is therefore never enabled. Also, because it comes before state[i]=Leader and reads log[i][idx] for every idx up to commitIndex, it raises an error when commitIndex > Len(log), a state the pre-existing defect P1 makes reachable.",
+   "source_evidence": "raft.rs:2799-2811 apply_conf_change -> post_conf_change runs when the application applies the committed entry; raft.rs:2118 pending_conf_index = index of the proposed conf entry; probe after_leave_apply: pending_conf_index=4=committed and node steps down",
+   "repair": "pendingConfIndex[i] > 0 /\\ pendingConfIndex[i] <= commitIndex[i] /\\ log[i][pendingConfIndex[i]].type = ConfigEntry (applied abstracted as committed, same as AutoLeaveJoint)",
+   "evidence": {
+    "tlc_left_enabled": {
+     "baseline": "no violation (disabled; wrong)",
+     "repaired": "violated = enabled (matches source)"
+    },
+    "tlc_reachability": {
+     "baseline": "not enabled in 7.4M distinct states, depth>=12, 180s timeout",
+     "repaired": "enabled at depth 10 in ~20s"
+    }
+   }
+  },
+  {
+   "id": "D2",
+   "kind": "guard",
+   "action": "ApplyConfChange",
+   "spec_text": "i \\notin config[i]",
+   "problem": "Only checks the incoming voter set. In the source, is_voter = JointConfig::contains, which is incoming OR outgoing, so a leader that is still in the outgoing set of a joint config remains leader.",
+   "source_evidence": "raft.rs:2719 is_voter = conf().voters.contains(id); quorum/joint.rs:88-90; probe after_enter_joint: state=Leader, promotable=true",
+   "repair": "i \\notin AllVoters(i)",
+   "evidence": {
+    "tlc_joint (ablation D1-only)": "enabled in joint state (contradicts source)",
+    "tlc_joint (repaired / D1+D2)": "disabled (matches)"
+   },
+   "note": "Hidden in the baseline because D1 makes the action dead; it becomes visible as soon as D1 is fixed."
+  },
+  {
+   "id": "D3",
+   "kind": "effect",
+   "action": "ApplyConfChange",
+   "spec_text": "UNCHANGED <<..., configVars, ...>> (pendingConfIndex kept)",
+   "problem": "become_follower -> reset sets pending_conf_index = 0; the model keeps the stale index.",
+   "source_evidence": "raft.rs:1149-1150, 1022 (self.pending_conf_index = 0); probe after_leave_apply pending_conf_index=0 (before=4)",
+   "repair": "Use BecomeFollower(i, currentTerm[i], Nil), which goes through Reset (as CheckQuorum does)",
+   "evidence": {
+    "tlc_left_post (ablation D1+D2)": "PostMatchesSource violated: pendingConfIndex[s1]=4",
+    "tlc_left_post (repaired)": "holds"
+   }
+  }
+ ],
+ "confirmed_correct": [
+  "state[i]=Leader guard (raft.rs:2720)",
+  "state' = Follower, leaderId' = Nil (become_follower(_, INVALID_ID))",
+  "currentTerm, votedFor unchanged (term arg = self.term; reset only clears vote on term change) - probe: term 1->1, vote 1->1",
+  "votes, transferTarget, readIndex/readRequestPending, leaseValid, recentlyActive cleared (reset: reset_votes, abort_leader_transfer, ReadOnly::new; Reset abstraction) - probe lead_transferee Some(3)->None",
+  "messages unchanged (early return before bcast/maybe_send_append) - probe: 0 msgs at step-down, 0 msgs after 3*election_timeout ticks (old source: 60 heartbeats)",
+  "log/commitIndex/persisted/config/newConfig/priority unchanged - probe committed/last_index 4/4 unchanged",
+  "nextIndex/matchIndex unchanged: consistent with existing BecomeFollower simplification 'stale but harmless'",
+  "Adding ApplyConfChange(i) to Next: correct and required"
+ ],
+ "comment_verdicts": [
+  {
+   "comment": "a removed leader steps down as soon as the committed configuration is applied (post_conf_change)",
+   "verdict": "Accurate as intent. 'As soon as' is modeled as an enabled action, so the delay between commit and apply is represented by interleaving. The new spec's guard did not implement it (D1, D2)."
+  },
+  {
+   "comment": "removed: 'Reference: raft.rs:2805-2817 (apply_conf_change)'",
+   "verdict": "Reference was dropped; restored as raft.rs:2799-2811 and 2714-2726 in repaired spec"
+  },
+  {
+   "comment": "removed: 'Placeholder - actual config application is complex'",
+   "verdict": "Still partly true: only the removed-leader branch is modeled. The maybe_commit/bcast, read-index and abort-transfer branches of post_conf_change (raft.rs:2734-2777) are not modeled (unchanged code, pre-existing gap). Documented in the repaired comment."
+  }
+ ],
+ "pre_existing_issues_not_repaired": [
+  {
+   "id": "P1",
+   "where": "HandleAppendEntriesRequest success branch",
+   "issue": "newLog = SubSeq(log,1,prevIdx) \\o entries truncates a longer matching log on stale/duplicate AppendEntries (raft_log maybe_append only truncates on conflict); persisted/commitIndex can then exceed Len(log) -> Crash SubSeq error, CommitIndexBoundInv/PersistedBoundInv break",
+   "found_by": "tlc reach (Crash enabled), both baseline and repaired"
+  },
+  {
+   "id": "P2",
+   "where": "baseline ApplyConfChange guard",
+   "issue": "evaluation error when commitIndex>Len(log) (consequence of P1); removed by repair D1"
+  },
+  {
+   "id": "P3",
+   "where": "Timeout / HandleTimeoutNowRequest guard i \\in config[i]",
+   "issue": "source promotable = incoming OR outgoing voter; model uses incoming only (same class as D2, unchanged actions)"
+  },
+  {
+   "id": "P4",
+   "where": "ProposeConfChange",
+   "issue": "leader config switched at proposal time, not apply time; simple (non-joint) removals not modeled; followers never update config; learners absent. Pre-existing abstraction; the source regression test (simple remove_node) has no direct model counterpart"
+  },
+  {
+   "id": "P5",
+   "where": "Extension 4 header comment",
+   "issue": "stale line refs raft.rs:2805-2817 (now 2799-2811)"
+  }
+ ],
+ "invariant_notes_for_later": [
+  "No invariant edited. Within the 180s bound, the regression run (ElectionSafety, LeaderOnlyFieldsInv, VotedForConsistencyInv, AsyncPersistSafety, SinglePendingConfInv, ConfChangeSafety, LogMatching) found no violation in either spec.",
+  "CommitIndexBoundInv/PersistedBoundInv are expected to fail because of P1 (not run as invariants here).",
+  "Consider an invariant/property tying 'Leader => i \\in AllVoters(i) \\/ pending removal not yet committed' once fairness/liveness work starts."
+ ],
+ "runs": [
+  {
+   "cmd": "cd new/source && timeout 900 cargo test --offline -p harness --test spec_probe -- --test-threads=2 --nocapture",
+   "result": "2 passed",
+   "duration_s": 35
+  },
+  {
+   "cmd": "cd old/source && timeout 900 cargo test --offline -p harness --test spec_probe -- --test-threads=2 --nocapture",
+   "result": "observe passed; new_semantics FAILED (old: stays Leader, pending=4, 60 heartbeats)",
+   "duration_s": 35
+  },
+  {
+   "cmd": "cd new/source && timeout 900 cargo test --offline -p harness --test tests -- --test-threads=2 test_bug_removed_leader conf_change joint",
+   "result": "4 passed (incl. test_bug_removed_leader_does_not_step_down)",
+   "duration_s": 2
+  },
+  {
+   "tlc_template": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config <cfg> MC   (cwd out/tlc/<variant>, outer timeout 180s; wrapper out/tlc/run.sh)"
+  },
+  {
+   "variant": "baseline",
+   "cfg": "joint",
+   "result": "no error (disabled)",
+   "duration_s": 0.6
+  },
+  {
+   "variant": "baseline",
+   "cfg": "left_enabled",
+   "result": "no error (disabled; source steps down)",
+   "duration_s": 0.6
+  },
+  {
+   "variant": "baseline",
+   "cfg": "left_post",
+   "result": "no error (vacuous, action never fires)",
+   "duration_s": 0.6
+  },
+  {
+   "variant": "repaired",
+   "cfg": "joint",
+   "result": "no error (disabled, matches source)",
+   "duration_s": 0.7
+  },
+  {
+   "variant": "repaired",
+   "cfg": "left_enabled",
+   "result": "violated = enabled (matches source)",
+   "duration_s": 0.8
+  },
+  {
+   "variant": "repaired",
+   "cfg": "left_post",
+   "result": "no error, 2 states (post-state matches probe)",
+   "duration_s": 0.8
+  },
+  {
+   "variant": "ablate_d1",
+   "cfg": "joint",
+   "result": "violated = enabled in joint (mismatch)",
+   "duration_s": 1.3
+  },
+  {
+   "variant": "ablate_d1",
+   "cfg": "left_post",
+   "result": "PostMatchesSource violated (pendingConfIndex=4)",
+   "duration_s": 1.4
+  },
+  {
+   "variant": "ablate_d1d2",
+   "cfg": "joint",
+   "result": "no error (matches)",
+   "duration_s": 1.0
+  },
+  {
+   "variant": "ablate_d1d2",
+   "cfg": "left_post",
+   "result": "PostMatchesSource violated (pendingConfIndex=4)",
+   "duration_s": 0.9
+  },
+  {
+   "variant": "baseline",
+   "cfg": "reach",
+   "result": "Crash SubSeq evaluation error (P1)",
+   "duration_s": 22.2
+  },
+  {
+   "variant": "repaired",
+   "cfg": "reach",
+   "result": "Crash SubSeq evaluation error (P1)",
+   "duration_s": 19.2
+  },
+  {
+   "variant": "baseline",
+   "cfg": "reach (NextNoCrash)",
+   "result": "invariant eval error in ApplyConfChange guard (P2)",
+   "duration_s": 21.2
+  },
+  {
+   "variant": "repaired",
+   "cfg": "reach (NextNoCrash)",
+   "result": "enabled at depth 10",
+   "duration_s": 17.1
+  },
+  {
+   "variant": "baseline",
+   "cfg": "reach_wf",
+   "result": "TLC exception in ApplyConfChange guard during Next (P2)",
+   "duration_s": 48.7
+  },
+  {
+   "variant": "repaired",
+   "cfg": "reach_wf",
+   "result": "enabled (violation found)",
+   "duration_s": 18.2
+  },
+  {
+   "variant": "repaired",
+   "cfg": "reach_wf2",
+   "result": "enabled at depth 10",
+   "duration_s": 20.3
+  },
+  {
+   "variant": "baseline",
+   "cfg": "reach_wf2",
+   "result": "never enabled; timeout 180s, 7.44M distinct states, depth>=12",
+   "duration_s": 180.1
+  },
+  {
+   "variant": "repaired",
+   "cfg": "regress",
+   "result": "no violation; timeout 180s, ~2.06M distinct states (last progress line)",
+   "duration_s": 180.1
+  },
+  {
+   "variant": "baseline",
+   "cfg": "regress",
+   "result": "no violation; timeout 180s, ~1.75M distinct states (last progress line)",
+   "duration_s": 180.2
+  }
+ ],
+ "artifacts": {
+  "repaired_spec": "out/repaired-spec/base.tla",
+  "probe_test": "out/probes/spec_probe.rs (copied to {old,new}/source/harness/tests/spec_probe.rs)",
+  "tlc_harness": "out/tlc/ (MC.tla, *.cfg, run.sh, per-variant copies, logs/)"
+ },
+ "limitations": [
+  "targeted scenario checks plus bounded BFS from a mid-protocol initial state, not a full campaign",
+  "applied==committed abstraction; no apply variable",
+  "D1 repair is tied to the model's eager-config path (removal only via own leave-joint entry); if the config model is reworked to apply-time config, the trigger must follow (possibly NEEDS_FULL_REMODEL for a per-server applied-config dimension)",
+  "Crash excluded from reachability runs because of P1"
+ ]
+}

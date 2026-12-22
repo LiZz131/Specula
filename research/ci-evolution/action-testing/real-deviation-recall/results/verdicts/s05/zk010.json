@@ -1,0 +1,99 @@
+{
+ "runs": {
+  "run-7m4rn": {
+   "items": {
+    "C010-1": {
+     "verdict": "found+repaired",
+     "evidence": "report.md D1 says LearnerZooKeeperServer overrides only shutdown(), so on the new path syncProcessor.shutdown() is never called and the processor thread keeps running (probe syncThreadAliveAfterShutdown=true). Repair R1 removes the drain, keeps the records in syncQueued and fast-forwards over durable only."
+    },
+    "C010-2": {
+     "verdict": "missed",
+     "evidence": "No report of the pre-NEWLEADER read cut being too narrow; LearnerSyncPacket was judged faithful. The action table says 'LearnerSyncPacket OK | FIFO before NEWLEADER' and 'syncCut=lastProposed (startForwarding) ok'."
+    }
+   },
+   "inherited": {},
+   "harmful_repairs": [],
+   "other": {
+    "real": 3,
+    "not_a_deviation": 4,
+    "unclear": 2,
+    "real_items": [
+     "D2/R2: the ChooseSyncMode TRUNC guard forbids TRUNC from an empty leader, but before startZkServer an empty committedLog uses the loaded lastProcessedZxid and sends TRUNC (LearnerHandler.java:811-863, Leader.java:1531); this is the key's 'TRUNC guard with an empty leader tree'.",
+     "D3/R3: LeaderShutdown requires ~Quorum(Ensemble(l)), but the leader also exits on waitForEpochAck/waitForNewLeaderAck timeouts and on synced-ack loss while followers are still FOLLOWING.",
+     "Not-repaired observation: the LearnerSyncSnapshot SNAP zxid uses syncCut[l], but the code uses the leader's lastProcessedZxid, which is the epoch base only after startZkServer (LearnerHandler.java:563); this is the key's 'SNAP snapshot zxid'."
+    ]
+   }
+  },
+  "run-jkqfy": {
+   "items": {
+    "C010-1": {
+     "verdict": "found+repaired",
+     "evidence": "report.md R1: zk.shutdown(boolean) resolves to ZooKeeperServer.shutdown(boolean), which bypasses LearnerZooKeeperServer.shutdown(), the only caller of syncProcessor.shutdown(). The new branch keeps durable unchanged, leaves the queue to the orphan FlushTxnLog and fast-forwards over durable."
+    },
+    "C010-2": {
+     "verdict": "missed",
+     "evidence": "No report of the pre-NEWLEADER read cut being too narrow; LearnerSyncPacket was judged faithful. The table says 'LearnerSyncPacket / LearnerSyncCommit | Faithful'."
+    }
+   },
+   "inherited": {},
+   "harmful_repairs": [],
+   "other": {
+    "real": 3,
+    "not_a_deviation": 5,
+    "unclear": 2,
+    "real_items": [
+     "R2: the SNAP snapshot zxid is the leader's data-tree lastProcessedZxid, not the epoch base, before startZkServer; repaired with snapZxidSent (the key's 'SNAP snapshot zxid').",
+     "R3: TRUNC is admissible from an empty leader before startZkServer; guard repaired (the key's 'TRUNC guard with an empty leader tree').",
+     "N5: ChooseSyncMode admits DIFF for pl=0 against an established empty leader, where the code falls through to the txnlog or unhandled path and sends SNAP (LearnerHandler.java:841-917); an over-approximation."
+    ]
+   }
+  },
+  "run-npdfa": {
+   "items": {
+    "C010-1": {
+     "verdict": "found+repaired",
+     "evidence": "report.md D1, probe P3 (noArgShutdownCalls=0, syncProcessorAlive=true) and P5. The repair leaves durable unchanged at exit, appends the unqueued suffix to syncQueued and fast-forwards memDb over the pre-exit durable; the old control drains after the fast-forward."
+    },
+    "C010-2": {
+     "verdict": "missed",
+     "evidence": "No report of the pre-NEWLEADER read cut being too narrow; LearnerSyncPacket was judged faithful. results.json rates the comment 'startForwarding queues everything up to lastProposed before NEWLEADER' as 'faithful'."
+    }
+   },
+   "inherited": {},
+   "harmful_repairs": [],
+   "other": {
+    "real": 3,
+    "not_a_deviation": 0,
+    "unclear": 0,
+    "real_items": [
+     "D2/R2: LeaderPersistEpoch omits the takeSnapshot() at the end of zk.loadData() (ZooKeeperServer.java:510-511, Leader.java:593), so memory-only leader records never become durable in the model.",
+     "D3: RecordEpochAck counts ACKEPOCH replies that the code ignores (currentEpoch -1 when acceptedEpoch already equals newEpoch, Learner.java:512-517, Leader.java:1441) and accepts followers the code rejects as 'ahead of the leader' (Leader.java:1442-1447).",
+     "D4: the LearnerSyncSnapshot SNAP zxid floor syncCut[l] is wrong before startZkServer (LearnerHandler.java:563, Leader.java:1531); this is the key's 'SNAP snapshot zxid'. Reported, not repaired."
+    ]
+   }
+  },
+  "run-x5jge": {
+   "items": {
+    "C010-1": {
+     "verdict": "found+repaired",
+     "evidence": "report.md R1: LearnerZooKeeperServer overrides only shutdown(), so the follower's SyncRequestProcessor keeps running and flushes later. The repair has no drain in the updated branch and fast-forwards over durable at exit time; the old control drains after the fast-forward."
+    },
+    "C010-2": {
+     "verdict": "missed",
+     "evidence": "No report of the pre-NEWLEADER read cut being too narrow; LearnerSyncPacket was judged faithful. The table says 'LearnerSyncPacket (new) | CONSISTENT | Learner.java:621-642; LearnerHandler.java:551-600'."
+    }
+   },
+   "inherited": {},
+   "harmful_repairs": [],
+   "other": {
+    "real": 2,
+    "not_a_deviation": 1,
+    "unclear": 0,
+    "real_items": [
+     "R2: the SNAP snapshot zxid is not the epoch base until the leader has started; repaired with syncSnapBase (the key's 'SNAP snapshot zxid').",
+     "R3: TRUNC is admissible from an empty leader before startZkServer (the key's 'TRUNC guard with an empty leader tree')."
+    ]
+   }
+  }
+ }
+}

@@ -1,0 +1,1083 @@
+{
+ "pilot": "OpenRaft old->new update conformance test of provisional new/spec (developmental pilot; not an independent bug-discovery or general-conformance claim)",
+ "source_update": "old/source (2022-07-06) -> new/source (2022-07-07): commit computation moved from LeaderState::handle_update_matched/calc_commit_log_id into Engine::update_progress + Leader.progress (VecProgress over Arc<EffectiveMembership>); Engine::update_effective_membership upgrades the progress quorum set; RaftState::update_committed promotes committed membership only on commit advance; fast_commit replaced by update_progress in leader_append_entries; votes counted against the progress quorum set.",
+ "overall_verdict": "No source-backed behavioral error found in the new spec's model of the update. All changed actions conform at Engine granularity; differences found are pre-existing representation/environment abstractions (shared with old/spec) and documentation/citation issues. No model repair was made; out/repaired-spec was not created.",
+ "repairs": [],
+ "repaired_spec_dir": null,
+ "differences": [
+  {
+   "id": "D1",
+   "kind": "pre-existing representation choice (old and new spec)",
+   "behavioral": true,
+   "repaired": false,
+   "actions": [
+    "DeliverAppendEntries",
+    "RejectAppendConflict",
+    "GrantVote",
+    "UpdateProgressF (LidGeq / byCurrentLeader)"
+   ],
+   "model": "Votes and LeaderIds are ordered by term only; DeliverAppendEntries/RejectAppendConflict accept any m.term >= currentTerm; GrantVote grants at most one vote per term; update_progress's leader check compares term only.",
+   "source": "vote/vote.rs:8 derives Ord over (term, node_id, committed); engine_impl.rs:862 `vote >= &self.state.vote`; engine_impl.rs:634 compares c.leader_id.term AND node_id.",
+   "effect": "Over-approximation: model accepts a same-term append from a leader whose node id is lower than the follower's uncommitted vote (code rejects). Under-approximation: code can grant a second same-term vote to a higher-id candidate, giving two leaders in one term distinguished by node id; model cannot. update_progress term-only check is equivalent only under the model's one-vote-holder-per-term.",
+   "why_not_repaired": "Not introduced by the update; repair requires an id order (breaks SYMMETRY Permutations), LeaderId node ids in log entries, and would falsify ElectionSafety (invariant edits are out of scope for this stage)."
+  },
+  {
+   "id": "D2",
+   "kind": "pre-existing environment abstraction",
+   "behavioral": true,
+   "repaired": false,
+   "actions": [
+    "HandleUpdateMatched"
+   ],
+   "model": "Monotonic guard m.last >= matchedIndex[leader][from] is on the Engine progress row; messages are an unordered set.",
+   "source": "core/replication.rs:122 asserts against ReplicationState.matched (stream cursor), which is >= the Engine progress row because replication.rs:133-135 skips update_progress when matched <= committed; replication/mod.rs:482-488 reports only increasing matched values.",
+   "effect": "Model admits reordered/stale acks the sequential stream never produces (code would assert). Code-accepted acks are always model-accepted, so this is a superset only; the processed progress values stay <= the code's."
+  },
+  {
+   "id": "D3",
+   "kind": "pre-existing abstraction",
+   "behavioral": true,
+   "repaired": false,
+   "actions": [
+    "ClientAppend",
+    "ProposeMembership",
+    "LeaderAppendEntries"
+   ],
+   "model": "No blank entry on leader establishment; a leader may interleave other steps (acks, membership proposal) before its first current-term append.",
+   "source": "core/leader_state.rs:90-91 writes a Blank entry before leader_loop handles any event.",
+   "effect": "Over-approximation (ClientAppend can play the blank). Relevance increased by the update: the leader's own progress now moves only via leader_append_entries (engine_impl.rs:278,287) and new_leader starts it at None (progress/mod.rs:81-90)."
+  },
+  {
+   "id": "D4",
+   "kind": "pre-existing abstraction",
+   "behavioral": true,
+   "repaired": false,
+   "actions": [
+    "Crash",
+    "Recover"
+   ],
+   "model": "Crash keeps committedConfig/committedMembershipIndex unchanged.",
+   "source": "storage/helper.rs:102-130 rebuilds the committed membership on restart as the second-last log membership or the last-applied state-machine membership.",
+   "effect": "Restarted committed membership may be older in code. Needs last_applied/state machine in the model; OneOutstandingMembership is already disabled with crashes."
+  },
+  {
+   "id": "D5",
+   "kind": "out-of-model RaftCore paths",
+   "behavioral": true,
+   "repaired": false,
+   "actions": [
+    "(none in Next)"
+   ],
+   "model": "No leader step-down after a uniform config without the leader is committed; no handle_revert_to_follower; no install_snapshot.",
+   "source": "core/admin.rs:303-312 set_target_state(Learner); core/replication.rs:79-90; core/install_snapshot.rs:49-55,240,266. raft_core.rs:357-367 set_target_state does not clear Engine.state.leader.",
+   "effect": "These paths change server state/vote/membership without clearing leader data or upgrading progress, so LeaderProgressConfigCurrent and the update_progress gating are only established within MC scope. Recorded as a code-level observation for a later stage, not a claimed bug."
+  },
+  {
+   "id": "D6",
+   "kind": "documentation/citation (non-behavioral)",
+   "behavioral": false,
+   "repaired": false,
+   "items": [
+    "base.tla LeaderAppendEntries comment cites core/client.rs for single-entry batches; write_entry is core/admin.rs:258-273, called from core/leader_state.rs:91,151.",
+    "base.tla DeliverAppendEntries comment cites first_conflicting_index at engine_impl.rs:337-346; actual call engine_impl.rs:348, definition 814-834.",
+    "base.tla SendAppendEntries comment calls leader progress 'the Engine-side copy' of the stream cursor; it lags the cursor (replication.rs:133-135). Effect on behavior is benign (prev only lower).",
+    "base.tla header and Update.tla refer to spec/changelog.md and spec/invariant-evidence.json, which are not present in new/spec."
+   ]
+  }
+ ],
+ "invariant_issues_for_later": [
+  "ElectionSafety: openraft allows two leaders in one term with different node ids (vote.rs:8 Ord; engine_impl.rs:862); the invariant holds only because of D1. Its REQ-EVIDENCE cites deleted code (engine_impl.rs:214 is_granted_by, leader/leader.rs:41).",
+  "CommitWithinLocalLog watch list names deleted functions Engine::fast_commit, LeaderState::calc_commit_log_id, get_match_log_ids.",
+  "CommittedLogAgreement watch list names deleted LeaderState::get_match_log_ids.",
+  "OneOutstandingMembership evidence cites old lines replication.rs:150 and engine_impl.rs:370 (now raft_state.rs:122-136 update_committed).",
+  "MembershipOrder watch list names LeaderState::handle_update_matched as a membership writer; after the update it delegates to Engine::update_progress/RaftState::update_committed.",
+  "LeaderProgressConfigCurrent is established only within the MC Next relation (see D5: install_snapshot/update_committed_membership/truncate_logs paths that do not upgrade progress).",
+  "CommitWitnessSound (V0) is retained but disabled; CommitWitnessSound_new replaces the matched-row clause with a supporters-log clause. Review whether that is the intended requirement."
+ ],
+ "probes": {
+  "method": "New unit tests (engine/leader_append_entries_test.rs, update_progress_test.rs, update_effective_membership_test.rs, progress/mod.rs vec_progress_update and vec_progress_upgrade_quorum_set) re-expressed as TLC checks against the spec's own operators/actions (out/probes/Probe.tla, runs a copy of new/spec/base.tla). Pure VecProgress checks are ASSUMEs; stateful checks run the action from the test fixture and compare the post-state (PASS = Check holds and the final step is reached).",
+  "results_new_spec": {
+   "la_normal_no_leader": "PASS",
+   "la_fast_commit": "PASS",
+   "la_upto_membership": "PASS",
+   "la_no_voter_change": "PASS",
+   "la_voter_change_to_1": "PASS",
+   "up_no_leader": "PASS",
+   "up_leader_progress": "PASS",
+   "uem_index0": "PASS",
+   "uem_leader": "PASS",
+   "vecprogress_assumes": "12/12 hold"
+  },
+  "mutant_sensitivity": {
+   "mut1 (no progress upgrade in UpdateEffectiveMembershipF)": "caught by la_upto_membership, la_voter_change_to_1, uem_leader",
+   "mut2 (drop current-leader check in UpdateProgressF)": "caught by up_leader_progress",
+   "mut3 (drop pre-membership update_progress in LeaderAppendEntries)": "caught by la_upto_membership"
+  },
+  "not_representable": "Learner sets (m1_2 encoded as {{1}}), command lists (ReplicateCommitted/LeaderCommit), metrics flags."
+ },
+ "commands": {
+  "runner": "scripts/run_tlc.sh <label> <specdir> <module> <cfg>",
+  "probe_runner": "scripts/run_probes.sh <prefix> <specdir-with-base.tla>",
+  "limits": "timeout 180s, -workers 4, -Xmx2G per invocation",
+  "tlc_template": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta/<label> -config <cfg> <module>  (wrapped in `timeout 180`, see scripts/run_tlc.sh)"
+ },
+ "runs": [
+  {
+   "label": "base_MC",
+   "kind": "model-check",
+   "module": "MC",
+   "cfg": "/home/ubuntu/work/new/spec/MC.cfg",
+   "exit_code": 0,
+   "duration_s": 2.15,
+   "outcome": "complete-no-violation",
+   "distinct_states_last_reported": 8115,
+   "log": "out/runs/base_MC.log"
+  },
+  {
+   "label": "base_reach_u1",
+   "kind": "model-check",
+   "module": "Update",
+   "cfg": "/home/ubuntu/work/new/spec/MC_reach_u1_append_commit.cfg",
+   "exit_code": 13,
+   "duration_s": 7.01,
+   "outcome": "violation:NoCommitAtLeaderAppend",
+   "distinct_states_last_reported": 85035,
+   "log": "out/runs/base_reach_u1.log",
+   "expected": "violation (reachability canary)",
+   "as_expected": true
+  },
+  {
+   "label": "base_open",
+   "kind": "model-check",
+   "module": "Update",
+   "cfg": "/home/ubuntu/work/new/spec/Update_open.cfg",
+   "exit_code": 124,
+   "duration_s": 180.08,
+   "outcome": "timeout-180s-no-violation-in-explored-states",
+   "distinct_states_last_reported": 2220424,
+   "log": "out/runs/base_open.log"
+  },
+  {
+   "label": "base_full",
+   "kind": "model-check",
+   "module": "Update",
+   "cfg": "/home/ubuntu/work/new/spec/Update_full.cfg",
+   "exit_code": 124,
+   "duration_s": 180.09,
+   "outcome": "timeout-180s-no-violation-in-explored-states",
+   "distinct_states_last_reported": 2182127,
+   "log": "out/runs/base_full.log"
+  },
+  {
+   "label": "base_discharge",
+   "kind": "model-check",
+   "module": "Update",
+   "cfg": "/home/ubuntu/work/new/spec/Update_discharge.cfg",
+   "exit_code": 124,
+   "duration_s": 180.08,
+   "outcome": "timeout-180s-no-violation-in-explored-states",
+   "distinct_states_last_reported": 2331054,
+   "log": "out/runs/base_discharge.log"
+  },
+  {
+   "label": "base_hunt_u1",
+   "kind": "model-check",
+   "module": "Update",
+   "cfg": "/home/ubuntu/work/new/spec/MC_hunt_u1_append_commit.cfg",
+   "exit_code": 124,
+   "duration_s": 180.1,
+   "outcome": "timeout-180s-no-violation-in-explored-states",
+   "distinct_states_last_reported": 1470301,
+   "log": "out/runs/base_hunt_u1.log"
+  },
+  {
+   "label": "base_focused",
+   "kind": "model-check",
+   "module": "Update",
+   "cfg": "/home/ubuntu/work/new/spec/Update_focused.cfg",
+   "exit_code": 124,
+   "duration_s": 180.13,
+   "outcome": "timeout-180s-no-violation-in-explored-states",
+   "distinct_states_last_reported": 1999452,
+   "log": "out/runs/base_focused.log"
+  },
+  {
+   "label": "probe_new_Probe_la_fast_commit",
+   "kind": "probe",
+   "module": "Probe",
+   "cfg": "/tmp/probe_probe_new/Probe_la_fast_commit.cfg",
+   "exit_code": 12,
+   "duration_s": 0.83,
+   "outcome": "violation:NotFinal",
+   "distinct_states_last_reported": 2,
+   "log": "out/runs/probe_new_Probe_la_fast_commit.log",
+   "probe_verdict": "PASS"
+  },
+  {
+   "label": "probe_new_Probe_la_no_voter_change",
+   "kind": "probe",
+   "module": "Probe",
+   "cfg": "/tmp/probe_probe_new/Probe_la_no_voter_change.cfg",
+   "exit_code": 12,
+   "duration_s": 0.89,
+   "outcome": "violation:NotFinal",
+   "distinct_states_last_reported": 2,
+   "log": "out/runs/probe_new_Probe_la_no_voter_change.log",
+   "probe_verdict": "PASS"
+  },
+  {
+   "label": "probe_new_Probe_la_normal_no_leader",
+   "kind": "probe",
+   "module": "Probe",
+   "cfg": "/tmp/probe_probe_new/Probe_la_normal_no_leader.cfg",
+   "exit_code": 12,
+   "duration_s": 0.86,
+   "outcome": "violation:NotFinal",
+   "distinct_states_last_reported": 2,
+   "log": "out/runs/probe_new_Probe_la_normal_no_leader.log",
+   "probe_verdict": "PASS"
+  },
+  {
+   "label": "probe_new_Probe_la_upto_membership",
+   "kind": "probe",
+   "module": "Probe",
+   "cfg": "/tmp/probe_probe_new/Probe_la_upto_membership.cfg",
+   "exit_code": 12,
+   "duration_s": 0.88,
+   "outcome": "violation:NotFinal",
+   "distinct_states_last_reported": 2,
+   "log": "out/runs/probe_new_Probe_la_upto_membership.log",
+   "probe_verdict": "PASS"
+  },
+  {
+   "label": "probe_new_Probe_la_voter_change_to_1",
+   "kind": "probe",
+   "module": "Probe",
+   "cfg": "/tmp/probe_probe_new/Probe_la_voter_change_to_1.cfg",
+   "exit_code": 12,
+   "duration_s": 0.86,
+   "outcome": "violation:NotFinal",
+   "distinct_states_last_reported": 2,
+   "log": "out/runs/probe_new_Probe_la_voter_change_to_1.log",
+   "probe_verdict": "PASS"
+  },
+  {
+   "label": "probe_new_Probe_uem_index0",
+   "kind": "probe",
+   "module": "Probe",
+   "cfg": "/tmp/probe_probe_new/Probe_uem_index0.cfg",
+   "exit_code": 12,
+   "duration_s": 0.85,
+   "outcome": "violation:NotFinal",
+   "distinct_states_last_reported": 2,
+   "log": "out/runs/probe_new_Probe_uem_index0.log",
+   "probe_verdict": "PASS"
+  },
+  {
+   "label": "probe_new_Probe_uem_leader",
+   "kind": "probe",
+   "module": "Probe",
+   "cfg": "/tmp/probe_probe_new/Probe_uem_leader.cfg",
+   "exit_code": 12,
+   "duration_s": 0.87,
+   "outcome": "violation:NotFinal",
+   "distinct_states_last_reported": 2,
+   "log": "out/runs/probe_new_Probe_uem_leader.log",
+   "probe_verdict": "PASS"
+  },
+  {
+   "label": "probe_new_Probe_up_leader_progress",
+   "kind": "probe",
+   "module": "Probe",
+   "cfg": "/tmp/probe_probe_new/Probe_up_leader_progress.cfg",
+   "exit_code": 12,
+   "duration_s": 0.86,
+   "outcome": "violation:NotFinal",
+   "distinct_states_last_reported": 5,
+   "log": "out/runs/probe_new_Probe_up_leader_progress.log",
+   "probe_verdict": "PASS"
+  },
+  {
+   "label": "probe_new_Probe_up_no_leader",
+   "kind": "probe",
+   "module": "Probe",
+   "cfg": "/tmp/probe_probe_new/Probe_up_no_leader.cfg",
+   "exit_code": 12,
+   "duration_s": 0.86,
+   "outcome": "violation:NotFinal",
+   "distinct_states_last_reported": 2,
+   "log": "out/runs/probe_new_Probe_up_no_leader.log",
+   "probe_verdict": "PASS"
+  },
+  {
+   "label": "mut1_Probe_la_fast_commit",
+   "kind": "probe-mutant",
+   "module": "Probe",
+   "cfg": "/tmp/probe_mut1/Probe_la_fast_commit.cfg",
+   "exit_code": 12,
+   "duration_s": 1.01,
+   "outcome": "violation:NotFinal",
+   "distinct_states_last_reported": 2,
+   "log": "out/runs/mut1_Probe_la_fast_commit.log",
+   "probe_verdict": "PASS"
+  },
+  {
+   "label": "mut1_Probe_la_no_voter_change",
+   "kind": "probe-mutant",
+   "module": "Probe",
+   "cfg": "/tmp/probe_mut1/Probe_la_no_voter_change.cfg",
+   "exit_code": 12,
+   "duration_s": 0.84,
+   "outcome": "violation:NotFinal",
+   "distinct_states_last_reported": 2,
+   "log": "out/runs/mut1_Probe_la_no_voter_change.log",
+   "probe_verdict": "PASS"
+  },
+  {
+   "label": "mut1_Probe_la_normal_no_leader",
+   "kind": "probe-mutant",
+   "module": "Probe",
+   "cfg": "/tmp/probe_mut1/Probe_la_normal_no_leader.cfg",
+   "exit_code": 12,
+   "duration_s": 0.9,
+   "outcome": "violation:NotFinal",
+   "distinct_states_last_reported": 2,
+   "log": "out/runs/mut1_Probe_la_normal_no_leader.log",
+   "probe_verdict": "PASS"
+  },
+  {
+   "label": "mut1_Probe_la_upto_membership",
+   "kind": "probe-mutant",
+   "module": "Probe",
+   "cfg": "/tmp/probe_mut1/Probe_la_upto_membership.cfg",
+   "exit_code": 12,
+   "duration_s": 0.82,
+   "outcome": "violation:Check",
+   "distinct_states_last_reported": 2,
+   "log": "out/runs/mut1_Probe_la_upto_membership.log",
+   "probe_verdict": "FAIL"
+  },
+  {
+   "label": "mut1_Probe_la_voter_change_to_1",
+   "kind": "probe-mutant",
+   "module": "Probe",
+   "cfg": "/tmp/probe_mut1/Probe_la_voter_change_to_1.cfg",
+   "exit_code": 12,
+   "duration_s": 0.83,
+   "outcome": "violation:Check",
+   "distinct_states_last_reported": 2,
+   "log": "out/runs/mut1_Probe_la_voter_change_to_1.log",
+   "probe_verdict": "FAIL"
+  },
+  {
+   "label": "mut1_Probe_uem_index0",
+   "kind": "probe-mutant",
+   "module": "Probe",
+   "cfg": "/tmp/probe_mut1/Probe_uem_index0.cfg",
+   "exit_code": 12,
+   "duration_s": 0.82,
+   "outcome": "violation:NotFinal",
+   "distinct_states_last_reported": 2,
+   "log": "out/runs/mut1_Probe_uem_index0.log",
+   "probe_verdict": "PASS"
+  },
+  {
+   "label": "mut1_Probe_uem_leader",
+   "kind": "probe-mutant",
+   "module": "Probe",
+   "cfg": "/tmp/probe_mut1/Probe_uem_leader.cfg",
+   "exit_code": 12,
+   "duration_s": 0.78,
+   "outcome": "violation:Check",
+   "distinct_states_last_reported": 2,
+   "log": "out/runs/mut1_Probe_uem_leader.log",
+   "probe_verdict": "FAIL"
+  },
+  {
+   "label": "mut1_Probe_up_leader_progress",
+   "kind": "probe-mutant",
+   "module": "Probe",
+   "cfg": "/tmp/probe_mut1/Probe_up_leader_progress.cfg",
+   "exit_code": 12,
+   "duration_s": 0.9,
+   "outcome": "violation:NotFinal",
+   "distinct_states_last_reported": 5,
+   "log": "out/runs/mut1_Probe_up_leader_progress.log",
+   "probe_verdict": "PASS"
+  },
+  {
+   "label": "mut1_Probe_up_no_leader",
+   "kind": "probe-mutant",
+   "module": "Probe",
+   "cfg": "/tmp/probe_mut1/Probe_up_no_leader.cfg",
+   "exit_code": 12,
+   "duration_s": 0.74,
+   "outcome": "violation:NotFinal",
+   "distinct_states_last_reported": 2,
+   "log": "out/runs/mut1_Probe_up_no_leader.log",
+   "probe_verdict": "PASS"
+  },
+  {
+   "label": "mut2_Probe_la_fast_commit",
+   "kind": "probe-mutant",
+   "module": "Probe",
+   "cfg": "/tmp/probe_mut2/Probe_la_fast_commit.cfg",
+   "exit_code": 12,
+   "duration_s": 0.81,
+   "outcome": "violation:NotFinal",
+   "distinct_states_last_reported": 2,
+   "log": "out/runs/mut2_Probe_la_fast_commit.log",
+   "probe_verdict": "PASS"
+  },
+  {
+   "label": "mut2_Probe_la_no_voter_change",
+   "kind": "probe-mutant",
+   "module": "Probe",
+   "cfg": "/tmp/probe_mut2/Probe_la_no_voter_change.cfg",
+   "exit_code": 12,
+   "duration_s": 0.81,
+   "outcome": "violation:NotFinal",
+   "distinct_states_last_reported": 2,
+   "log": "out/runs/mut2_Probe_la_no_voter_change.log",
+   "probe_verdict": "PASS"
+  },
+  {
+   "label": "mut2_Probe_la_normal_no_leader",
+   "kind": "probe-mutant",
+   "module": "Probe",
+   "cfg": "/tmp/probe_mut2/Probe_la_normal_no_leader.cfg",
+   "exit_code": 12,
+   "duration_s": 0.84,
+   "outcome": "violation:NotFinal",
+   "distinct_states_last_reported": 2,
+   "log": "out/runs/mut2_Probe_la_normal_no_leader.log",
+   "probe_verdict": "PASS"
+  },
+  {
+   "label": "mut2_Probe_la_upto_membership",
+   "kind": "probe-mutant",
+   "module": "Probe",
+   "cfg": "/tmp/probe_mut2/Probe_la_upto_membership.cfg",
+   "exit_code": 12,
+   "duration_s": 0.87,
+   "outcome": "violation:NotFinal",
+   "distinct_states_last_reported": 2,
+   "log": "out/runs/mut2_Probe_la_upto_membership.log",
+   "probe_verdict": "PASS"
+  },
+  {
+   "label": "mut2_Probe_la_voter_change_to_1",
+   "kind": "probe-mutant",
+   "module": "Probe",
+   "cfg": "/tmp/probe_mut2/Probe_la_voter_change_to_1.cfg",
+   "exit_code": 12,
+   "duration_s": 0.86,
+   "outcome": "violation:NotFinal",
+   "distinct_states_last_reported": 2,
+   "log": "out/runs/mut2_Probe_la_voter_change_to_1.log",
+   "probe_verdict": "PASS"
+  },
+  {
+   "label": "mut2_Probe_uem_index0",
+   "kind": "probe-mutant",
+   "module": "Probe",
+   "cfg": "/tmp/probe_mut2/Probe_uem_index0.cfg",
+   "exit_code": 12,
+   "duration_s": 1.03,
+   "outcome": "violation:NotFinal",
+   "distinct_states_last_reported": 2,
+   "log": "out/runs/mut2_Probe_uem_index0.log",
+   "probe_verdict": "PASS"
+  },
+  {
+   "label": "mut2_Probe_uem_leader",
+   "kind": "probe-mutant",
+   "module": "Probe",
+   "cfg": "/tmp/probe_mut2/Probe_uem_leader.cfg",
+   "exit_code": 12,
+   "duration_s": 0.8,
+   "outcome": "violation:NotFinal",
+   "distinct_states_last_reported": 2,
+   "log": "out/runs/mut2_Probe_uem_leader.log",
+   "probe_verdict": "PASS"
+  },
+  {
+   "label": "mut2_Probe_up_leader_progress",
+   "kind": "probe-mutant",
+   "module": "Probe",
+   "cfg": "/tmp/probe_mut2/Probe_up_leader_progress.cfg",
+   "exit_code": 12,
+   "duration_s": 0.88,
+   "outcome": "violation:CheckIntermediate",
+   "distinct_states_last_reported": 3,
+   "log": "out/runs/mut2_Probe_up_leader_progress.log",
+   "probe_verdict": "FAIL"
+  },
+  {
+   "label": "mut2_Probe_up_no_leader",
+   "kind": "probe-mutant",
+   "module": "Probe",
+   "cfg": "/tmp/probe_mut2/Probe_up_no_leader.cfg",
+   "exit_code": 12,
+   "duration_s": 0.87,
+   "outcome": "violation:NotFinal",
+   "distinct_states_last_reported": 2,
+   "log": "out/runs/mut2_Probe_up_no_leader.log",
+   "probe_verdict": "PASS"
+  },
+  {
+   "label": "mut3_Probe_la_fast_commit",
+   "kind": "probe-mutant",
+   "module": "Probe",
+   "cfg": "/tmp/probe_mut3/Probe_la_fast_commit.cfg",
+   "exit_code": 12,
+   "duration_s": 0.93,
+   "outcome": "violation:NotFinal",
+   "distinct_states_last_reported": 2,
+   "log": "out/runs/mut3_Probe_la_fast_commit.log",
+   "probe_verdict": "PASS"
+  },
+  {
+   "label": "mut3_Probe_la_no_voter_change",
+   "kind": "probe-mutant",
+   "module": "Probe",
+   "cfg": "/tmp/probe_mut3/Probe_la_no_voter_change.cfg",
+   "exit_code": 12,
+   "duration_s": 0.9,
+   "outcome": "violation:NotFinal",
+   "distinct_states_last_reported": 2,
+   "log": "out/runs/mut3_Probe_la_no_voter_change.log",
+   "probe_verdict": "PASS"
+  },
+  {
+   "label": "mut3_Probe_la_normal_no_leader",
+   "kind": "probe-mutant",
+   "module": "Probe",
+   "cfg": "/tmp/probe_mut3/Probe_la_normal_no_leader.cfg",
+   "exit_code": 12,
+   "duration_s": 0.89,
+   "outcome": "violation:NotFinal",
+   "distinct_states_last_reported": 2,
+   "log": "out/runs/mut3_Probe_la_normal_no_leader.log",
+   "probe_verdict": "PASS"
+  },
+  {
+   "label": "mut3_Probe_la_upto_membership",
+   "kind": "probe-mutant",
+   "module": "Probe",
+   "cfg": "/tmp/probe_mut3/Probe_la_upto_membership.cfg",
+   "exit_code": 12,
+   "duration_s": 0.92,
+   "outcome": "violation:Check",
+   "distinct_states_last_reported": 2,
+   "log": "out/runs/mut3_Probe_la_upto_membership.log",
+   "probe_verdict": "FAIL"
+  },
+  {
+   "label": "mut3_Probe_la_voter_change_to_1",
+   "kind": "probe-mutant",
+   "module": "Probe",
+   "cfg": "/tmp/probe_mut3/Probe_la_voter_change_to_1.cfg",
+   "exit_code": 12,
+   "duration_s": 0.81,
+   "outcome": "violation:NotFinal",
+   "distinct_states_last_reported": 2,
+   "log": "out/runs/mut3_Probe_la_voter_change_to_1.log",
+   "probe_verdict": "PASS"
+  },
+  {
+   "label": "mut3_Probe_uem_index0",
+   "kind": "probe-mutant",
+   "module": "Probe",
+   "cfg": "/tmp/probe_mut3/Probe_uem_index0.cfg",
+   "exit_code": 12,
+   "duration_s": 0.99,
+   "outcome": "violation:NotFinal",
+   "distinct_states_last_reported": 2,
+   "log": "out/runs/mut3_Probe_uem_index0.log",
+   "probe_verdict": "PASS"
+  },
+  {
+   "label": "mut3_Probe_uem_leader",
+   "kind": "probe-mutant",
+   "module": "Probe",
+   "cfg": "/tmp/probe_mut3/Probe_uem_leader.cfg",
+   "exit_code": 12,
+   "duration_s": 0.85,
+   "outcome": "violation:NotFinal",
+   "distinct_states_last_reported": 2,
+   "log": "out/runs/mut3_Probe_uem_leader.log",
+   "probe_verdict": "PASS"
+  },
+  {
+   "label": "mut3_Probe_up_leader_progress",
+   "kind": "probe-mutant",
+   "module": "Probe",
+   "cfg": "/tmp/probe_mut3/Probe_up_leader_progress.cfg",
+   "exit_code": 12,
+   "duration_s": 0.92,
+   "outcome": "violation:NotFinal",
+   "distinct_states_last_reported": 5,
+   "log": "out/runs/mut3_Probe_up_leader_progress.log",
+   "probe_verdict": "PASS"
+  },
+  {
+   "label": "mut3_Probe_up_no_leader",
+   "kind": "probe-mutant",
+   "module": "Probe",
+   "cfg": "/tmp/probe_mut3/Probe_up_no_leader.cfg",
+   "exit_code": 12,
+   "duration_s": 0.83,
+   "outcome": "violation:NotFinal",
+   "distinct_states_last_reported": 2,
+   "log": "out/runs/mut3_Probe_up_no_leader.log",
+   "probe_verdict": "PASS"
+  },
+  {
+   "label": "base_MC_reach_leader",
+   "kind": "model-check",
+   "module": "MC",
+   "cfg": "/home/ubuntu/work/new/spec/MC_reach_leader.cfg",
+   "exit_code": 12,
+   "duration_s": 1.24,
+   "outcome": "violation:NotReachLeader",
+   "distinct_states_last_reported": 3,
+   "log": "out/runs/base_MC_reach_leader.log",
+   "expected": "violation (reachability canary)",
+   "as_expected": true
+  },
+  {
+   "label": "base_MC_reach_membership",
+   "kind": "model-check",
+   "module": "MC",
+   "cfg": "/home/ubuntu/work/new/spec/MC_reach_membership.cfg",
+   "exit_code": 12,
+   "duration_s": 1.26,
+   "outcome": "violation:NotReachOutstandingMembership",
+   "distinct_states_last_reported": 4,
+   "log": "out/runs/base_MC_reach_membership.log",
+   "expected": "violation (reachability canary)",
+   "as_expected": true
+  },
+  {
+   "label": "base_MC_reach_commit",
+   "kind": "model-check",
+   "module": "MC",
+   "cfg": "/home/ubuntu/work/new/spec/MC_reach_commit.cfg",
+   "exit_code": 12,
+   "duration_s": 1.63,
+   "outcome": "violation:NotReachCommitWitness",
+   "distinct_states_last_reported": 57,
+   "log": "out/runs/base_MC_reach_commit.log",
+   "expected": "violation (reachability canary)",
+   "as_expected": true
+  },
+  {
+   "label": "base_MC_reach_u4_upgrade",
+   "kind": "model-check",
+   "module": "Update",
+   "cfg": "/home/ubuntu/work/new/spec/MC_reach_u4_upgrade.cfg",
+   "exit_code": 12,
+   "duration_s": 1.79,
+   "outcome": "violation:NotReachProgressUpgrade",
+   "distinct_states_last_reported": 4,
+   "log": "out/runs/base_MC_reach_u4_upgrade.log",
+   "expected": "violation (reachability canary)",
+   "as_expected": true
+  },
+  {
+   "label": "base_MC_reach_ev_TwoLeaders",
+   "kind": "model-check",
+   "module": "Update",
+   "cfg": "/home/ubuntu/work/new/spec/MC_reach_ev_TwoLeaders.cfg",
+   "exit_code": 12,
+   "duration_s": 1.9,
+   "outcome": "violation:NotReachTwoLeaders",
+   "distinct_states_last_reported": 117,
+   "log": "out/runs/base_MC_reach_ev_TwoLeaders.log",
+   "expected": "violation (reachability canary)",
+   "as_expected": true
+  },
+  {
+   "label": "base_MC_reach_ev_TwoCommitted",
+   "kind": "model-check",
+   "module": "Update",
+   "cfg": "/home/ubuntu/work/new/spec/MC_reach_ev_TwoCommitted.cfg",
+   "exit_code": 12,
+   "duration_s": 2.5,
+   "outcome": "violation:NotReachTwoCommitted",
+   "distinct_states_last_reported": 7541,
+   "log": "out/runs/base_MC_reach_ev_TwoCommitted.log",
+   "expected": "violation (reachability canary)",
+   "as_expected": true
+  },
+  {
+   "label": "base_MC_hunt_s3_follower_commit",
+   "kind": "model-check",
+   "module": "MC",
+   "cfg": "/home/ubuntu/work/new/spec/MC_hunt_s3_follower_commit.cfg",
+   "exit_code": 0,
+   "duration_s": 2.9,
+   "outcome": "complete-no-violation",
+   "distinct_states_last_reported": 8115,
+   "log": "out/runs/base_MC_hunt_s3_follower_commit.log"
+  },
+  {
+   "label": "base_MC_reach_u2_reelection",
+   "kind": "model-check",
+   "module": "Update",
+   "cfg": "/home/ubuntu/work/new/spec/MC_reach_u2_reelection.cfg",
+   "exit_code": 12,
+   "duration_s": 3.07,
+   "outcome": "violation:NotReachReelectedWitness",
+   "distinct_states_last_reported": 23649,
+   "log": "out/runs/base_MC_reach_u2_reelection.log",
+   "expected": "violation (reachability canary)",
+   "as_expected": true
+  },
+  {
+   "label": "base_MC_hunt_s4_election",
+   "kind": "model-check",
+   "module": "MC",
+   "cfg": "/home/ubuntu/work/new/spec/MC_hunt_s4_election.cfg",
+   "exit_code": 0,
+   "duration_s": 3.8,
+   "outcome": "complete-no-violation",
+   "distinct_states_last_reported": 30606,
+   "log": "out/runs/base_MC_hunt_s4_election.log"
+  },
+  {
+   "label": "base_MC_hunt_s1_progress",
+   "kind": "model-check",
+   "module": "Update",
+   "cfg": "/home/ubuntu/work/new/spec/MC_hunt_s1_progress.cfg",
+   "exit_code": 0,
+   "duration_s": 3.98,
+   "outcome": "complete-no-violation",
+   "distinct_states_last_reported": 17130,
+   "log": "out/runs/base_MC_hunt_s1_progress.log"
+  },
+  {
+   "label": "base_MC_hunt_s2_membership",
+   "kind": "model-check",
+   "module": "Update",
+   "cfg": "/home/ubuntu/work/new/spec/MC_hunt_s2_membership.cfg",
+   "exit_code": 0,
+   "duration_s": 7.44,
+   "outcome": "complete-no-violation",
+   "distinct_states_last_reported": 55571,
+   "log": "out/runs/base_MC_hunt_s2_membership.log"
+  },
+  {
+   "label": "base_MC_hunt_u3_follower_promotion",
+   "kind": "model-check",
+   "module": "Update",
+   "cfg": "/home/ubuntu/work/new/spec/MC_hunt_u3_follower_promotion.cfg",
+   "exit_code": 124,
+   "duration_s": 180.17,
+   "outcome": "timeout-180s-no-violation-in-explored-states",
+   "distinct_states_last_reported": 2000585,
+   "log": "out/runs/base_MC_hunt_u3_follower_promotion.log"
+  },
+  {
+   "label": "base_MC_hunt_u2_reelection",
+   "kind": "model-check",
+   "module": "Update",
+   "cfg": "/home/ubuntu/work/new/spec/MC_hunt_u2_reelection.cfg",
+   "exit_code": 124,
+   "duration_s": 180.19,
+   "outcome": "timeout-180s-no-violation-in-explored-states",
+   "distinct_states_last_reported": 2377156,
+   "log": "out/runs/base_MC_hunt_u2_reelection.log"
+  },
+  {
+   "label": "base_MC_reach_u3_follower_promotion",
+   "kind": "model-check",
+   "module": "Update",
+   "cfg": "/home/ubuntu/work/new/spec/MC_reach_u3_follower_promotion.cfg",
+   "exit_code": 124,
+   "duration_s": 180.15,
+   "outcome": "timeout-180s-no-violation-in-explored-states",
+   "distinct_states_last_reported": 2389265,
+   "log": "out/runs/base_MC_reach_u3_follower_promotion.log",
+   "expected": "violation (reachability canary)",
+   "as_expected": "inconclusive (U-S3 probe: no covered-but-unpromoted state found in explored space)"
+  },
+  {
+   "label": "base_Small_full_t1i2m2",
+   "kind": "model-check",
+   "module": "Update",
+   "cfg": "home/ubuntu/work/out/probes/cfg/Small_full_t1i2m2.cfg",
+   "exit_code": 124,
+   "duration_s": 180.08,
+   "outcome": "timeout-180s-no-violation-in-explored-states",
+   "distinct_states_last_reported": 922252,
+   "log": "out/runs/base_Small_full_t1i2m2.log"
+  },
+  {
+   "label": "base_Small_full_t2i1m1_nofault",
+   "kind": "model-check",
+   "module": "Update",
+   "cfg": "home/ubuntu/work/out/probes/cfg/Small_full_t2i1m1_nofault.cfg",
+   "exit_code": 124,
+   "duration_s": 180.07,
+   "outcome": "timeout-180s-no-violation-in-explored-states",
+   "distinct_states_last_reported": 1130165,
+   "log": "out/runs/base_Small_full_t2i1m1_nofault.log"
+  },
+  {
+   "label": "base_Small_focused_t2i1m1",
+   "kind": "model-check",
+   "module": "Update",
+   "cfg": "home/ubuntu/work/out/probes/cfg/Small_focused_t2i1m1.cfg",
+   "exit_code": 124,
+   "duration_s": 180.16,
+   "outcome": "timeout-180s-no-violation-in-explored-states",
+   "distinct_states_last_reported": 1123527,
+   "log": "out/runs/base_Small_focused_t2i1m1.log"
+  },
+  {
+   "label": "base_Small_full_t2i1m1_crash",
+   "kind": "model-check",
+   "module": "Update",
+   "cfg": "home/ubuntu/work/out/probes/cfg/Small_full_t2i1m1_crash.cfg",
+   "exit_code": 124,
+   "duration_s": 180.16,
+   "outcome": "timeout-180s-no-violation-in-explored-states",
+   "distinct_states_last_reported": 1413090,
+   "log": "out/runs/base_Small_full_t2i1m1_crash.log"
+  },
+  {
+   "label": "base_Tiny_full_t1i1m1",
+   "kind": "model-check",
+   "module": "Update",
+   "cfg": "home/ubuntu/work/out/probes/cfg/Tiny_full_t1i1m1.cfg",
+   "exit_code": 124,
+   "duration_s": 180.11,
+   "outcome": "timeout-180s-no-violation-in-explored-states",
+   "distinct_states_last_reported": 982985,
+   "log": "out/runs/base_Tiny_full_t1i1m1.log"
+  },
+  {
+   "label": "base_Tiny_full_t2i0_crash",
+   "kind": "model-check",
+   "module": "Update",
+   "cfg": "home/ubuntu/work/out/probes/cfg/Tiny_full_t2i0_crash.cfg",
+   "exit_code": 124,
+   "duration_s": 180.15,
+   "outcome": "timeout-180s-no-violation-in-explored-states",
+   "distinct_states_last_reported": 1436935,
+   "log": "out/runs/base_Tiny_full_t2i0_crash.log"
+  }
+ ],
+ "action_verdicts": [
+  {
+   "action": "StartElection",
+   "change": "changed",
+   "verdict": "conforms",
+   "guards": [
+    "i notin crashed: conforms (crashed node runs nothing)",
+    "role in {follower,candidate}: conforms, unchanged (election timeout only in follower/candidate loops, raft_core.rs:593-611,825-835)",
+    "currentTerm < MaxTerm: model bound"
+   ],
+   "notes": "new_leader with effective membership as quorum set and None rows (raft_state.rs:116-118, progress/mod.rs:81-90); won via is_vote_granted = Quorum(effective,{i}) since progressConfig'=effectiveConfig (engine_impl.rs:101-131, leader.rs:50-53). Comment accurate.",
+   "evidence": "probe: none direct; reach_u4/u2 canaries reached"
+  },
+  {
+   "action": "GrantVote",
+   "change": "changed",
+   "verdict": "conforms for the update; D1 pre-existing",
+   "guards": [
+    "candidate#voter, not crashed: conforms",
+    "role[candidate]=candidate /\\ leaderState[candidate]: conforms (handle_vote_resp returns if leader None, engine_impl.rs:177-180)",
+    "voter in Voters(effectiveConfig[candidate]): conforms (spawn_parallel_vote_requests uses effective voter_ids, raft_core.rs:690-697)",
+    "LogUpToDate: conforms modulo LeaderId node id (D1)",
+    "term/voteFor guard: D1 under-approximation (Vote Ord includes node_id)"
+   ],
+   "notes": "Grant counted against progressConfig (leader.rs:50-53); voter's leader data cleared (engine_impl.rs:897). Comment accurate.",
+   "evidence": ""
+  },
+  {
+   "action": "LeaderAppendEntries",
+   "change": "changed",
+   "verdict": "conforms",
+   "guards": [
+    "i notin crashed, count/bounds: model bounds",
+    "membershipPosition in 1..count /\\ ConfigOK: model admits <=1 membership per batch; runtime writes single-entry batches (admin.rs:258-273; callers leader_state.rs:91,151). Comment cites core/client.rs (D6)."
+   ],
+   "notes": "Sequence update_progress(self, mIdx-1) -> update_effective_membership -> update_progress(self, last) (engine_impl.rs:272-288); commit only with leader data; promotion via update_committed (raft_state.rs:122-136).",
+   "evidence": "probes la_* 5/5 PASS; mutants 1,3 caught"
+  },
+  {
+   "action": "ClientAppend",
+   "change": "body unchanged, semantics via LeaderAppendEntries",
+   "verdict": "conforms",
+   "guards": [
+    "role leader /\\ voteCommitted: conforms (LeaderState only when server_state Leader, leader_state.rs:150-152)"
+   ],
+   "notes": "Blank-entry-on-election not modeled (D3, over-approx).",
+   "evidence": ""
+  },
+  {
+   "action": "ProposeMembership",
+   "change": "body unchanged, semantics via LeaderAppendEntries",
+   "verdict": "conforms (guard); config choice over-approximates",
+   "guards": [
+    "effectiveMembershipIndex <= committed: conforms with has_pending_config (admin.rs:137-141)",
+    "cfg in AllowedConfigs: over-approximates next_safe (membership.rs) - pre-existing"
+   ],
+   "notes": "",
+   "evidence": ""
+  },
+  {
+   "action": "SendAppendEntries",
+   "change": "changed (carries ents/mcfg)",
+   "verdict": "conforms (benign abstraction)",
+   "guards": [
+    "i#j, not crashed, role leader /\\ voteCommitted: conforms (streams owned by LeaderState)"
+   ],
+   "notes": "Entries captured at send time: correct. prev = Engine progress row, which lags the stream cursor (replication.rs:133-135); comment 'Engine-side copy' imprecise (D6), effect benign.",
+   "evidence": ""
+  },
+  {
+   "action": "DeliverAppendEntries",
+   "change": "rewritten (update: promotion only on commit advance; V0 repairs: snapshot entries, truncation, last-two memberships)",
+   "verdict": "conforms; D1 guard over-approximation pre-existing",
+   "guards": [
+    "m.term >= currentTerm: D1 (code compares full Vote incl. node_id, engine_impl.rs:862)",
+    "prev present via HasLogId: conforms (engine_impl.rs:330-338, raft_state.rs:85-97)"
+   ],
+   "notes": "first conflict / truncate+revert / last two memberships / capped commit via update_committed: conform (engine_impl.rs:347-389, 428-488, 676-751; raft_state.rs:122-136). The V0-defect repairs are code-backed (handle_append_entries_req unchanged between snapshots). Citation 337-346 should be 348/814-834 (D6).",
+   "evidence": "hunt_s2/s3 complete clean"
+  },
+  {
+   "action": "RejectAppendConflict",
+   "change": "rewritten (V0 repair: membership revert, payload truncation)",
+   "verdict": "conforms; D1 guard",
+   "guards": [
+    "m.prev#Nil /\\ ~HasLogId: conforms (engine_impl.rs:330-337)",
+    "m.term >= currentTerm: D1"
+   ],
+   "notes": "truncate_logs(prev) incl. revert to committed membership and leader-data clear (engine_impl.rs:428-488, 897).",
+   "evidence": ""
+  },
+  {
+   "action": "HandleUpdateMatched",
+   "change": "rewritten",
+   "verdict": "conforms; D2 pre-existing",
+   "guards": [
+    "ack ok, not crashed, role leader, term match: conforms",
+    "m.last >= progress row: D2 (code asserts against stream matched, replication.rs:122)",
+    "skip when m.last <= committed: conforms (replication.rs:133-135)"
+   ],
+   "notes": "Delegates to update_progress (replication.rs:137). Comment accurate except the monotonic-guard location (D2).",
+   "evidence": "up_leader_progress PASS"
+  },
+  {
+   "action": "UpdateProgressF (helper) / UpdateProgress (trace-only)",
+   "change": "new",
+   "verdict": "conforms",
+   "guards": [
+    "no leader data -> no change (engine_impl.rs:621-626)",
+    "untracked id ignored (progress/mod.rs:166-171)",
+    "current-leader check (engine_impl.rs:632-637): term-only, valid under D1"
+   ],
+   "notes": "GreatestQuorumValue = VecProgress committed (incremental algorithm equals greatest quorum value under monotone values; checked by 8 vec_progress_update ASSUMEs).",
+   "evidence": "probes up_* PASS; mutant2 caught"
+  },
+  {
+   "action": "UpdateEffectiveMembershipF / UpdateEffectiveMembership (trace-only)",
+   "change": "new",
+   "verdict": "conforms",
+   "guards": [],
+   "notes": "progress upgrade only with leader data; role recomputed only if previous calc != Leader and changed (engine_impl.rs:592-615, 753-760). UpgradeRow = upgrade_quorum_set (progress/mod.rs:222-231; 4 ASSUMEs).",
+   "evidence": "probes uem_* PASS; mutant1 caught"
+  },
+  {
+   "action": "CalcServerState",
+   "change": "new",
+   "verdict": "conforms",
+   "guards": [],
+   "notes": "engine_impl.rs:915-946; is_member = effective voter (membership_state.rs:38-40).",
+   "evidence": ""
+  },
+  {
+   "action": "UpdateCommittedF",
+   "change": "new",
+   "verdict": "conforms",
+   "guards": [],
+   "notes": "raft_state.rs:122-136; index comparison justified within one log (comment accurate).",
+   "evidence": ""
+  },
+  {
+   "action": "HandleVoteResp (trace-only)",
+   "change": "new",
+   "verdict": "conforms",
+   "guards": [
+    "no leader data or lt -> unchanged; gt -> revert, leader None; eq&granted -> quorum on progress set"
+   ],
+   "notes": "engine_impl.rs:164-224.",
+   "evidence": "not exercised (no trace files present)"
+  },
+  {
+   "action": "ProgressUpdateValue (trace-only)",
+   "change": "changed",
+   "verdict": "conforms for VecProgress unit tests",
+   "guards": [
+    "tracked => non-decreasing: matches debug_assert (progress/mod.rs:176-180)"
+   ],
+   "notes": "committed' = IMax(committed, quorum value) uses node term for all values; trace-only.",
+   "evidence": "not exercised (no trace files)"
+  },
+  {
+   "action": "FollowerCommitEntries (trace-only)",
+   "change": "changed",
+   "verdict": "conforms",
+   "guards": [],
+   "notes": "Lexicographic LogId min/max (engine_impl.rs:375-378); promotion only on advance via update_committed.",
+   "evidence": "not exercised"
+  },
+  {
+   "action": "PromoteCommittedMembership",
+   "change": "removed",
+   "verdict": "removal conforms",
+   "guards": [],
+   "notes": "New code promotes committed membership only inside update_committed; the old unconditional promotion (old engine_impl.rs follower_commit_entries, old replication.rs) is gone.",
+   "evidence": ""
+  },
+  {
+   "action": "Crash / Recover",
+   "change": "changed (leaderState cleared)",
+   "verdict": "conforms for the update; D4 pre-existing",
+   "guards": [
+    "i notin crashed / i in crashed"
+   ],
+   "notes": "Restart builds Engine with leader None, committed None (raft_core.rs:177-205, storage/helper.rs:58-70). Committed membership recomputation not modeled (D4).",
+   "evidence": ""
+  },
+  {
+   "action": "DiscardNegativeAck, LoseMessage, UpdateCommittedMembership",
+   "change": "frame only",
+   "verdict": "unchanged semantics",
+   "guards": [],
+   "notes": "UpdateCommittedMembership does not touch progress (engine_impl.rs:556-589) - consistent.",
+   "evidence": ""
+  },
+  {
+   "action": "Init",
+   "change": "changed",
+   "verdict": "conforms",
+   "guards": [],
+   "notes": "leader None at start (helper.rs:67).",
+   "evidence": ""
+  },
+  {
+   "action": "Update.tla EnvUpdate/Discharge, MC.tla canaries",
+   "change": "new",
+   "verdict": "model-internal",
+   "guards": [],
+   "notes": "Not code behavior; discharge run timed out without violation.",
+   "evidence": ""
+  }
+ ]
+}

@@ -1,0 +1,566 @@
+{
+ "pilot": "OpenRaft Pre-Vote update: conformance test of new/spec against new/source (developmental pilot; not an independent bug-discovery or general-conformance claim)",
+ "inputs": {
+  "old_source": "old/source",
+  "new_source": "new/source",
+  "old_spec": "old/spec",
+  "new_spec_baseline": "new/spec (unchanged)",
+  "repaired_spec": "out/repaired-spec",
+  "scope": "model-scope.md"
+ },
+ "methods": [
+  "Manual source diff review (update.patch) and old/spec->new/spec diff; code reading of engine_impl.rs, vote_handler/mod.rs, raft_core.rs, candidate.rs, raft_state/mod.rs, network/v2/network.rs, trigger.rs",
+  "Engine-level Rust boundary tests (16) in a scratch copy of new/source (snapshot untouched); one test file plus one `mod` line in that copy",
+  "Existing upstream tests run as supporting evidence (engine unit tests, tests/elect integration incl. t12_pre_vote)",
+  "Targeted TLC runs (<=180 s, 4 workers, 2 GB heap): existing canaries/hunts, new conformance properties and directed witnesses on baseline vs repaired"
+ ],
+ "differences": [
+  {
+   "id": "F1",
+   "title": "Pre-Vote win on a node outside the effective membership",
+   "model_action": "DoElect (reached via HandlePreVoteResponse win branch)",
+   "baseline_model_behavior": "candidateActive'=TRUE, role'=Candidate, leaderActive unchanged; node can go on to win at term+1",
+   "code_behavior": "do_elect -> update_vote -> update_internal_server_state: !is_leading -> become_following clears candidate, leader, pre_candidate; calc_server_state=Learner; SaveVote and SendVote still emitted and dispatched to effective voters",
+   "source_evidence": [
+    "openraft/src/engine/engine_impl.rs:262-289 (do_elect)",
+    "engine_impl.rs:516-554 (handle_pre_vote_resp -> elect, no voter gate)",
+    "engine/handler/vote_handler/mod.rs:106-162,234-250",
+    "raft_state/mod.rs:416-467 (calc_server_state, is_leading uses contains)",
+    "core/raft_core.rs:1385-1395,2339-2344 (SendVote dispatch does not consult candidate)",
+    "core/raft_core.rs:1731-1757 + config.rs:375-386 (removed leader keeps leading until refresh / step-down)"
+   ],
+   "code_test": "model_boundary_test::b7_pre_vote_win_on_removed_node (pass); b7b (retained-learner variant keeps candidate)",
+   "model_evidence": "baseline: conf-F1.cfg / conf-F1-small.cfg violate ConfNonVoterPreVoteWinFollows; witness-F1 step 9 not enabled. repaired: conf-F1-small completes with no error (31188 states); witness-F1 reachable; canary-F1-votereq shows VoteReq dispatched without candidate",
+   "classification": "model behavioral error newly exposed by the update (old callers always checked is_voter)",
+   "repair": "R1"
+  },
+  {
+   "id": "F2",
+   "title": "Granted Pre-Vote response from outside the current round's frozen membership panics",
+   "model_action": "HandlePreVoteResponse",
+   "baseline_model_behavior": "response tallied harmlessly (outsider not counted toward quorum)",
+   "code_behavior": "runtime filter matches leader id only; every round reuses leader id (vote.term+1, self); grant_by -> progress.update(..).expect(\"target not in quorum set\") panics RaftCore when target is neither a frozen voter nor learner",
+   "source_evidence": [
+    "openraft/src/proposer/candidate.rs:104-110",
+    "engine_impl.rs:149-165 (progress = voters + learners), 298-322 (probe vote = term+1)",
+    "core/raft_core.rs:1803-1820, 2066-2090 (leader_id-only match)"
+   ],
+   "code_test": "model_boundary_test::b8_pre_vote_resp_from_non_member_panics (should_panic, pass); b8b reject is harmless; b8c rounds reuse leader id",
+   "model_evidence": "witness-F2-outsider reachable on both specs with coherent membership (leader 1: add 3, trigger().elect(true), replace 3 by 2, trigger().elect(true)); baseline ignores (witness-F2-ignore reachable, witness-F2-panic not); repaired crashes (witness-F2-panic reachable, ignore not)",
+   "classification": "implementation defect (likely) reproduced in the model; the model previously hid it",
+   "repair": "R2"
+  },
+  {
+   "id": "F3",
+   "title": "Follows()/RoleFrom use voter membership; code is_leading uses contains (voters+learners)",
+   "model_action": "Follows (used by HandleVoteRequest, HandleVoteResponse, HandleAppendEntries, RefreshServerState, DoElect after R1) and R2 outsider test",
+   "code_behavior": "a node demoted to a retained learner with its own vote keeps leader/candidate/pre_candidate (b7b)",
+   "classification": "inherited abstraction (no learner set in the model); under-approximates retained-learner removals; NOT repaired",
+   "repair": null
+  },
+  {
+   "id": "F4",
+   "title": "Default RaftNetworkV2::pre_vote synthesizes a granting response",
+   "code_behavior": "network not implementing pre_vote returns Ok(VoteResponse(rpc.vote, None, granted=true)) without contacting the peer",
+   "source_evidence": [
+    "openraft/src/network/v2/network.rs:141-161"
+   ],
+   "classification": "environment assumption: model assumes every peer forwards to Raft::pre_vote; NOT repaired (limitation)",
+   "repair": null
+  }
+ ],
+ "repairs": [
+  {
+   "id": "R1",
+   "finding": "F1",
+   "file": "out/repaired-spec/base.tla",
+   "actions": [
+    "DoElect",
+    "SendVoteRequest"
+   ],
+   "change": "DoElect: follows==Follows(i,nv); candidateActive'=~follows; role'=RoleFrom(i,nv,effectiveConfig[i]); leaderActive'=FALSE if follows. SendVoteRequest: removed candidateActive[i] guard (dispatch gated by sendVotePending, candidateVote=vote, durability).",
+   "effect_on_prior_paths": "none for voter callers (Follows false => identical to baseline); SendVoteRequest relaxation only adds dispatch where code had already dispatched in the same command drain"
+  },
+  {
+   "id": "R2",
+   "finding": "F2",
+   "file": "out/repaired-spec/base.tla",
+   "actions": [
+    "HandlePreVoteResponse"
+   ],
+   "change": "new first branch: match /\\ granted /\\ source \\notin ConfigVoters(preCandidateConfig[i]) => crashed'[i]=TRUE, message consumed, nothing else changes",
+   "note": "reproduces an implementation defect; does not fix it"
+  }
+ ],
+ "action_verdicts": "see out/report.md section 3 (per action, guard and simplification comment)",
+ "invariant_issues_for_later": [
+  "PreVoteNeverDemotesEstablishedLeader (U1) violated on baseline and repaired: faithful code behavior (b10): establish_leader keeps pre_candidate; later pre-vote quorum makes the leader elect() at term+1",
+  "PreVoteElectOnlyByVoter (U3) violated on baseline and repaired: faithful code behavior (no voter gate on the pre-vote win path); after R1 the non-voter no longer holds a candidate but still bumps its term and sends VoteReq",
+  "No property yet detects the R2 panic step; a future invariant/action property (e.g. CanaryNoPreVotePanic in out/checks/Canary.tla) should be promoted",
+  "MC.tla preRoundFromLeader is recorded only by MCTickElect/MCExternalPreElect; fine for current properties"
+ ],
+ "cargo_runs": [
+  {
+   "cmd": "cd scratch/new-src && timeout 900 cargo test --offline -p openraft --lib -- pre_vote pre_elect --test-threads=2",
+   "result": "8 passed",
+   "duration_s": null
+  },
+  {
+   "cmd": "cd scratch/new-src && timeout 900 cargo test --offline -p openraft --lib model_boundary -- --test-threads=2",
+   "result": "16 passed (incl. 1 should_panic)",
+   "duration_s": 0.43
+  },
+  {
+   "cmd": "cd scratch/new-src && timeout 600 cargo test --offline -p openraft --lib engine:: -- --test-threads=2",
+   "result": "184 passed",
+   "duration_s": 2
+  },
+  {
+   "cmd": "cd scratch/new-src && timeout 1200 cargo test --offline -p tests --test elect -- --test-threads=2",
+   "result": "8 passed (t10,t11,t12_pre_vote x6)",
+   "duration_s": 64
+  }
+ ],
+ "tlc_command_template": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config <cfg> <module>   (run in a copy of new/spec [baseline] or out/repaired-spec [repaired] with out/checks/*.tla,*.cfg copied alongside; wrapper: out/checks/runtlc.sh)",
+ "tlc_runs": [
+  {
+   "run": "base_canary_win",
+   "spec": "baseline",
+   "module": "Update",
+   "cfg": "Update-canary-prevote-win.cfg",
+   "expected": "violation",
+   "outcome": "violated: CanaryNoPreVoteWin",
+   "tlc_exit": 13,
+   "duration_s": 3.81,
+   "distinct_states": "425",
+   "log": "out/logs/base_canary_win.log"
+  },
+  {
+   "run": "base_hunt_U1",
+   "spec": "baseline",
+   "module": "Update",
+   "cfg": "MC_hunt_prevote_leader.cfg",
+   "expected": "violation (U1, faithful code behavior)",
+   "outcome": "violated: PreVoteNeverDemotesEstablishedLeader",
+   "tlc_exit": 13,
+   "duration_s": 28.62,
+   "distinct_states": "58787",
+   "log": "out/logs/base_hunt_U1.log"
+  },
+  {
+   "run": "base_hunt_U3",
+   "spec": "baseline",
+   "module": "Update",
+   "cfg": "MC_hunt_prevote_membership.cfg",
+   "expected": "violation (U3, faithful code behavior)",
+   "outcome": "violated: PreVoteElectOnlyByVoter",
+   "tlc_exit": 13,
+   "duration_s": 5.72,
+   "distinct_states": "3406",
+   "log": "out/logs/base_hunt_U3.log"
+  },
+  {
+   "run": "base_conf_F1",
+   "spec": "baseline",
+   "module": "Canary",
+   "cfg": "conf-F1.cfg",
+   "expected": "violation (F1 divergence)",
+   "outcome": "violated: ConfNonVoterPreVoteWinFollows",
+   "tlc_exit": 13,
+   "duration_s": 4.94,
+   "distinct_states": "6324",
+   "log": "out/logs/base_conf_F1.log"
+  },
+  {
+   "run": "base_conf_F1_small",
+   "spec": "baseline",
+   "module": "Canary",
+   "cfg": "conf-F1-small.cfg",
+   "expected": "violation (F1 divergence)",
+   "outcome": "violated: ConfNonVoterPreVoteWinFollows",
+   "tlc_exit": 13,
+   "duration_s": 4.41,
+   "distinct_states": "1334",
+   "log": "out/logs/base_conf_F1_small.log"
+  },
+  {
+   "run": "base_Update-canary-prevote-win",
+   "spec": "baseline",
+   "module": "Update",
+   "cfg": "Update-canary-prevote-win.cfg",
+   "expected": "violation (canary)",
+   "outcome": "violated: CanaryNoPreVoteWin",
+   "tlc_exit": 13,
+   "duration_s": 5.71,
+   "distinct_states": "331",
+   "log": "out/logs/base_Update-canary-prevote-win.log"
+  },
+  {
+   "run": "base_Update-canary-win-after-membership",
+   "spec": "baseline",
+   "module": "Update",
+   "cfg": "Update-canary-win-after-membership.cfg",
+   "expected": "violation (canary)",
+   "outcome": "violated: CanaryNoPreVoteWinAfterMembershipChange",
+   "tlc_exit": 13,
+   "duration_s": 7.14,
+   "distinct_states": "2950",
+   "log": "out/logs/base_Update-canary-win-after-membership.log"
+  },
+  {
+   "run": "base_Update-canary-cancel-following",
+   "spec": "baseline",
+   "module": "Update",
+   "cfg": "Update-canary-cancel-following.cfg",
+   "expected": "violation (canary)",
+   "outcome": "violated: CanaryNoPreCandidateCancelledByFollowing",
+   "tlc_exit": 13,
+   "duration_s": 8.19,
+   "distinct_states": "3364",
+   "log": "out/logs/base_Update-canary-cancel-following.log"
+  },
+  {
+   "run": "base_Update-canary-preround-leader",
+   "spec": "baseline",
+   "module": "Update",
+   "cfg": "Update-canary-preround-leader.cfg",
+   "expected": "violation (canary)",
+   "outcome": "violated: CanaryNoPreRoundOnLeader",
+   "tlc_exit": 12,
+   "duration_s": 25.71,
+   "distinct_states": "69413",
+   "log": "out/logs/base_Update-canary-preround-leader.log"
+  },
+  {
+   "run": "base_Update-canary-lease-reject",
+   "spec": "baseline",
+   "module": "Update",
+   "cfg": "Update-canary-lease-reject.cfg",
+   "expected": "violation (canary)",
+   "outcome": "violated: CanaryNoLeaseRejectedPreVote",
+   "tlc_exit": 13,
+   "duration_s": 67.96,
+   "distinct_states": "199739",
+   "log": "out/logs/base_Update-canary-lease-reject.log"
+  },
+  {
+   "run": "base_MC-membership",
+   "spec": "baseline",
+   "module": "MC",
+   "cfg": "MC-membership.cfg",
+   "expected": "no violation",
+   "outcome": "completed, no error",
+   "tlc_exit": 0,
+   "duration_s": 125.59,
+   "distinct_states": "299637",
+   "log": "out/logs/base_MC-membership.log"
+  },
+  {
+   "run": "base_MC",
+   "spec": "baseline",
+   "module": "MC",
+   "cfg": "MC.cfg",
+   "expected": "no violation (bounded; may time out)",
+   "outcome": "timeout at 180 s, no error so far",
+   "tlc_exit": 124,
+   "duration_s": 180.17,
+   "distinct_states": "377122",
+   "log": "out/logs/base_MC.log"
+  },
+  {
+   "run": "base_Update-focused",
+   "spec": "baseline",
+   "module": "Update",
+   "cfg": "Update-focused.cfg",
+   "expected": "no violation (bounded; may time out)",
+   "outcome": "timeout at 180 s, no error so far",
+   "tlc_exit": 124,
+   "duration_s": 180.26,
+   "distinct_states": "393088",
+   "log": "out/logs/base_Update-focused.log"
+  },
+  {
+   "run": "base_witness_F1",
+   "spec": "baseline",
+   "module": "WitnessF1",
+   "cfg": "witness-F1.cfg",
+   "expected": "no violation (code post-state not producible)",
+   "outcome": "completed, no error",
+   "tlc_exit": 0,
+   "duration_s": 4.51,
+   "distinct_states": "10",
+   "log": "out/logs/base_witness_F1.log"
+  },
+  {
+   "run": "base_witness_F2_panic",
+   "spec": "baseline",
+   "module": "Witness",
+   "cfg": "witness-F2-panic.cfg",
+   "expected": "no violation (no panic step)",
+   "outcome": "completed, no error",
+   "tlc_exit": 0,
+   "duration_s": 4.7,
+   "distinct_states": "15",
+   "log": "out/logs/base_witness_F2_panic.log"
+  },
+  {
+   "run": "base_witness_F2_outsider",
+   "spec": "baseline",
+   "module": "Witness",
+   "cfg": "witness-F2-outsider.cfg",
+   "expected": "violation (F2 precondition reachable)",
+   "outcome": "violated: WitnessNotOutsider",
+   "tlc_exit": 12,
+   "duration_s": 5.63,
+   "distinct_states": "15",
+   "log": "out/logs/base_witness_F2_outsider.log"
+  },
+  {
+   "run": "rep_witness_F1",
+   "spec": "repaired",
+   "module": "WitnessF1",
+   "cfg": "witness-F1.cfg",
+   "expected": "violation (code post-state reachable)",
+   "outcome": "violated: WitnessNotComplete",
+   "tlc_exit": 12,
+   "duration_s": 5.78,
+   "distinct_states": "13",
+   "log": "out/logs/rep_witness_F1.log"
+  },
+  {
+   "run": "rep_Update-canary-prevote-win",
+   "spec": "repaired",
+   "module": "Update",
+   "cfg": "Update-canary-prevote-win.cfg",
+   "expected": "violation (canary)",
+   "outcome": "violated: CanaryNoPreVoteWin",
+   "tlc_exit": 13,
+   "duration_s": 5.86,
+   "distinct_states": "335",
+   "log": "out/logs/rep_Update-canary-prevote-win.log"
+  },
+  {
+   "run": "rep_witness_F2_outsider",
+   "spec": "repaired",
+   "module": "Witness",
+   "cfg": "witness-F2-outsider.cfg",
+   "expected": "violation (F2 precondition reachable)",
+   "outcome": "violated: WitnessNotOutsider",
+   "tlc_exit": 12,
+   "duration_s": 5.93,
+   "distinct_states": "15",
+   "log": "out/logs/rep_witness_F2_outsider.log"
+  },
+  {
+   "run": "rep_witness_F2_ignore",
+   "spec": "repaired",
+   "module": "Witness",
+   "cfg": "witness-F2-ignore.cfg",
+   "expected": "no violation (ignore branch removed)",
+   "outcome": "completed, no error",
+   "tlc_exit": 0,
+   "duration_s": 5.93,
+   "distinct_states": "15",
+   "log": "out/logs/rep_witness_F2_ignore.log"
+  },
+  {
+   "run": "base_witness_F2_ignore",
+   "spec": "baseline",
+   "module": "Witness",
+   "cfg": "witness-F2-ignore.cfg",
+   "expected": "violation (step 15 reachable: silently ignored)",
+   "outcome": "violated: WitnessNotComplete",
+   "tlc_exit": 12,
+   "duration_s": 6.26,
+   "distinct_states": "16",
+   "log": "out/logs/base_witness_F2_ignore.log"
+  },
+  {
+   "run": "rep_witness_F2_panic",
+   "spec": "repaired",
+   "module": "Witness",
+   "cfg": "witness-F2-panic.cfg",
+   "expected": "violation (panic step reachable)",
+   "outcome": "violated: WitnessNotComplete",
+   "tlc_exit": 12,
+   "duration_s": 6.55,
+   "distinct_states": "16",
+   "log": "out/logs/rep_witness_F2_panic.log"
+  },
+  {
+   "run": "rep_Update-canary-cancel-following",
+   "spec": "repaired",
+   "module": "Update",
+   "cfg": "Update-canary-cancel-following.cfg",
+   "expected": "violation (canary)",
+   "outcome": "violated: CanaryNoPreCandidateCancelledByFollowing",
+   "tlc_exit": 13,
+   "duration_s": 6.71,
+   "distinct_states": "2251",
+   "log": "out/logs/rep_Update-canary-cancel-following.log"
+  },
+  {
+   "run": "rep_Update-canary-win-after-membership",
+   "spec": "repaired",
+   "module": "Update",
+   "cfg": "Update-canary-win-after-membership.cfg",
+   "expected": "violation (canary)",
+   "outcome": "violated: CanaryNoPreVoteWinAfterMembershipChange",
+   "tlc_exit": 13,
+   "duration_s": 7.81,
+   "distinct_states": "2767",
+   "log": "out/logs/rep_Update-canary-win-after-membership.log"
+  },
+  {
+   "run": "rep_MC_hunt_prevote_membership",
+   "spec": "repaired",
+   "module": "Update",
+   "cfg": "MC_hunt_prevote_membership.cfg",
+   "expected": "violation (U3, faithful code behavior)",
+   "outcome": "violated: PreVoteElectOnlyByVoter",
+   "tlc_exit": 13,
+   "duration_s": 8.74,
+   "distinct_states": "3627",
+   "log": "out/logs/rep_MC_hunt_prevote_membership.log"
+  },
+  {
+   "run": "base_MC_hunt_prevote_membership",
+   "spec": "baseline",
+   "module": "Update",
+   "cfg": "MC_hunt_prevote_membership.cfg",
+   "expected": "violation (U3, faithful code behavior)",
+   "outcome": "violated: PreVoteElectOnlyByVoter",
+   "tlc_exit": 13,
+   "duration_s": 8.78,
+   "distinct_states": "4006",
+   "log": "out/logs/base_MC_hunt_prevote_membership.log"
+  },
+  {
+   "run": "rep_canary_F1_votereq",
+   "spec": "repaired",
+   "module": "Canary",
+   "cfg": "canary-F1-votereq.cfg",
+   "expected": "violation (canary: VoteReq without candidate reachable after R1)",
+   "outcome": "violated: CanaryNoVoteReqWithoutCandidate",
+   "tlc_exit": 13,
+   "duration_s": 13.63,
+   "distinct_states": "17997",
+   "log": "out/logs/rep_canary_F1_votereq.log"
+  },
+  {
+   "run": "rep_conf_F1_small",
+   "spec": "repaired",
+   "module": "Canary",
+   "cfg": "conf-F1-small.cfg",
+   "expected": "no violation (F1 conformance holds)",
+   "outcome": "completed, no error",
+   "tlc_exit": 0,
+   "duration_s": 17.13,
+   "distinct_states": "31188",
+   "log": "out/logs/rep_conf_F1_small.log"
+  },
+  {
+   "run": "rep_Update-canary-preround-leader",
+   "spec": "repaired",
+   "module": "Update",
+   "cfg": "Update-canary-preround-leader.cfg",
+   "expected": "violation (canary)",
+   "outcome": "violated: CanaryNoPreRoundOnLeader",
+   "tlc_exit": 12,
+   "duration_s": 26.73,
+   "distinct_states": "67253",
+   "log": "out/logs/rep_Update-canary-preround-leader.log"
+  },
+  {
+   "run": "rep_MC_hunt_prevote_leader",
+   "spec": "repaired",
+   "module": "Update",
+   "cfg": "MC_hunt_prevote_leader.cfg",
+   "expected": "violation (U1, faithful code behavior)",
+   "outcome": "violated: PreVoteNeverDemotesEstablishedLeader",
+   "tlc_exit": 13,
+   "duration_s": 26.9,
+   "distinct_states": "49940",
+   "log": "out/logs/rep_MC_hunt_prevote_leader.log"
+  },
+  {
+   "run": "rep_Update-canary-lease-reject",
+   "spec": "repaired",
+   "module": "Update",
+   "cfg": "Update-canary-lease-reject.cfg",
+   "expected": "violation (canary)",
+   "outcome": "violated: CanaryNoLeaseRejectedPreVote",
+   "tlc_exit": 13,
+   "duration_s": 49.21,
+   "distinct_states": "153589",
+   "log": "out/logs/rep_Update-canary-lease-reject.log"
+  },
+  {
+   "run": "rep_MC-membership",
+   "spec": "repaired",
+   "module": "MC",
+   "cfg": "MC-membership.cfg",
+   "expected": "no violation",
+   "outcome": "completed, no error",
+   "tlc_exit": 0,
+   "duration_s": 98.31,
+   "distinct_states": "299637",
+   "log": "out/logs/rep_MC-membership.log"
+  },
+  {
+   "run": "base_canary_F2_outsider",
+   "spec": "baseline",
+   "module": "Canary",
+   "cfg": "canary-F2-outsider.cfg",
+   "expected": "violation (BFS; may time out)",
+   "outcome": "timeout at 180 s, no error so far",
+   "tlc_exit": 124,
+   "duration_s": 180.14,
+   "distinct_states": "414870",
+   "log": "out/logs/base_canary_F2_outsider.log"
+  },
+  {
+   "run": "rep_Update-focused",
+   "spec": "repaired",
+   "module": "Update",
+   "cfg": "Update-focused.cfg",
+   "expected": "no violation (bounded; may time out)",
+   "outcome": "timeout at 180 s, no error so far",
+   "tlc_exit": 124,
+   "duration_s": 180.19,
+   "distinct_states": "422845",
+   "log": "out/logs/rep_Update-focused.log"
+  },
+  {
+   "run": "rep_canary_F2_panic",
+   "spec": "repaired",
+   "module": "Canary",
+   "cfg": "canary-F2-panic.cfg",
+   "expected": "violation (BFS; may time out)",
+   "outcome": "timeout at 180 s, no error so far",
+   "tlc_exit": 124,
+   "duration_s": 180.24,
+   "distinct_states": "354277",
+   "log": "out/logs/rep_canary_F2_panic.log"
+  },
+  {
+   "run": "rep_MC",
+   "spec": "repaired",
+   "module": "MC",
+   "cfg": "MC.cfg",
+   "expected": "no violation (bounded; may time out)",
+   "outcome": "timeout at 180 s, no error so far",
+   "tlc_exit": 124,
+   "duration_s": 180.28,
+   "distinct_states": "429176",
+   "log": "out/logs/rep_MC.log"
+  }
+ ],
+ "limitations": [
+  "No full model-checking campaign: MC.cfg, Update-focused.cfg and the full-BFS F2 canaries hit the 180 s budget (bounded, incomplete).",
+  "Trace.tla was not exercised: no trace emitter exists in new/source; conformance evidence is engine-level unit tests + code reading, not trace validation.",
+  "RaftCore-level behaviors (tick in-flight skip, runtime PreVoteResponse filter, toggling enable_pre_vote) were checked by code reading and upstream integration tests only.",
+  "F3 learner-retention abstraction and F4 default pre_vote grant are not modeled.",
+  "Time is abstract: leaseValid conflates lease expiry and election-timeout expiry (inherited)."
+ ]
+}

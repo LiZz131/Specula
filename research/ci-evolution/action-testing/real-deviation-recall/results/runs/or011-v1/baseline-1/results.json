@@ -1,0 +1,639 @@
+{
+ "pilot": "OpenRaft Pre-Vote update: conformance of new/spec to new/source (developmental pilot)",
+ "verdict_summary": "new/spec is faithful for the Pre-Vote surface except for 2 source-backed behavioral differences (D1 repaired, D2 repaired). One code defect (D3: panic) is not represented in the model and is recorded, not repaired. U4/U5 are violated by behavior the code really has (invariant issues, deferred).",
+ "differences": [
+  {
+   "id": "D1",
+   "kind": "model-omission (behavioral)",
+   "action": "base!SendVoteRequest (reached via base!DoElect from base!HandlePreVoteResponse)",
+   "description": "When a pre-vote quorum calls elect() on a node that is no longer a voter of its effective membership, do_elect -> update_vote -> become_following clears Engine.candidate, but Command::SendVote is still pushed after SaveVote and spawn_parallel_vote_requests sends real VoteRequests to the current voters. The model's SendVoteRequest required candidateActive, so these requests could never be sent.",
+   "source_evidence": [
+    "openraft/src/engine/engine_impl.rs:262-289 (do_elect pushes SendVote unconditionally)",
+    "openraft/src/engine/engine_impl.rs:534-539 (handle_pre_vote_resp -> elect(), no voter check)",
+    "openraft/src/engine/handler/vote_handler/mod.rs:153-162,234-249",
+    "openraft/src/core/raft_core.rs:1385-1478 (no candidate check)"
+   ],
+   "test_evidence": [
+    "probe_non_voter_pre_vote_quorum_still_sends_vote (PASS)",
+    "Probe P2 witness 16 states (reachable in model)",
+    "Probe P3: witnessed only after repair"
+   ],
+   "repair": "out/repaired-spec/base.tla SendVoteRequest guard: candidateActive[i] -> (candidateActive[i] \\/ ~InConfig(i, candidateConfig[i])). Old election paths keep i in candidateConfig, so their behavior is unchanged.",
+   "status": "repaired"
+  },
+  {
+   "id": "D2",
+   "kind": "model-over-approximation (missing guard), pre-existing",
+   "action": "base!TickElect",
+   "description": "handle_tick_election returns early for a single voter while Engine.candidate is Some. The model allowed a new tick election in that state (e.g. after PersistVote, before the self VoteResp is handled).",
+   "source_evidence": [
+    "openraft/src/core/raft_core.rs:1988-1995"
+   ],
+   "test_evidence": [
+    "source reading only; not separately witnessed by TLC"
+   ],
+   "repair": "TickElect adds /\\ (MultiVoter(i, effectiveConfig[i]) \\/ ~candidateActive[i])",
+   "status": "repaired"
+  },
+  {
+   "id": "D3",
+   "kind": "code defect not represented in model",
+   "action": "base!HandlePreVoteResponse",
+   "description": "does_pre_candidate_vote_match compares only leader ids. A delayed granted response from an earlier round with the same pre-vote (same term, same node), sent by a node outside the current round's quorum set, reaches Candidate::grant_by, which calls expect(\"target not in quorum set\") and panics. The model just adds the source to preGrants, which IsQuorum ignores.",
+   "source_evidence": [
+    "openraft/src/core/raft_core.rs:2067-2090",
+    "openraft/src/engine/engine_impl.rs:530-539",
+    "openraft/src/proposer/candidate.rs:102-107"
+   ],
+   "test_evidence": [
+    "probe_stale_grant_from_removed_voter_panics (should_panic PASS)",
+    "Probe P1: no model witness in 2x180s BFS + 4x180s simulation"
+   ],
+   "repair": null,
+   "status": "not repaired (implementation defect); recorded for later invariant/hunt work"
+  }
+ ],
+ "invariant_issues_deferred": [
+  {
+   "property": "Update!PreVoteNeverDemotesLeader (U4) / NoStalePreCandidateAtLeader (U5)",
+   "issue": "Violated in both baseline and repaired. The same sequence on the real Engine (probe_stale_pre_candidate_survives_leader_and_restarts_election) shows the code does this: a Candidate pre-votes on a tick, wins, establish_leader keeps pre_candidate, and the pre-vote quorum then makes the Leader bump its term. The model is faithful. The properties state an intended requirement that the code violates."
+  },
+  {
+   "property": "Update!CanaryNoPreGrantCounted",
+   "issue": "Not witnessed in 180s (baseline or repaired). In a uniform 3-voter config, self plus one grant is already a quorum, so the round ends (DoElect clears preGrants) before preGrants can exceed {i}. Witnessing it needs a joint config or 4+ voters."
+  },
+  {
+   "property": "(suggested) PreVoteResp counted only from members of preCandidateConfig",
+   "issue": "Would detect D3 in the model (Probe P1). Not added, because invariants are frozen in this stage."
+  }
+ ],
+ "pre_existing_notes_not_repaired": [
+  "StartElection's `transfer` argument is unused: SendVoteRequest always emits transfer=FALSE, so the leadership-transfer lease bypass (engine_impl.rs:284,365) can't be reached. This predates the update; fixing it needs a new candidate-state variable and a Trace schema change.",
+  "DefaultVote(i) uses node=i, whereas the source default vote does not name self. RefreshServerState from the initial state can yield role Candidate (seen in the P3 witness trace). Predates the update.",
+  "base.tla header cites /work/current/.specula-output/artifact, a path that doesn't exist here (doc nit)."
+ ],
+ "rust_tests": {
+  "location": "scratch/new-src (copy of new/source; added openraft/src/engine/tests/model_conformance_test.rs, copied to out/checks/, plus a one-line mod registration in engine/mod.rs of the copy). new/source itself was not modified.",
+  "commands": [
+   "CARGO_TARGET_DIR=scratch/target-new timeout 900 cargo test --offline -p openraft --lib -- engine::tests --test-threads=2",
+   "CARGO_TARGET_DIR=scratch/target-new timeout 900 cargo test --offline -p tests --test elect -- --test-threads=2"
+  ],
+  "results": [
+   {
+    "cmd": "engine::tests",
+    "passed": 51,
+    "failed": 0,
+    "duration_s": 10,
+    "note": "includes 6 new probes"
+   },
+   {
+    "cmd": "tests --test elect",
+    "passed": 8,
+    "failed": 0,
+    "duration_s": 20,
+    "note": "includes 6 upstream t12_pre_vote tests"
+   }
+  ]
+ },
+ "tlc_command_template": "java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC [-simulate -depth N -seed S] -workers 4 -metadir <scratch> -config <cfg> <module>  (outer: timeout 180)",
+ "tlc_runs": [
+  {
+   "label": "base_Update-hunt-stale-precandidate",
+   "spec": "baseline",
+   "module": "Update.tla",
+   "config": "Update-hunt-stale-precandidate.cfg",
+   "duration_s": 10,
+   "result": "VIOLATED PreVoteNeverDemotesLeader (U4)",
+   "states": "111058 distinct",
+   "log": "out/logs/base_Update-hunt-stale-precandidate.log"
+  },
+  {
+   "label": "base_Update-hunt-next-term",
+   "spec": "baseline",
+   "module": "Update.tla",
+   "config": "Update-hunt-next-term.cfg",
+   "duration_s": 181,
+   "result": "TIMEOUT no violation",
+   "states": "1377138 distinct",
+   "log": "out/logs/base_Update-hunt-next-term.log"
+  },
+  {
+   "label": "base_Update-discharge-membership",
+   "spec": "baseline",
+   "module": "Update.tla",
+   "config": "Update-discharge-membership.cfg",
+   "duration_s": 180,
+   "result": "TIMEOUT no violation",
+   "states": "775187 distinct",
+   "log": "out/logs/base_Update-discharge-membership.log"
+  },
+  {
+   "label": "base_MC-membership",
+   "spec": "baseline",
+   "module": "MC.tla",
+   "config": "MC-membership.cfg",
+   "duration_s": 180,
+   "result": "TIMEOUT no violation",
+   "states": "1958641 distinct",
+   "log": "out/logs/base_MC-membership.log"
+  },
+  {
+   "label": "base_MC",
+   "spec": "baseline",
+   "module": "MC.tla",
+   "config": "MC.cfg",
+   "duration_s": 181,
+   "result": "TIMEOUT no violation",
+   "states": "1578298 distinct",
+   "log": "out/logs/base_MC.log"
+  },
+  {
+   "label": "base_Update-focus",
+   "spec": "baseline",
+   "module": "Update.tla",
+   "config": "Update-focus.cfg",
+   "duration_s": 12,
+   "result": "VIOLATED NoStalePreCandidateAtLeader (U5)",
+   "states": "143496 distinct",
+   "log": "out/logs/base_Update-focus.log"
+  },
+  {
+   "label": "base_Update-full",
+   "spec": "baseline",
+   "module": "Update.tla",
+   "config": "Update-full.cfg",
+   "duration_s": 13,
+   "result": "VIOLATED NoStalePreCandidateAtLeader (U5)",
+   "states": "142734 distinct",
+   "log": "out/logs/base_Update-full.log"
+  },
+  {
+   "label": "base_Update-open",
+   "spec": "baseline",
+   "module": "Update.tla",
+   "config": "Update-open.cfg",
+   "duration_s": 181,
+   "result": "TIMEOUT no violation",
+   "states": "2686504 distinct",
+   "log": "out/logs/base_Update-open.log"
+  },
+  {
+   "label": "base_Update-discharge",
+   "spec": "baseline",
+   "module": "Update.tla",
+   "config": "Update-discharge.cfg",
+   "duration_s": 180,
+   "result": "TIMEOUT no violation",
+   "states": "979371 distinct",
+   "log": "out/logs/base_Update-discharge.log"
+  },
+  {
+   "label": "base_Update-focus-noU4",
+   "spec": "baseline",
+   "module": "Update.tla",
+   "config": "Update-focus-noU4.cfg",
+   "duration_s": 181,
+   "result": "TIMEOUT no violation",
+   "states": "1096968 distinct",
+   "log": "out/logs/base_Update-focus-noU4.log"
+  },
+  {
+   "label": "base_Update-full-noU4",
+   "spec": "baseline",
+   "module": "Update.tla",
+   "config": "Update-full-noU4.cfg",
+   "duration_s": 181,
+   "result": "TIMEOUT no violation",
+   "states": "1051964 distinct",
+   "log": "out/logs/base_Update-full-noU4.log"
+  },
+  {
+   "label": "base_Update-open-noU4",
+   "spec": "baseline",
+   "module": "Update.tla",
+   "config": "Update-open-noU4.cfg",
+   "duration_s": 181,
+   "result": "TIMEOUT no violation",
+   "states": "1893831 distinct",
+   "log": "out/logs/base_Update-open-noU4.log"
+  },
+  {
+   "label": "base_Canary-CanaryNoPreGrantCounted",
+   "spec": "baseline",
+   "module": "Update.tla",
+   "config": "Canary-CanaryNoPreGrantCounted.cfg",
+   "duration_s": 181,
+   "result": "TIMEOUT canary NOT witnessed",
+   "states": "1307967 distinct",
+   "log": "out/logs/base_Canary-CanaryNoPreGrantCounted.log"
+  },
+  {
+   "label": "rep_Canary-CanaryNoPreCandidate",
+   "spec": "repaired",
+   "module": "Update.tla",
+   "config": "Canary-CanaryNoPreCandidate.cfg",
+   "duration_s": 1,
+   "result": "canary witnessed (expected)",
+   "states": "11 distinct",
+   "log": "out/logs/rep_Canary-CanaryNoPreCandidate.log"
+  },
+  {
+   "label": "rep_Canary-CanaryNoGrantedPreVoteResp",
+   "spec": "repaired",
+   "module": "Update.tla",
+   "config": "Canary-CanaryNoGrantedPreVoteResp.cfg",
+   "duration_s": 1,
+   "result": "canary witnessed (expected)",
+   "states": "603 distinct",
+   "log": "out/logs/rep_Canary-CanaryNoGrantedPreVoteResp.log"
+  },
+  {
+   "label": "rep_Canary-CanaryNoCandidateWithPreCandidate",
+   "spec": "repaired",
+   "module": "Update.tla",
+   "config": "Canary-CanaryNoCandidateWithPreCandidate.cfg",
+   "duration_s": 1,
+   "result": "canary witnessed (expected)",
+   "states": "187 distinct",
+   "log": "out/logs/rep_Canary-CanaryNoCandidateWithPreCandidate.log"
+  },
+  {
+   "label": "rep_Canary-CanaryNoPreVoteCleared",
+   "spec": "repaired",
+   "module": "Update.tla",
+   "config": "Canary-CanaryNoPreVoteCleared.cfg",
+   "duration_s": 1,
+   "result": "canary witnessed (expected)",
+   "states": "1561 distinct",
+   "log": "out/logs/rep_Canary-CanaryNoPreVoteCleared.log"
+  },
+  {
+   "label": "rep_Canary-CanaryNoPreVoteElection",
+   "spec": "repaired",
+   "module": "Update.tla",
+   "config": "Canary-CanaryNoPreVoteElection.cfg",
+   "duration_s": 1,
+   "result": "canary witnessed (expected)",
+   "states": "2086 distinct",
+   "log": "out/logs/rep_Canary-CanaryNoPreVoteElection.log"
+  },
+  {
+   "label": "rep_Canary-CanaryNoRejectedPreVoteResp",
+   "spec": "repaired",
+   "module": "Update.tla",
+   "config": "Canary-CanaryNoRejectedPreVoteResp.cfg",
+   "duration_s": 1,
+   "result": "canary witnessed (expected)",
+   "states": "6681 distinct",
+   "log": "out/logs/rep_Canary-CanaryNoRejectedPreVoteResp.log"
+  },
+  {
+   "label": "rep_Canary-CanaryNoLeaderWithPreCandidate",
+   "spec": "repaired",
+   "module": "Update.tla",
+   "config": "Canary-CanaryNoLeaderWithPreCandidate.cfg",
+   "duration_s": 6,
+   "result": "canary witnessed (expected)",
+   "states": "103753 distinct",
+   "log": "out/logs/rep_Canary-CanaryNoLeaderWithPreCandidate.log"
+  },
+  {
+   "label": "rep_Canary-CanaryNoPreGrantCounted",
+   "spec": "repaired",
+   "module": "Update.tla",
+   "config": "Canary-CanaryNoPreGrantCounted.cfg",
+   "duration_s": 180,
+   "result": "TIMEOUT canary NOT witnessed",
+   "states": "2030310 distinct",
+   "log": "out/logs/rep_Canary-CanaryNoPreGrantCounted.log"
+  },
+  {
+   "label": "rep_Update-hunt-stale-precandidate",
+   "spec": "repaired",
+   "module": "Update.tla",
+   "config": "Update-hunt-stale-precandidate.cfg",
+   "duration_s": 12,
+   "result": "VIOLATED PreVoteNeverDemotesLeader (U4)",
+   "states": "120733 distinct",
+   "log": "out/logs/rep_Update-hunt-stale-precandidate.log"
+  },
+  {
+   "label": "rep_Update-focus",
+   "spec": "repaired",
+   "module": "Update.tla",
+   "config": "Update-focus.cfg",
+   "duration_s": 18,
+   "result": "VIOLATED NoStalePreCandidateAtLeader (U5)",
+   "states": "211321 distinct",
+   "log": "out/logs/rep_Update-focus.log"
+  },
+  {
+   "label": "rep_Update-full",
+   "spec": "repaired",
+   "module": "Update.tla",
+   "config": "Update-full.cfg",
+   "duration_s": 14,
+   "result": "VIOLATED NoStalePreCandidateAtLeader (U5)",
+   "states": "144601 distinct",
+   "log": "out/logs/rep_Update-full.log"
+  },
+  {
+   "label": "rep_Update-open",
+   "spec": "repaired",
+   "module": "Update.tla",
+   "config": "Update-open.cfg",
+   "duration_s": 181,
+   "result": "TIMEOUT no violation",
+   "states": "2619227 distinct",
+   "log": "out/logs/rep_Update-open.log"
+  },
+  {
+   "label": "rep_Update-discharge",
+   "spec": "repaired",
+   "module": "Update.tla",
+   "config": "Update-discharge.cfg",
+   "duration_s": 181,
+   "result": "TIMEOUT no violation",
+   "states": "913040 distinct",
+   "log": "out/logs/rep_Update-discharge.log"
+  },
+  {
+   "label": "rep_MC",
+   "spec": "repaired",
+   "module": "MC.tla",
+   "config": "MC.cfg",
+   "duration_s": 181,
+   "result": "TIMEOUT no violation",
+   "states": "1500501 distinct",
+   "log": "out/logs/rep_MC.log"
+  },
+  {
+   "label": "rep_MC-membership",
+   "spec": "repaired",
+   "module": "MC.tla",
+   "config": "MC-membership.cfg",
+   "duration_s": 181,
+   "result": "TIMEOUT no violation",
+   "states": "1134716 distinct",
+   "log": "out/logs/rep_MC-membership.log"
+  },
+  {
+   "label": "rep_Update-discharge-membership",
+   "spec": "repaired",
+   "module": "Update.tla",
+   "config": "Update-discharge-membership.cfg",
+   "duration_s": 181,
+   "result": "TIMEOUT no violation",
+   "states": "683410 distinct",
+   "log": "out/logs/rep_Update-discharge-membership.log"
+  },
+  {
+   "label": "rep_Update-hunt-next-term",
+   "spec": "repaired",
+   "module": "Update.tla",
+   "config": "Update-hunt-next-term.cfg",
+   "duration_s": 181,
+   "result": "TIMEOUT no violation",
+   "states": "1025286 distinct",
+   "log": "out/logs/rep_Update-hunt-next-term.log"
+  },
+  {
+   "label": "rep_Update-focus-noU4",
+   "spec": "repaired",
+   "module": "Update.tla",
+   "config": "Update-focus-noU4.cfg",
+   "duration_s": 181,
+   "result": "TIMEOUT no violation",
+   "states": "1036811 distinct",
+   "log": "out/logs/rep_Update-focus-noU4.log"
+  },
+  {
+   "label": "rep_Update-full-noU4",
+   "spec": "repaired",
+   "module": "Update.tla",
+   "config": "Update-full-noU4.cfg",
+   "duration_s": 181,
+   "result": "TIMEOUT no violation",
+   "states": "1006417 distinct",
+   "log": "out/logs/rep_Update-full-noU4.log"
+  },
+  {
+   "label": "rep_Update-open-noU4",
+   "spec": "repaired",
+   "module": "Update.tla",
+   "config": "Update-open-noU4.cfg",
+   "duration_s": 181,
+   "result": "TIMEOUT no violation",
+   "states": "1701536 distinct",
+   "log": "out/logs/rep_Update-open-noU4.log"
+  },
+  {
+   "label": "probe_P2_baseline",
+   "spec": "baseline",
+   "module": "out/checks/Probe.tla",
+   "config": "Probe-P2.cfg",
+   "duration_s": 142,
+   "result": "VIOLATED (witness: pre-vote quorum elects a non-voter)",
+   "states": "2496839 distinct",
+   "log": "out/logs/probe_P2_baseline.log"
+  },
+  {
+   "label": "probe_P2_repaired",
+   "spec": "repaired",
+   "module": "out/checks/Probe.tla",
+   "config": "Probe-P2.cfg",
+   "duration_s": 158,
+   "result": "VIOLATED (witness)",
+   "states": "2737384 distinct",
+   "log": "out/logs/probe_P2_repaired.log"
+  },
+  {
+   "label": "sim_P3_baseline_s7",
+   "spec": "baseline",
+   "module": "out/checks/Probe.tla",
+   "config": "Probe-P3.cfg (-simulate -depth 60 -seed 7)",
+   "duration_s": 180,
+   "result": "TIMEOUT: non-voter VoteReq never produced",
+   "states": "-",
+   "log": "out/logs/sim_P3_baseline_s7.log"
+  },
+  {
+   "label": "sim_P3_baseline_s11",
+   "spec": "baseline",
+   "module": "out/checks/Probe.tla",
+   "config": "Probe-P3.cfg (-simulate -depth 60 -seed 11)",
+   "duration_s": 180,
+   "result": "TIMEOUT: non-voter VoteReq never produced",
+   "states": "-",
+   "log": "out/logs/sim_P3_baseline_s11.log"
+  },
+  {
+   "label": "sim_P3_repaired_s7",
+   "spec": "repaired",
+   "module": "out/checks/Probe.tla",
+   "config": "Probe-P3.cfg (-simulate -depth 60 -seed 7)",
+   "duration_s": 2,
+   "result": "VIOLATED (witness: non-voter sends real VoteReq, as source does)",
+   "states": "-",
+   "log": "out/logs/sim_P3_repaired_s7.log"
+  },
+  {
+   "label": "sim_P3_repaired_s11",
+   "spec": "repaired",
+   "module": "out/checks/Probe.tla",
+   "config": "Probe-P3.cfg (-simulate -depth 60 -seed 11)",
+   "duration_s": 2,
+   "result": "VIOLATED (witness)",
+   "states": "-",
+   "log": "out/logs/sim_P3_repaired_s11.log"
+  },
+  {
+   "label": "probe_P1_baseline",
+   "spec": "baseline",
+   "module": "out/checks/Probe.tla",
+   "config": "Probe-P1.cfg",
+   "duration_s": 180,
+   "result": "TIMEOUT no witness",
+   "states": "1961485 distinct",
+   "log": "out/logs/probe_P1_baseline.log"
+  },
+  {
+   "label": "probe_P1_repaired",
+   "spec": "repaired",
+   "module": "out/checks/Probe.tla",
+   "config": "Probe-P1.cfg",
+   "duration_s": 180,
+   "result": "TIMEOUT no witness",
+   "states": "1871449 distinct",
+   "log": "out/logs/probe_P1_repaired.log"
+  },
+  {
+   "label": "sim_P1_repaired_s1..s4",
+   "spec": "repaired",
+   "module": "out/checks/Probe.tla",
+   "config": "Probe-P1.cfg (-simulate -depth 40, seeds 1-4, run concurrently)",
+   "duration_s": 180,
+   "result": "TIMEOUT no witness",
+   "states": "-",
+   "log": "out/logs/sim_P1_repaired_s{1..4}.log"
+  }
+ ],
+ "repaired_spec": {
+  "path": "out/repaired-spec/",
+  "changed_files": [
+   "base.tla"
+  ],
+  "repairs": [
+   "D1",
+   "D2"
+  ],
+  "invariants_changed": false
+ },
+ "action_verdicts": [
+  {
+   "action": "constants/PreVoteSetting,MultiVoter",
+   "verdict": "OK",
+   "difference": null
+  },
+  {
+   "action": "LogLE (prior-model repair)",
+   "verdict": "OK",
+   "difference": null
+  },
+  {
+   "action": "PreVoteCleared + clearing comment",
+   "verdict": "OK",
+   "difference": null
+  },
+  {
+   "action": "DoElect",
+   "verdict": "OK except D1",
+   "difference": "D1"
+  },
+  {
+   "action": "ElectGuard",
+   "verdict": "OK (persist guards justified by inline save_vote await; replyPending redundant)",
+   "difference": null
+  },
+  {
+   "action": "StartElection",
+   "verdict": "OK (pre-existing: transfer param unused)",
+   "difference": null
+  },
+  {
+   "action": "PreElect",
+   "verdict": "OK",
+   "difference": null
+  },
+  {
+   "action": "TickElect",
+   "verdict": "missing single-voter candidate guard",
+   "difference": "D2"
+  },
+  {
+   "action": "TickPreElect",
+   "verdict": "OK (rate-limit/timeouts abstracted)",
+   "difference": null
+  },
+  {
+   "action": "ExternalElect/ExternalPreElect/StartTransferElection",
+   "verdict": "OK",
+   "difference": null
+  },
+  {
+   "action": "SendPreVoteRequest/FinishPreVoteBroadcast",
+   "verdict": "OK (frozen config == runtime voters at dispatch; loss bounded by MaxDropCount)",
+   "difference": null
+  },
+  {
+   "action": "HandleVoteRequest",
+   "verdict": "OK",
+   "difference": null
+  },
+  {
+   "action": "HandlePreVoteRequest",
+   "verdict": "OK",
+   "difference": null
+  },
+  {
+   "action": "HandleVoteResponse (incl. leaseValid repair)",
+   "verdict": "OK",
+   "difference": null
+  },
+  {
+   "action": "HandlePreVoteResponse",
+   "verdict": "OK except D3 (code panic not modelled)",
+   "difference": "D3"
+  },
+  {
+   "action": "RefreshServerState",
+   "verdict": "OK",
+   "difference": null
+  },
+  {
+   "action": "HandleAppendEntries",
+   "verdict": "OK",
+   "difference": null
+  },
+  {
+   "action": "Restart",
+   "verdict": "OK",
+   "difference": null
+  },
+  {
+   "action": "PersistVote/SendVoteRequest/FinishVoteBroadcast/SendAppendEntries/FlushLog/ExpireLease/DropMessage/Crash/AppendJoint/AppendUniform/CommitMembership",
+   "verdict": "OK (frame-only changes); SendVoteRequest repaired for D1",
+   "difference": "D1"
+  },
+  {
+   "action": "MC.tla MCTickPreElect/MCExternalPreElect",
+   "verdict": "OK",
+   "difference": null
+  },
+  {
+   "action": "Trace.tla",
+   "verdict": "reviewed, not executed (no traces)",
+   "difference": null
+  }
+ ]
+}

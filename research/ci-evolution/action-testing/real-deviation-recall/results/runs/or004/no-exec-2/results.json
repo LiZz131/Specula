@@ -1,0 +1,818 @@
+{
+ "task": "OpenRaft old->new update conformance pilot (TransferLeader + Leased::lease_enabled)",
+ "source_diff_files": [
+  "openraft/src/core/raft_core.rs",
+  "openraft/src/core/raft_msg/mod.rs",
+  "openraft/src/raft/mod.rs",
+  "openraft/src/utime.rs",
+  "openraft/src/metrics/raft_metrics.rs (doc only)",
+  "openraft/src/metrics/wait.rs (format only)",
+  "tests/tests/client_api/*"
+ ],
+ "overall_verdict": "new spec faithful to new/source for all changed actions except one trace-only guard (D1, repaired); several declared abstractions/limitations recorded",
+ "differences": [
+  {
+   "id": "D1",
+   "kind": "source-backed behavioral error in model (under-approximation)",
+   "action": "base!RejectVoteRequest",
+   "file": "out/repaired-spec/base.tla",
+   "model_before": "lease rejection only if voteCommitted[n] /\\ leaseEnabled[n]",
+   "model_after": "lease rejection admitted if voteCommitted[n]",
+   "source_evidence": [
+    "openraft/src/engine/engine_impl.rs:305-315 (reject if committed and !is_expired(now,0))",
+    "openraft/src/utime.rs:142-147 (is_expired: now > last_update + lease + timeout, strict)",
+    "openraft/src/utime.rs:133-138 (disable_lease sets lease=0 but keeps last_update)",
+    "openraft/src/utime.rs:150-161 (touch updates last_update even when disabled)"
+   ],
+   "impact": "Trace validation only (action not in MCNext); MC state counts unchanged (small_MC 179,740 distinct in both).",
+   "evidence_runs": [
+    "exp_D1_new (holds)",
+    "exp_D1_repaired (witness)",
+    "trace_new_t4_disabled_lease_reject (fails)",
+    "trace_rep_t4_disabled_lease_reject (matches)"
+   ],
+   "repaired": true
+  }
+ ],
+ "action_verdicts": [
+  {
+   "action": "base!TransferLeader (new)",
+   "verdict": "faithful",
+   "source_evidence": "core/raft_core.rs:1190-1202; core/raft_msg/mod.rs:98-107; utime.rs:133-138",
+   "notes": "Guards: up[n] (RaftCore alive); to \\in Server (type bound, API accepts any NodeId); vote equality on (term,node,committed) = Vote PartialEq (vote/vote.rs, leader_id_adv.rs); to=n branch lastSeenTerm<MaxTerm is a model bound only. Non-target branch: disable_lease only, vote/role untouched. Target branch: disable_lease then elect(); elect's Leased::update re-enables lease (utime.rs:126-131) so leaseEnabled'=TRUE. Comment 'WITHOUT is_voter / not-Leader / enable_elect guards' verified against raft_core.rs:1207-1213,1441-1488."
+  },
+  {
+   "action": "base!TransferLeaderIgnored (new)",
+   "verdict": "faithful",
+   "source_evidence": "core/raft_core.rs:1194",
+   "notes": "Vote mismatch -> no state change (stutter except observation-only `commands`)."
+  },
+  {
+   "action": "base!ElectCore (new, factored from StartElection)",
+   "verdict": "faithful",
+   "source_evidence": "engine/engine_impl.rs:221-249,122-140; vote_handler/mod.rs:96-171,174-182,234-244; raft_state/mod.rs:332-383; proposer/candidate.rs:56-75",
+   "notes": "term=last_seen.term+1; vote uncommitted; update_last_seen; Leased::update (lease enabled); candidate snapshot of effective quorum set; contained -> is_leading keeps candidate and KEEPS an existing leader object (code keeps self.leader; faithful, see LeaderVoteNotSuperseded); not contained -> become_following clears leader/candidate, role Learner (calc_server_state); SendVote is still pushed and targets effective voters (raft_core.rs:1049-1062). Simplification 'targets computed when RaftCore executes it immediately' is approximately true: run_engine_commands may postpone commands (raft_core.rs:857-889), so membership could in principle differ at execution (edge, not repaired)."
+  },
+  {
+   "action": "base!StartElection",
+   "verdict": "faithful (pre-existing abstraction)",
+   "source_evidence": "core/raft_core.rs:1207-1213 (ExternalCommand::Elect: is_voter only), 1441-1488 (tick: not Leader, is_voter, enable_elect, timeout)",
+   "notes": "Guard IsVoter = union of both callers; tick timing abstracted; MaxTerm bound."
+  },
+  {
+   "action": "base!PersistVote",
+   "verdict": "faithful",
+   "source_evidence": "core/raft_core.rs:1669-1681",
+   "notes": "SaveVote always enqueues a self VoteResponse; only a non-committed self vote can pass does_vote_match (raft_core.rs:1522-1548), so setting selfRespPending only for that case is exact up to collapse of multiple pending saves into one flag."
+  },
+  {
+   "action": "base!SendVoteRequests",
+   "verdict": "faithful",
+   "source_evidence": "core/raft_core.rs:1710-1712,1049-1100",
+   "notes": "Requires vote saved first (SaveVote executes before SendVote in the command queue); payload from elect()."
+  },
+  {
+   "action": "base!ReceiveVoteRequest",
+   "verdict": "faithful (time abstracted)",
+   "source_evidence": "engine/engine_impl.rs:292-343; vote_handler/mod.rs:96-171",
+   "notes": "Guards: cand#n (spawn skips self), ~c (VoteRequest vote from Vote::new is uncommitted), LogId freshness >= (Option<LogId> order), VoteLE. Lease check admitted nondeterministically (time abstract). Strictly greater -> update/SaveVote/lease re-enabled; equal -> touch keeps lease state. last_seen updated monotonically. Always become_following (vote is not mine)."
+  },
+  {
+   "action": "base!RejectVoteRequest (new)",
+   "verdict": "REPAIRED (D1)",
+   "source_evidence": "engine/engine_impl.rs:305-315; utime.rs:142-147 (strict >), 150-161 (touch refreshes last_update while disabled)",
+   "notes": "Guard `voteCommitted /\\ leaseEnabled` wrongly excluded lease rejection for a disabled lease; code rejects whenever now <= last_update (+0). Repaired to `voteCommitted`. Only used by Trace.tla (not in MCNext); no change to MC state spaces (small_MC identical counts)."
+  },
+  {
+   "action": "base!ReceiveVoteResponse",
+   "verdict": "faithful",
+   "source_evidence": "engine/engine_impl.rs:345-402,642-669; proposer/candidate.rs:62-75,90-96; progress/mod.rs:216-230,320-331; proposer/leader.rs:110-125",
+   "notes": "Non-voter target -> progress.update Err -> expect panic (Candidate::new passes [] learners to VecProgress). Win: establish_leader, Leader::new progress resets peers (match -1) and self = candidate last_log_id. Panic branch modeled as permanent stop (see limitations)."
+  },
+  {
+   "action": "base!ReceiveVoteResponseOther (new)",
+   "verdict": "over-approximate (not repaired)",
+   "source_evidence": "core/raft_core.rs:1243-1258 (does_vote_match gate), engine_impl.rs:357-380",
+   "notes": "Code only reaches update_last_seen after does_vote_match(sender_vote) passes, i.e. a candidate (or, for committed self responses, a leader) with that sender vote exists; the action has no sender_vote and admits lastSeen raises with no candidate. Trace-only; instrumentation boundary unknown, so recorded for later."
+  },
+  {
+   "action": "base!DropSelfVoteResponse (new)",
+   "verdict": "faithful",
+   "source_evidence": "core/raft_core.rs:1258-1260,1522-1548",
+   "notes": ""
+  },
+  {
+   "action": "base!LeaderAppend",
+   "verdict": "faithful for changed part (frame/observation)",
+   "source_evidence": "engine/handler/leader_handler; raft_core.rs:765-770",
+   "notes": "Pre-existing guard voteCommitted[n] blocks writes by a leader object whose state vote was superseded by its own elect(); in debug builds leader_handler debug_assert panics first; release builds would proceed (pre-existing, recorded as limitation)."
+  },
+  {
+   "action": "base!ReceiveAppend (new, generalizes ReceiveAppendDirect)",
+   "verdict": "faithful with declared abstraction",
+   "source_evidence": "engine/engine_impl.rs:408-462; following_handler/mod.rs:114-157,219-243; vote_handler/mod.rs:125-171",
+   "notes": "Vote check via update_vote; greater -> update+SaveVote+lease enabled; equal -> touch keeps disabled lease (utime.rs:150-161). Last membership in suffix becomes effective; role recomputed. Conflict truncation not modeled (declared)."
+  },
+  {
+   "action": "base!ReceiveAppendDirect",
+   "verdict": "faithful (trace boundary wrapper)",
+   "source_evidence": "same as ReceiveAppend",
+   "notes": ""
+  },
+  {
+   "action": "base!FlushLog",
+   "verdict": "faithful (fix)",
+   "source_evidence": "core/raft_core.rs:1646-1668; storage/v2.rs",
+   "notes": "Durable log = submitted prefix rather than whole in-memory log."
+  },
+  {
+   "action": "base!SubmitLog/SendAppendSuccess/DropStaleResponse/SaveCommit/ApplyCommitted",
+   "verdict": "unchanged behavior (frame only)",
+   "source_evidence": "n/a",
+   "notes": "Only UNCHANGED lists extended with new variables."
+  },
+  {
+   "action": "base!AcknowledgeReplication",
+   "verdict": "unchanged behavior (frame only); MC adds holding/flush linkage",
+   "source_evidence": "replication_handler/mod.rs:186-248",
+   "notes": ""
+  },
+  {
+   "action": "base!Crash",
+   "verdict": "faithful",
+   "source_evidence": "n/a",
+   "notes": "Clears volatile network/self-response state; leaseEnabled reset at Restart."
+  },
+  {
+   "action": "base!Restart",
+   "verdict": "faithful",
+   "source_evidence": "storage/helper.rs:145-160 (Leased::new -> enabled); engine_impl.rs:145-174; raft_state/mod.rs:369-383",
+   "notes": "R4 containment for is_leader verified. ~panicked guard is a modeling choice (see limitations)."
+  },
+  {
+   "action": "base!RestartFromRecovered",
+   "verdict": "faithful",
+   "source_evidence": "engine_impl.rs:145-174; raft_state/mod.rs:369-383",
+   "notes": "Voters -> Contains matches is_leader."
+  },
+  {
+   "action": "MC!MCTransfer",
+   "verdict": "faithful under documented-use scoping",
+   "source_evidence": "raft/mod.rs:645-703; raft_core.rs:1190-1202",
+   "notes": "Restricts `from` to the receiver's own COMMITTED vote; the API does not validate `from`. Experiment E2 (uncommitted from) found no safety violation at TransferLimit=1 (351,631 states, complete). Timing of the target's metrics wait is subsumed by nondeterministic delivery (timeout path always sends)."
+  },
+  {
+   "action": "MC!MCVoteRequest/MCVoteResponse/MCFollowerAppend/MCAck/MCDropSelfResp",
+   "verdict": "faithful (network linkage)",
+   "source_evidence": "raft_core.rs:1049-1123,1669-1681",
+   "notes": "Remote grant requires peer's durable vote >= granted vote (Respond waits IOFlushed). MaxIndex guard on winning grant is a model bound. Rejection responses (ReceiveVoteResponseOther) are not in MCNext (pre-existing omission)."
+  },
+  {
+   "action": "Trace!TraceTransferLeader/TraceVoteRequest/TraceVoteResponse/TraceVoteResponsePanic/ValidatePostState",
+   "verdict": "structurally sound",
+   "source_evidence": "",
+   "notes": "No real traces available; synthetic code-derived traces t1-t4 and negative control n1 exercised."
+  }
+ ],
+ "observations_not_repaired": [
+  {
+   "id": "O1",
+   "action": "base!ReceiveVoteResponseOther",
+   "issue": "missing does_vote_match gate; over-approximate; trace-only",
+   "repaired": false
+  },
+  {
+   "id": "O2",
+   "issue": "leaseEnabled is behaviorally inert in MC: its only reader is RejectVoteRequest, which is a no-op and not in MCNext; the update's purpose (allowing prompt election after transfer) is a timing/liveness effect not checked",
+   "repaired": false
+  },
+  {
+   "id": "O3",
+   "issue": "MCTransfer scopes `from` to committed votes; API does not validate (E2 explored uncommitted from at TransferLimit=1, no violation)",
+   "repaired": false
+  },
+  {
+   "id": "O4",
+   "issue": "SendVote targets fixed at elect time; commands may be postponed (raft_core.rs:857-889)",
+   "repaired": false
+  },
+  {
+   "id": "O5",
+   "issue": "leader object with superseded uncommitted self vote (self-transfer, also pre-existing ExternalCommand::Elect): debug builds panic at engine_impl.rs:765-770; release builds keep replicating with old committed vote; model blocks LeaderAppend/MCFollowerAppend in that state",
+   "repaired": false
+  },
+  {
+   "id": "O6",
+   "issue": "panic modeled as permanent (Restart requires ~panicked); an application could recreate Raft from storage",
+   "repaired": false
+  },
+  {
+   "id": "O7",
+   "issue": "MC_hunt_transfer_*.cfg name Update-only properties but are MC_ configs; they fail with 'not defined' under MC and must be run with the Update module",
+   "repaired": false
+  },
+  {
+   "id": "O8",
+   "issue": "follower conflict truncation not modeled (declared)",
+   "repaired": false
+  }
+ ],
+ "implementation_behaviors_reproduced": [
+  {
+   "id": "B1",
+   "desc": "transfer_leader to a learner (contained non-voter): elect() keeps candidate (is_leading), self VoteResponse -> Candidate::grant_by expect('target not in quorum set') panic",
+   "evidence": "engine_impl.rs:223-249; raft_state/mod.rs:367-369; candidate.rs:56-75,90-96; raft_core.rs:1669-1681",
+   "model_property": "NoCorePanic, ElectOnlyByVoter violated (faithful reproduction, not repaired)"
+  },
+  {
+   "id": "B2",
+   "desc": "transfer_leader to a node absent from membership: elect() falls back to following but SendVote still sent to voters",
+   "evidence": "vote_handler/mod.rs:174-182,234-244; engine_impl.rs:243-248",
+   "model_property": "CanaryAbsentElect witness"
+  },
+  {
+   "id": "B3",
+   "desc": "transfer_leader to the current leader: leader object survives with an uncommitted newer state vote (debug_assert in leader_handler); pre-existing via ExternalCommand::Elect",
+   "evidence": "vote_handler/mod.rs:174-182; engine_impl.rs:765-770; raft_core.rs:967",
+   "model_property": "LeaderVoteNotSuperseded violated in full and preexisting configs"
+  }
+ ],
+ "invariant_issues_for_later": [
+  {
+   "id": "I1",
+   "prop": "ElectOnlyByVoter, NoCorePanic",
+   "note": "oracles encode documented contract; violated by implementation (B1); keep separated, not weakened"
+  },
+  {
+   "id": "I2",
+   "prop": "LeaderVoteNotSuperseded",
+   "note": "violated without transfers (Update_preexisting cfg): not update-specific"
+  },
+  {
+   "id": "I3",
+   "prop": "LeaseReenabledOnVoteChange, DisabledLeaseOnlyByTransfer",
+   "note": "check model bookkeeping of leaseEnabled; given O2 they cannot detect lease-timing defects"
+  },
+  {
+   "id": "I4",
+   "prop": "TypeOK",
+   "note": "voteReqs/voteGrants record fields only partially typed"
+  },
+  {
+   "id": "I5",
+   "prop": "DisabledLeaseOnlyByTransfer comment",
+   "note": "states non-target branch 'never changes the vote' - correct; but lease can also be disabled-then-re-enabled in one target step, invisible to the property"
+  }
+ ],
+ "tlc_limits": {
+  "per_run_timeout_s": 180,
+  "workers": 4,
+  "heap": "2G"
+ },
+ "tlc_runs": [
+  {
+   "label": "exp_D1_new",
+   "spec_dir": "out/experiments/d1_new",
+   "rc": 0,
+   "seconds": 3.4,
+   "result": "complete:no_error",
+   "distinct_states": "1498",
+   "command": "cd /home/ubuntu/work/out/experiments/d1_new && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/tlc-meta/exp_D1_new -config D1Check.cfg D1Check"
+  },
+  {
+   "label": "exp_D1_repaired",
+   "spec_dir": "out/experiments/d1_repaired",
+   "rc": 12,
+   "seconds": 2.8,
+   "result": "violated:LeaseOnlyRejectImpossible",
+   "distinct_states": "82",
+   "command": "cd /home/ubuntu/work/out/experiments/d1_repaired && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/tlc-meta/exp_D1_repaired -config D1Check.cfg D1Check"
+  },
+  {
+   "label": "exp_E2_anyFrom",
+   "spec_dir": "out/experiments/e2",
+   "rc": 124,
+   "seconds": 180.2,
+   "result": "timeout_180s:no_error_so_far",
+   "distinct_states": "682130",
+   "command": "cd /home/ubuntu/work/out/experiments/e2 && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/tlc-meta/exp_E2_anyFrom -config E2_safety.cfg E2"
+  },
+  {
+   "label": "exp_E2_anyFrom_T1",
+   "spec_dir": "out/experiments/e2",
+   "rc": 0,
+   "seconds": 82.7,
+   "result": "complete:no_error",
+   "distinct_states": "351631",
+   "command": "cd /home/ubuntu/work/out/experiments/e2 && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/tlc-meta/exp_E2_anyFrom_T1 -config E2_safety_T1.cfg E2"
+  },
+  {
+   "label": "exp_E2_committedFrom",
+   "spec_dir": "out/experiments/e2",
+   "rc": 0,
+   "seconds": 177.7,
+   "result": "complete:no_error",
+   "distinct_states": "898332",
+   "command": "cd /home/ubuntu/work/out/experiments/e2 && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/tlc-meta/exp_E2_committedFrom -config E2_safety_committedOnly.cfg E2"
+  },
+  {
+   "label": "exp_E2_committedFrom_T1",
+   "spec_dir": "out/experiments/e2",
+   "rc": 0,
+   "seconds": 36.6,
+   "result": "complete:no_error",
+   "distinct_states": "135520",
+   "command": "cd /home/ubuntu/work/out/experiments/e2 && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/tlc-meta/exp_E2_committedFrom_T1 -config E2_safety_committedOnly_T1.cfg E2"
+  },
+  {
+   "label": "new_MC",
+   "spec_dir": "new/spec",
+   "rc": 124,
+   "seconds": 180.4,
+   "result": "timeout_180s:no_error_so_far",
+   "distinct_states": "833337",
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/new_MC -config MC.cfg MC",
+   "note": "early run: TLC scratch metadir was /tmp/tlcmeta (deleted afterwards) and TTrace files were written into the spec dir (deleted); results unaffected"
+  },
+  {
+   "label": "new_canary_AbsentElect",
+   "spec_dir": "new/spec",
+   "rc": 124,
+   "seconds": 180.3,
+   "result": "timeout_180s:no_error_so_far",
+   "distinct_states": "1136575",
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/new_canary_AbsentElect -config Update_canary_AbsentElect.cfg Update",
+   "note": "early run: TLC scratch metadir was /tmp/tlcmeta (deleted afterwards) and TTrace files were written into the spec dir (deleted); results unaffected"
+  },
+  {
+   "label": "new_canary_AbsentElect_witness",
+   "spec_dir": "new/spec",
+   "rc": 12,
+   "seconds": 66.8,
+   "result": "violated:CanaryAbsentElect",
+   "distinct_states": "409373",
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/new_canary_AbsentElect_witness -config Update_canary_AbsentElect_witness.cfg Update",
+   "note": "early run: TLC scratch metadir was /tmp/tlcmeta (deleted afterwards) and TTrace files were written into the spec dir (deleted); results unaffected"
+  },
+  {
+   "label": "new_canary_CommitAfterTransfer",
+   "spec_dir": "new/spec",
+   "rc": 124,
+   "seconds": 180.3,
+   "result": "timeout_180s:no_error_so_far",
+   "distinct_states": "899220",
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/new_canary_CommitAfterTransfer -config Update_canary_CommitAfterTransfer.cfg Update",
+   "note": "early run: TLC scratch metadir was /tmp/tlcmeta (deleted afterwards) and TTrace files were written into the spec dir (deleted); results unaffected"
+  },
+  {
+   "label": "new_canary_CommitAfterTransfer_witness",
+   "spec_dir": "new/spec",
+   "rc": 12,
+   "seconds": 6.0,
+   "result": "violated:CanaryCommitAfterTransfer",
+   "distinct_states": "14102",
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/new_canary_CommitAfterTransfer_witness -config Update_canary_CommitAfterTransfer_witness.cfg Update",
+   "note": "early run: TLC scratch metadir was /tmp/tlcmeta (deleted afterwards) and TTrace files were written into the spec dir (deleted); results unaffected"
+  },
+  {
+   "label": "new_canary_LeaseDisabled",
+   "spec_dir": "new/spec",
+   "rc": 12,
+   "seconds": 3.3,
+   "result": "violated:CanaryLeaseDisabled",
+   "distinct_states": "100",
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/new_canary_LeaseDisabled -config Update_canary_LeaseDisabled.cfg Update",
+   "note": "early run: TLC scratch metadir was /tmp/tlcmeta (deleted afterwards) and TTrace files were written into the spec dir (deleted); results unaffected"
+  },
+  {
+   "label": "new_canary_NonVoterCandidate",
+   "spec_dir": "new/spec",
+   "rc": 12,
+   "seconds": 2.9,
+   "result": "violated:CanaryNonVoterCandidate",
+   "distinct_states": "385",
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/new_canary_NonVoterCandidate -config Update_canary_NonVoterCandidate.cfg Update",
+   "note": "early run: TLC scratch metadir was /tmp/tlcmeta (deleted afterwards) and TTrace files were written into the spec dir (deleted); results unaffected"
+  },
+  {
+   "label": "new_canary_OldLeaderDeposed",
+   "spec_dir": "new/spec",
+   "rc": 12,
+   "seconds": 5.7,
+   "result": "violated:CanaryOldLeaderDeposed",
+   "distinct_states": "13296",
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/new_canary_OldLeaderDeposed -config Update_canary_OldLeaderDeposed.cfg Update",
+   "note": "early run: TLC scratch metadir was /tmp/tlcmeta (deleted afterwards) and TTrace files were written into the spec dir (deleted); results unaffected"
+  },
+  {
+   "label": "new_canary_OmittedApply",
+   "spec_dir": "new/spec",
+   "rc": 12,
+   "seconds": 37.8,
+   "result": "violated:CanaryOmittedApply",
+   "distinct_states": "334602",
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/new_canary_OmittedApply -config Update_canary_OmittedApply.cfg Update",
+   "note": "early run: TLC scratch metadir was /tmp/tlcmeta (deleted afterwards) and TTrace files were written into the spec dir (deleted); results unaffected"
+  },
+  {
+   "label": "new_canary_OmittedStale",
+   "spec_dir": "new/spec",
+   "rc": 12,
+   "seconds": 3.1,
+   "result": "violated:CanaryOmittedStale",
+   "distinct_states": "87",
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/new_canary_OmittedStale -config Update_canary_OmittedStale.cfg Update",
+   "note": "early run: TLC scratch metadir was /tmp/tlcmeta (deleted afterwards) and TTrace files were written into the spec dir (deleted); results unaffected"
+  },
+  {
+   "label": "new_canary_TransferElectedLeader",
+   "spec_dir": "new/spec",
+   "rc": 12,
+   "seconds": 38.5,
+   "result": "violated:CanaryTransferElectedLeader",
+   "distinct_states": "337849",
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/new_canary_TransferElectedLeader -config Update_canary_TransferElectedLeader.cfg Update",
+   "note": "early run: TLC scratch metadir was /tmp/tlcmeta (deleted afterwards) and TTrace files were written into the spec dir (deleted); results unaffected"
+  },
+  {
+   "label": "new_canary_TransferGrant",
+   "spec_dir": "new/spec",
+   "rc": 12,
+   "seconds": 5.0,
+   "result": "violated:CanaryTransferGrant",
+   "distinct_states": "11809",
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/new_canary_TransferGrant -config Update_canary_TransferGrant.cfg Update",
+   "note": "early run: TLC scratch metadir was /tmp/tlcmeta (deleted afterwards) and TTrace files were written into the spec dir (deleted); results unaffected"
+  },
+  {
+   "label": "new_discharge",
+   "spec_dir": "new/spec",
+   "rc": 124,
+   "seconds": 180.4,
+   "result": "timeout_180s:no_error_so_far",
+   "distinct_states": "363040",
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/new_discharge -config Update_discharge.cfg Update",
+   "note": "early run: TLC scratch metadir was /tmp/tlcmeta (deleted afterwards) and TTrace files were written into the spec dir (deleted); results unaffected"
+  },
+  {
+   "label": "new_focused",
+   "spec_dir": "new/spec",
+   "rc": 13,
+   "seconds": 5.0,
+   "result": "violated:ElectOnlyByVoter",
+   "distinct_states": "291",
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/new_focused -config Update_focused.cfg Update",
+   "note": "early run: TLC scratch metadir was /tmp/tlcmeta (deleted afterwards) and TTrace files were written into the spec dir (deleted); results unaffected"
+  },
+  {
+   "label": "new_focused_residual",
+   "spec_dir": "new/spec",
+   "rc": 124,
+   "seconds": 180.4,
+   "result": "timeout_180s:no_error_so_far",
+   "distinct_states": "379081",
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/new_focused_residual -config Update_focused_residual.cfg Update",
+   "note": "early run: TLC scratch metadir was /tmp/tlcmeta (deleted afterwards) and TTrace files were written into the spec dir (deleted); results unaffected"
+  },
+  {
+   "label": "new_full",
+   "spec_dir": "new/spec",
+   "rc": 13,
+   "seconds": 3.1,
+   "result": "violated:ElectOnlyByVoter",
+   "distinct_states": "379",
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/new_full -config Update_full.cfg Update",
+   "note": "early run: TLC scratch metadir was /tmp/tlcmeta (deleted afterwards) and TTrace files were written into the spec dir (deleted); results unaffected"
+  },
+  {
+   "label": "new_full_ElectedLeaderWasVoter",
+   "spec_dir": "new/spec",
+   "rc": 124,
+   "seconds": 180.4,
+   "result": "timeout_180s:no_error_so_far",
+   "distinct_states": "874602",
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/new_full_ElectedLeaderWasVoter -config Update_full_ElectedLeaderWasVoter.cfg Update",
+   "note": "early run: TLC scratch metadir was /tmp/tlcmeta (deleted afterwards) and TTrace files were written into the spec dir (deleted); results unaffected"
+  },
+  {
+   "label": "new_full_LVNS",
+   "spec_dir": "new/spec",
+   "rc": 12,
+   "seconds": 3.3,
+   "result": "violated:LeaderVoteNotSuperseded",
+   "distinct_states": "61",
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/new_full_LVNS -config Update_full_LeaderVoteNotSuperseded.cfg Update",
+   "note": "early run: TLC scratch metadir was /tmp/tlcmeta (deleted afterwards) and TTrace files were written into the spec dir (deleted); results unaffected"
+  },
+  {
+   "label": "new_full_NoCorePanic",
+   "spec_dir": "new/spec",
+   "rc": 12,
+   "seconds": 5.8,
+   "result": "violated:NoCorePanic",
+   "distinct_states": "4416",
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/new_full_NoCorePanic -config Update_full_NoCorePanic.cfg Update",
+   "note": "early run: TLC scratch metadir was /tmp/tlcmeta (deleted afterwards) and TTrace files were written into the spec dir (deleted); results unaffected"
+  },
+  {
+   "label": "new_full_residual",
+   "spec_dir": "new/spec",
+   "rc": 124,
+   "seconds": 180.5,
+   "result": "timeout_180s:no_error_so_far",
+   "distinct_states": "700769",
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/new_full_residual -config Update_full_residual.cfg Update",
+   "note": "early run: TLC scratch metadir was /tmp/tlcmeta (deleted afterwards) and TTrace files were written into the spec dir (deleted); results unaffected"
+  },
+  {
+   "label": "new_hunt_learner",
+   "spec_dir": "new/spec",
+   "rc": 151,
+   "seconds": 3.3,
+   "result": "config_error",
+   "distinct_states": null,
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/new_hunt_learner -config MC_hunt_transfer_learner.cfg MC",
+   "note": "early run: TLC scratch metadir was /tmp/tlcmeta (deleted afterwards) and TTrace files were written into the spec dir (deleted); results unaffected"
+  },
+  {
+   "label": "new_hunt_learner_asUpdate",
+   "spec_dir": "new/spec",
+   "rc": 13,
+   "seconds": 4.2,
+   "result": "violated:ElectOnlyByVoter",
+   "distinct_states": "299",
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/new_hunt_learner_asUpdate -config MC_hunt_transfer_learner.cfg Update",
+   "note": "early run: TLC scratch metadir was /tmp/tlcmeta (deleted afterwards) and TTrace files were written into the spec dir (deleted); results unaffected"
+  },
+  {
+   "label": "new_hunt_membership",
+   "spec_dir": "new/spec",
+   "rc": 151,
+   "seconds": 3.1,
+   "result": "config_error",
+   "distinct_states": null,
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/new_hunt_membership -config MC_hunt_transfer_membership.cfg MC",
+   "note": "early run: TLC scratch metadir was /tmp/tlcmeta (deleted afterwards) and TTrace files were written into the spec dir (deleted); results unaffected"
+  },
+  {
+   "label": "new_hunt_membership_asUpdate",
+   "spec_dir": "new/spec",
+   "rc": 124,
+   "seconds": 181.2,
+   "result": "timeout_180s:no_error_so_far",
+   "distinct_states": "474642",
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/new_hunt_membership_asUpdate -config MC_hunt_transfer_membership.cfg Update",
+   "note": "early run: TLC scratch metadir was /tmp/tlcmeta (deleted afterwards) and TTrace files were written into the spec dir (deleted); results unaffected"
+  },
+  {
+   "label": "new_hunt_voter",
+   "spec_dir": "new/spec",
+   "rc": 151,
+   "seconds": 3.3,
+   "result": "config_error",
+   "distinct_states": null,
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/new_hunt_voter -config MC_hunt_transfer_voter.cfg MC",
+   "note": "early run: TLC scratch metadir was /tmp/tlcmeta (deleted afterwards) and TTrace files were written into the spec dir (deleted); results unaffected"
+  },
+  {
+   "label": "new_hunt_voter_asUpdate",
+   "spec_dir": "new/spec",
+   "rc": 124,
+   "seconds": 181.1,
+   "result": "timeout_180s:no_error_so_far",
+   "distinct_states": "549949",
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/new_hunt_voter_asUpdate -config MC_hunt_transfer_voter.cfg Update",
+   "note": "early run: TLC scratch metadir was /tmp/tlcmeta (deleted afterwards) and TTrace files were written into the spec dir (deleted); results unaffected"
+  },
+  {
+   "label": "new_open",
+   "spec_dir": "new/spec",
+   "rc": 13,
+   "seconds": 5.2,
+   "result": "violated:ElectOnlyByVoter",
+   "distinct_states": "422",
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/new_open -config Update_open.cfg Update",
+   "note": "early run: TLC scratch metadir was /tmp/tlcmeta (deleted afterwards) and TTrace files were written into the spec dir (deleted); results unaffected"
+  },
+  {
+   "label": "new_open_residual",
+   "spec_dir": "new/spec",
+   "rc": 124,
+   "seconds": 180.5,
+   "result": "timeout_180s:no_error_so_far",
+   "distinct_states": "301230",
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/new_open_residual -config Update_open_residual.cfg Update",
+   "note": "early run: TLC scratch metadir was /tmp/tlcmeta (deleted afterwards) and TTrace files were written into the spec dir (deleted); results unaffected"
+  },
+  {
+   "label": "new_pre_LVNS",
+   "spec_dir": "new/spec",
+   "rc": 12,
+   "seconds": 3.8,
+   "result": "violated:LeaderVoteNotSuperseded",
+   "distinct_states": "515",
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/new_pre_LVNS -config Update_preexisting_LeaderVoteNotSuperseded.cfg Update",
+   "note": "early run: TLC scratch metadir was /tmp/tlcmeta (deleted afterwards) and TTrace files were written into the spec dir (deleted); results unaffected"
+  },
+  {
+   "label": "new_small_MC",
+   "spec_dir": "new/spec",
+   "rc": 0,
+   "seconds": 47.7,
+   "result": "complete:no_error",
+   "distinct_states": "179740",
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/tlc-meta/new_small_MC -config /home/ubuntu/work/out/experiments/small_MC.cfg MC"
+  },
+  {
+   "label": "old_MC",
+   "spec_dir": "old/spec",
+   "rc": 0,
+   "seconds": 36.5,
+   "result": "complete:no_error",
+   "distinct_states": "286148",
+   "command": "cd /home/ubuntu/work/old/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/old_MC -config MC.cfg MC",
+   "note": "early run: TLC scratch metadir was /tmp/tlcmeta (deleted afterwards) and TTrace files were written into the spec dir (deleted); results unaffected"
+  },
+  {
+   "label": "rep_MC",
+   "spec_dir": "out/repaired-spec",
+   "rc": 124,
+   "seconds": 180.1,
+   "result": "timeout_180s:no_error_so_far",
+   "distinct_states": "519727",
+   "command": "cd /home/ubuntu/work/out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/tlc-meta/rep_MC -config MC.cfg MC"
+  },
+  {
+   "label": "rep_canary_CommitAfterTransfer_witness",
+   "spec_dir": "out/repaired-spec",
+   "rc": 12,
+   "seconds": 6.3,
+   "result": "violated:CanaryCommitAfterTransfer",
+   "distinct_states": "12113",
+   "command": "cd /home/ubuntu/work/out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/tlc-meta/rep_canary_CommitAfterTransfer_witness -config Update_canary_CommitAfterTransfer_witness.cfg Update"
+  },
+  {
+   "label": "rep_canary_LeaseDisabled",
+   "spec_dir": "out/repaired-spec",
+   "rc": 12,
+   "seconds": 2.8,
+   "result": "violated:CanaryLeaseDisabled",
+   "distinct_states": "100",
+   "command": "cd /home/ubuntu/work/out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/tlc-meta/rep_canary_LeaseDisabled -config Update_canary_LeaseDisabled.cfg Update"
+  },
+  {
+   "label": "rep_canary_TransferElectedLeader",
+   "spec_dir": "out/repaired-spec",
+   "rc": 12,
+   "seconds": 72.5,
+   "result": "violated:CanaryTransferElectedLeader",
+   "distinct_states": "368118",
+   "command": "cd /home/ubuntu/work/out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/tlc-meta/rep_canary_TransferElectedLeader -config Update_canary_TransferElectedLeader.cfg Update"
+  },
+  {
+   "label": "rep_full",
+   "spec_dir": "out/repaired-spec",
+   "rc": 13,
+   "seconds": 3.5,
+   "result": "violated:ElectOnlyByVoter",
+   "distinct_states": "341",
+   "command": "cd /home/ubuntu/work/out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/tlc-meta/rep_full -config Update_full.cfg Update"
+  },
+  {
+   "label": "rep_full_LVNS",
+   "spec_dir": "out/repaired-spec",
+   "rc": 12,
+   "seconds": 3.2,
+   "result": "violated:LeaderVoteNotSuperseded",
+   "distinct_states": "61",
+   "command": "cd /home/ubuntu/work/out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/tlc-meta/rep_full_LVNS -config Update_full_LeaderVoteNotSuperseded.cfg Update"
+  },
+  {
+   "label": "rep_full_NoCorePanic",
+   "spec_dir": "out/repaired-spec",
+   "rc": 12,
+   "seconds": 4.6,
+   "result": "violated:NoCorePanic",
+   "distinct_states": "2976",
+   "command": "cd /home/ubuntu/work/out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/tlc-meta/rep_full_NoCorePanic -config Update_full_NoCorePanic.cfg Update"
+  },
+  {
+   "label": "rep_pre_LVNS",
+   "spec_dir": "out/repaired-spec",
+   "rc": 12,
+   "seconds": 3.3,
+   "result": "violated:LeaderVoteNotSuperseded",
+   "distinct_states": "269",
+   "command": "cd /home/ubuntu/work/out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/tlc-meta/rep_pre_LVNS -config Update_preexisting_LeaderVoteNotSuperseded.cfg Update"
+  },
+  {
+   "label": "rep_small_MC",
+   "spec_dir": "out/repaired-spec",
+   "rc": 0,
+   "seconds": 49.6,
+   "result": "complete:no_error",
+   "distinct_states": "179740",
+   "command": "cd /home/ubuntu/work/out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/tlc-meta/rep_small_MC -config /home/ubuntu/work/out/experiments/small_MC.cfg MC"
+  },
+  {
+   "label": "trace_new_n1_wrong_lease",
+   "spec_dir": "new/spec",
+   "rc": 13,
+   "seconds": 5.6,
+   "result": "violated:TraceMatched",
+   "distinct_states": "1",
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -noGenerateSpecTE -workers 4 -deadlock -metadir /home/ubuntu/work/out/tlc-meta/trace_new_n1_wrong_lease -config Trace.cfg Trace",
+   "env": "JSON=/home/ubuntu/work/out/experiments/traces/n1_wrong_lease.ndjson"
+  },
+  {
+   "label": "trace_new_t1_nontarget",
+   "spec_dir": "new/spec",
+   "rc": 0,
+   "seconds": 5.2,
+   "result": "complete:no_error",
+   "distinct_states": "2",
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -noGenerateSpecTE -workers 4 -deadlock -metadir /home/ubuntu/work/out/tlc-meta/trace_new_t1_nontarget -config Trace.cfg Trace",
+   "env": "JSON=/home/ubuntu/work/out/experiments/traces/t1_nontarget.ndjson"
+  },
+  {
+   "label": "trace_new_t2_target",
+   "spec_dir": "new/spec",
+   "rc": 0,
+   "seconds": 5.1,
+   "result": "complete:no_error",
+   "distinct_states": "2",
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -noGenerateSpecTE -workers 4 -deadlock -metadir /home/ubuntu/work/out/tlc-meta/trace_new_t2_target -config Trace.cfg Trace",
+   "env": "JSON=/home/ubuntu/work/out/experiments/traces/t2_target.ndjson"
+  },
+  {
+   "label": "trace_new_t3_mismatch",
+   "spec_dir": "new/spec",
+   "rc": 0,
+   "seconds": 5.6,
+   "result": "complete:no_error",
+   "distinct_states": "2",
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -noGenerateSpecTE -workers 4 -deadlock -metadir /home/ubuntu/work/out/tlc-meta/trace_new_t3_mismatch -config Trace.cfg Trace",
+   "env": "JSON=/home/ubuntu/work/out/experiments/traces/t3_mismatch.ndjson"
+  },
+  {
+   "label": "trace_new_t4_disabled_lease_reject",
+   "spec_dir": "new/spec",
+   "rc": 13,
+   "seconds": 5.8,
+   "result": "violated:TraceMatched",
+   "distinct_states": "2",
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -noGenerateSpecTE -workers 4 -deadlock -metadir /home/ubuntu/work/out/tlc-meta/trace_new_t4_disabled_lease_reject -config Trace.cfg Trace",
+   "env": "JSON=/home/ubuntu/work/out/experiments/traces/t4_disabled_lease_reject.ndjson"
+  },
+  {
+   "label": "trace_rep_n1_wrong_lease",
+   "spec_dir": "out/repaired-spec",
+   "rc": 13,
+   "seconds": 5.6,
+   "result": "violated:TraceMatched",
+   "distinct_states": "1",
+   "command": "cd /home/ubuntu/work/out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -noGenerateSpecTE -workers 4 -deadlock -metadir /home/ubuntu/work/out/tlc-meta/trace_rep_n1_wrong_lease -config Trace.cfg Trace",
+   "env": "JSON=/home/ubuntu/work/out/experiments/traces/n1_wrong_lease.ndjson"
+  },
+  {
+   "label": "trace_rep_t1_nontarget",
+   "spec_dir": "out/repaired-spec",
+   "rc": 0,
+   "seconds": 3.5,
+   "result": "complete:no_error",
+   "distinct_states": "2",
+   "command": "cd /home/ubuntu/work/out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -noGenerateSpecTE -workers 4 -deadlock -metadir /home/ubuntu/work/out/tlc-meta/trace_rep_t1_nontarget -config Trace.cfg Trace",
+   "env": "JSON=/home/ubuntu/work/out/experiments/traces/t1_nontarget.ndjson"
+  },
+  {
+   "label": "trace_rep_t2_target",
+   "spec_dir": "out/repaired-spec",
+   "rc": 0,
+   "seconds": 5.8,
+   "result": "complete:no_error",
+   "distinct_states": "2",
+   "command": "cd /home/ubuntu/work/out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -noGenerateSpecTE -workers 4 -deadlock -metadir /home/ubuntu/work/out/tlc-meta/trace_rep_t2_target -config Trace.cfg Trace",
+   "env": "JSON=/home/ubuntu/work/out/experiments/traces/t2_target.ndjson"
+  },
+  {
+   "label": "trace_rep_t3_mismatch",
+   "spec_dir": "out/repaired-spec",
+   "rc": 0,
+   "seconds": 5.4,
+   "result": "complete:no_error",
+   "distinct_states": "2",
+   "command": "cd /home/ubuntu/work/out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -noGenerateSpecTE -workers 4 -deadlock -metadir /home/ubuntu/work/out/tlc-meta/trace_rep_t3_mismatch -config Trace.cfg Trace",
+   "env": "JSON=/home/ubuntu/work/out/experiments/traces/t3_mismatch.ndjson"
+  },
+  {
+   "label": "trace_rep_t4_disabled_lease_reject",
+   "spec_dir": "out/repaired-spec",
+   "rc": 0,
+   "seconds": 4.7,
+   "result": "complete:no_error",
+   "distinct_states": "3",
+   "command": "cd /home/ubuntu/work/out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -noGenerateSpecTE -workers 4 -deadlock -metadir /home/ubuntu/work/out/tlc-meta/trace_rep_t4_disabled_lease_reject -config Trace.cfg Trace",
+   "env": "JSON=/home/ubuntu/work/out/experiments/traces/t4_disabled_lease_reject.ndjson"
+  }
+ ]
+}

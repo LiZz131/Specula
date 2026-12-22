@@ -1,0 +1,700 @@
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/base.tla repaired/base.tla
+--- provisional/base.tla	2026-12-22 04:01:17.517710223 +0000
++++ repaired/base.tla	2026-12-22 05:25:17.613790549 +0000
+@@ -52,6 +52,16 @@
+ \* ZooKeeperServer.State of the learner/leader server object (update adds INITIAL
+ \* with request processors already running).
+ ZkStates == {"none", "initial", "running"}
++\* REPAIR R1 (out/report.md D1): what the leader's LearnerHandler reads as the
++\* first packet after queuing NEWLEADER (LearnerHandler.java:611-622):
++\*  none  - nothing decisive written yet on the learner->leader stream
++\*  early - a proposal ACK written by the learner's SyncRequestProcessor ->
++\*          SendAckRequestProcessor (started by startupWithoutServing) precedes
++\*          the learner thread's NEWLEADER ACK
++\*  read  - the handler consumed that early ACK as "the NEWLEADER ACK";
++\*          Leader.waitForNewLeaderAck rejected its zxid (Leader.java:1547-1565)
++\*          without counting it, and the handler went on to waitForStartup.
++HandlerFirst == {"none", "early", "read"}
+ SyncErrorKinds == {"NPE", "UNMATCHED_COMMIT"}
+ 
+ Quorum == (Cardinality(Server) \div 2) + 1
+@@ -64,7 +74,7 @@
+           acked, commitCertified, messages,
+           syncMode, syncSource, syncJustified,
+           usedTxn, rollbackAuthorized,
+-          lq, pnc, pcm, toLog, syncStage, hstage, nlAcked, zkState,
++          lq, pnc, pcm, toLog, syncStage, hstage, nlAcked, hfirst, zkState,
+           syncTarget, epochTarget, syncError
+ 
+ electionVars == <<up, role, phase, leaderOf, acceptedEpoch, currentEpoch,
+@@ -73,7 +83,7 @@
+               snapshot, recovered>>
+ commitVars == <<acked, commitCertified, messages>>
+ syncVars == <<syncMode, syncSource, syncJustified, lq, pnc, pcm, toLog,
+-              syncStage, hstage, nlAcked, zkState>>
++              syncStage, hstage, nlAcked, hfirst, zkState>>
+ ghostVars == <<usedTxn, rollbackAuthorized, syncTarget, epochTarget, syncError>>
+ allVars == <<electionVars, histVars, commitVars, syncVars, ghostVars>>
+ 
+@@ -151,6 +161,7 @@
+     /\ syncStage = [s \in Server |-> "none"]
+     /\ hstage = [s \in Server |-> "none"]
+     /\ nlAcked = [s \in Server |-> {}]
++    /\ hfirst = [s \in Server |-> "none"]
+     /\ zkState = [s \in Server |-> "none"]
+     /\ syncTarget = [s \in Server |-> <<>>]
+     /\ epochTarget = [s \in Server |-> <<>>]
+@@ -171,11 +182,28 @@
+ (* code: ZooKeeperServer.java:669-704 (startupWithoutServing/State.INITIAL)*)
+ (* update: Update!AffectedActions (MCBeginElection, MCLearnerAbort)        *)
+ (***************************************************************************)
++\* REPAIR R2 (out/report.md D2): ZKDatabase.fastForwardDataBase replays the
++\* on-disk log (FileTxnSnapLog.fastForwardFromEdits) on top of the tree.  We
++\* only model the case where the tree is a prefix of the log; otherwise the
++\* tree is left as it is (abstraction).
++FastForward(tree, log) == IF IsPrefix(tree, log) THEN log ELSE tree
++\* A follower's LearnerZooKeeperServer.shutdown (LearnerZooKeeperServer.java:
++\* 155-174) calls super.shutdown() -- which fast-forwards the tree from the log
++\* as written so far -- BEFORE syncProcessor.shutdown() drains and flushes the
++\* queued requests (SyncRequestProcessor.shutdown).  The log readable at
++\* fast-forward time is at least the forced prefix and at most the appended
++\* prefix.  A leader's SyncRequestProcessor is shut down inside the
++\* firstProcessor chain (PrepRequestProcessor -> ProposalRequestProcessor.
++\* shutdown) before the fast-forward, so the leader's tree reaches `queued`.
+ ExitHist(s) ==
+     IF zkState[s] = "running"
+     THEN /\ appended' = [appended EXCEPT ![s] = queued[s]]
+          /\ durable' = [durable EXCEPT ![s] = queued[s]]
+-         /\ recovered' = [recovered EXCEPT ![s] = queued[s]]
++         /\ IF role[s] = "leading"
++            THEN recovered' = [recovered EXCEPT ![s] = queued[s]]
++            ELSE \E k \in Len(durable[s])..Len(appended[s]) :
++                   recovered' = [recovered EXCEPT ![s] =
++                                   FastForward(applied[s], SubSeq(appended[s], 1, k))]
+     ELSE UNCHANGED <<appended, durable, recovered>>
+ 
+ \* Socket close ends the session of s and of every learner whose handler is s.
+@@ -187,6 +215,7 @@
+     /\ syncStage' = [syncStage EXCEPT ![s] = "none"]
+     /\ hstage' = [x \in Server |-> IF x = s \/ syncSource[x] = s THEN "none" ELSE hstage[x]]
+     /\ nlAcked' = [nlAcked EXCEPT ![s] = {}]
++    /\ hfirst' = [x \in Server |-> IF x = s \/ syncSource[x] = s THEN "none" ELSE hfirst[x]]
+     /\ zkState' = [zkState EXCEPT ![s] = "none"]
+ 
+ BeginElectionCore(s) ==
+@@ -300,7 +329,7 @@
+     /\ UNCHANGED <<up, role, leaderOf, acceptedEpoch, currentEpoch, votes,
+                    leadersByEpoch, histVars, commitVars,
+                    syncMode, syncJustified, lq, pnc, pcm, toLog, syncStage,
+-                   hstage, nlAcked, zkState,
++                   hstage, nlAcked, hfirst, zkState,
+                    usedTxn, syncTarget, epochTarget, syncError>>
+     /\ ResetRollback
+ 
+@@ -338,6 +367,7 @@
+        /\ toLog' = [toLog EXCEPT ![s] = (mode = "DIFF")]
+        /\ syncStage' = [syncStage EXCEPT ![s] = "loop"]
+        /\ hstage' = [hstage EXCEPT ![s] = "fwd"]
++       /\ hfirst' = [hfirst EXCEPT ![s] = "none"]
+        /\ lq' = [lq EXCEPT ![s] =
+              IF mode = "DIFF" THEN PropCommitPairs(After(H, Len(F))) \o Props(O)
+              ELSE IF mode = "SNAP" THEN PropCommitPairs(After(H, Len(T))) \o Props(O)
+@@ -367,7 +397,7 @@
+     /\ hstage' = [hstage EXCEPT ![s] = "nl"]
+     /\ UNCHANGED <<electionVars, histVars, commitVars,
+                    syncMode, syncSource, syncJustified, pnc, pcm, toLog,
+-                   syncStage, nlAcked, zkState,
++                   syncStage, nlAcked, hfirst, zkState,
+                    usedTxn, syncTarget, epochTarget, syncError>>
+     /\ ResetRollback
+ 
+@@ -384,7 +414,7 @@
+     /\ lq' = [lq EXCEPT ![s] = Tail(@)]
+     /\ UNCHANGED <<electionVars, histVars, commitVars,
+                    syncMode, syncSource, syncJustified, pcm, toLog,
+-                   syncStage, hstage, nlAcked, zkState,
++                   syncStage, hstage, nlAcked, hfirst, zkState,
+                    usedTxn, syncTarget, epochTarget, syncError>>
+     /\ ResetRollback
+ 
+@@ -418,7 +448,7 @@
+             /\ UNCHANGED <<pnc, recovered, syncStage, syncError>>
+     /\ UNCHANGED <<electionVars, proposed, queued, appended, durable, committed,
+                    applied, snapshot, commitVars,
+-                   syncMode, syncSource, syncJustified, toLog, hstage, nlAcked,
++                   syncMode, syncSource, syncJustified, toLog, hstage, nlAcked, hfirst,
+                    zkState, usedTxn, syncTarget, epochTarget>>
+     /\ ResetRollback
+ 
+@@ -451,7 +481,7 @@
+     /\ UNCHANGED <<up, role, phase, leaderOf, acceptedEpoch, votes, leadersByEpoch,
+                    committed, applied, recovered, commitVars,
+                    syncMode, syncSource, syncJustified, pnc, pcm, hstage,
+-                   nlAcked, zkState, usedTxn, syncTarget, syncError>>
++                   nlAcked, hfirst, zkState, usedTxn, syncTarget, syncError>>
+ 
+ (***************************************************************************)
+ (* NEWLEADER, second part (UPDATE): setSoTimeout, setSyncMode(NONE),       *)
+@@ -468,7 +498,7 @@
+     /\ syncStage' = [syncStage EXCEPT ![s] = "nlStarted"]
+     /\ UNCHANGED <<electionVars, histVars, commitVars,
+                    syncSource, syncJustified, lq, pnc, pcm, toLog, hstage,
+-                   nlAcked, usedTxn, syncTarget, epochTarget, syncError>>
++                   nlAcked, hfirst, usedTxn, syncTarget, epochTarget, syncError>>
+     /\ ResetRollback
+ 
+ (***************************************************************************)
+@@ -489,7 +519,7 @@
+     /\ UNCHANGED <<electionVars, appended, durable, committed, applied,
+                    snapshot, recovered, commitVars,
+                    syncMode, syncSource, syncJustified, lq, pcm, toLog,
+-                   syncStage, hstage, nlAcked, zkState,
++                   syncStage, hstage, nlAcked, hfirst, zkState,
+                    usedTxn, syncTarget, epochTarget, syncError>>
+     /\ ResetRollback
+ 
+@@ -505,13 +535,17 @@
+     /\ syncStage[s] = "nlStarted"
+     /\ pnc[s] = <<>>
+     /\ syncSource[s] \in Server
+-    /\ messages' = messages \cup
+-         {[kind |-> "nlack", from |-> s, to |-> syncSource[s], id |-> Nil,
+-           epoch |-> currentEpoch[s]]}
++    \* REPAIR R1: if a proposal ACK already preceded it on the stream, this
++    \* NEWLEADER ACK is later read by the handler's main loop and dropped by
++    \* Leader.processAck (zxid counter 0, Leader.java:988-995): no countable ACK.
++    /\ messages' = IF hfirst[s] = "early" THEN messages
++                   ELSE messages \cup
++                        {[kind |-> "nlack", from |-> s, to |-> syncSource[s], id |-> Nil,
++                          epoch |-> currentEpoch[s]]}
+     /\ syncStage' = [syncStage EXCEPT ![s] = "nlAcked"]
+     /\ UNCHANGED <<electionVars, histVars, acked, commitCertified,
+                    syncMode, syncSource, syncJustified, lq, pnc, pcm, toLog,
+-                   hstage, nlAcked, zkState,
++                   hstage, nlAcked, hfirst, zkState,
+                    usedTxn, syncTarget, epochTarget, syncError>>
+     /\ ResetRollback
+ 
+@@ -525,7 +559,25 @@
+     /\ messages' = messages \ {m}
+     /\ UNCHANGED <<electionVars, histVars, acked, commitCertified,
+                    syncMode, syncSource, syncJustified, lq, pnc, pcm, toLog,
+-                   syncStage, hstage, zkState,
++                   syncStage, hstage, hfirst, zkState,
++                   usedTxn, syncTarget, epochTarget, syncError>>
++    /\ ResetRollback
++
++(***************************************************************************)
++(* REPAIR R1: LearnerHandler.java:611-622 reads the first packet after      *)
++(* NEWLEADER; type ACK passes the check, waitForNewLeaderAck(sid, zxid)     *)
++(* (Leader.java:1547-1565) logs "NEWLEADER ACK ... from a different epoch"  *)
++(* and returns WITHOUT counting the learner; the handler then continues to *)
++(* waitForStartup and queues UPTODATE.  The early proposal ACK itself is    *)
++(* consumed here and never reaches Leader.processAck.                      *)
++(***************************************************************************)
++LeaderReceiveEarlyAck(l, s) ==
++    /\ up[l] /\ role[l] = "leading"
++    /\ syncSource[s] = l /\ hstage[s] = "nl" /\ hfirst[s] = "early"
++    /\ hfirst' = [hfirst EXCEPT ![s] = "read"]
++    /\ UNCHANGED <<electionVars, histVars, commitVars,
++                   syncMode, syncSource, syncJustified, lq, pnc, pcm, toLog,
++                   syncStage, hstage, nlAcked, zkState,
+                    usedTxn, syncTarget, epochTarget, syncError>>
+     /\ ResetRollback
+ 
+@@ -556,18 +608,20 @@
+     /\ UNCHANGED <<up, role, leaderOf, acceptedEpoch, currentEpoch, votes,
+                    leadersByEpoch, snapshot, recovered, acked, messages,
+                    syncMode, syncSource, syncJustified, lq, pnc, pcm, toLog,
+-                   syncStage, hstage, nlAcked,
++                   syncStage, hstage, nlAcked, hfirst,
+                    usedTxn, syncTarget, epochTarget, syncError>>
+ 
+ (* LearnerHandler.java:635-648: after waitForStartup, queue UPTODATE. *)
+ LeaderQueueUpToDate(l, s) ==
+     /\ Established(l)
+-    /\ syncSource[s] = l /\ hstage[s] = "nl" /\ s \in nlAcked[l]
++    \* REPAIR R1: the handler proceeds after its first read whether or not
++    \* the ACK was counted (LearnerHandler.java:624-648).
++    /\ syncSource[s] = l /\ hstage[s] = "nl" /\ (s \in nlAcked[l] \/ hfirst[s] = "read")
+     /\ lq' = [lq EXCEPT ![s] = Append(@, [type |-> "UPTODATE", ent |-> Marker(acceptedEpoch[l])])]
+     /\ hstage' = [hstage EXCEPT ![s] = "utd"]
+     /\ UNCHANGED <<electionVars, histVars, commitVars,
+                    syncMode, syncSource, syncJustified, pnc, pcm, toLog,
+-                   syncStage, nlAcked, zkState,
++                   syncStage, nlAcked, hfirst, zkState,
+                    usedTxn, syncTarget, epochTarget, syncError>>
+     /\ ResetRollback
+ 
+@@ -592,7 +646,7 @@
+     /\ UNCHANGED <<electionVars, proposed, queued, appended, durable, snapshot,
+                    recovered, commitVars,
+                    syncMode, syncSource, syncJustified, pnc, pcm, toLog, hstage,
+-                   nlAcked, usedTxn, syncTarget, epochTarget, syncError>>
++                   nlAcked, hfirst, usedTxn, syncTarget, epochTarget, syncError>>
+ 
+ (* Learner.java:778-782: log packets that arrived after NEWLEADER. *)
+ LearnerLogAfterUpToDate(s) ==
+@@ -605,7 +659,7 @@
+     /\ UNCHANGED <<electionVars, appended, durable, committed, applied,
+                    snapshot, recovered, commitVars,
+                    syncMode, syncSource, syncJustified, lq, pcm, toLog,
+-                   syncStage, hstage, nlAcked, zkState,
++                   syncStage, hstage, nlAcked, hfirst, zkState,
+                    usedTxn, syncTarget, epochTarget, syncError>>
+     /\ ResetRollback
+ 
+@@ -631,7 +685,7 @@
+     /\ UNCHANGED <<electionVars, proposed, queued, appended, durable, applied,
+                    snapshot, recovered, commitVars,
+                    syncMode, syncSource, syncJustified, lq, pnc, toLog,
+-                   hstage, nlAcked, zkState, usedTxn, syncTarget, epochTarget>>
++                   hstage, nlAcked, hfirst, zkState, usedTxn, syncTarget, epochTarget>>
+     /\ ResetRollback
+ 
+ (* Follower.followLeader sets BROADCAST after syncWithLeader returns. *)
+@@ -644,7 +698,7 @@
+     /\ syncStage' = [syncStage EXCEPT ![s] = "none"]
+     /\ UNCHANGED <<up, role, leaderOf, acceptedEpoch, currentEpoch, votes,
+                    leadersByEpoch, histVars, commitVars,
+-                   syncMode, syncSource, lq, pnc, pcm, toLog, hstage, nlAcked,
++                   syncMode, syncSource, lq, pnc, pcm, toLog, hstage, nlAcked, hfirst,
+                    zkState, usedTxn, syncTarget, epochTarget, syncError>>
+     /\ ResetRollback
+ 
+@@ -669,7 +723,7 @@
+     /\ UNCHANGED <<electionVars, appended, durable, committed, applied,
+                    snapshot, recovered, acked, commitCertified,
+                    syncMode, syncSource, syncJustified, pnc, pcm, toLog,
+-                   syncStage, hstage, nlAcked, zkState,
++                   syncStage, hstage, nlAcked, hfirst, zkState,
+                    syncTarget, epochTarget, syncError>>
+     /\ ResetRollback
+ 
+@@ -701,6 +755,11 @@
+ (* SyncRequestProcessor.flush: ZKDatabase.commit (fsync) then the ACK        *)
+ (* processor.  A learner's SendAckRequestProcessor writes to the current     *)
+ (* leader socket; with no leader the ACK is lost but the force happened.    *)
++\* REPAIR R1: while the learner thread is between startupWithoutServing and
++\* its NEWLEADER ACK write (syncStage "nlStarted"), the first such ACK is the
++\* first packet the handler reads after NEWLEADER (see LeaderReceiveEarlyAck).
++EarlyAck(s) == role[s] = "following" /\ syncStage[s] = "nlStarted"
++               /\ hfirst[s] = "none" /\ leaderOf[s] \in Server
+ FsyncOne(s) ==
+     /\ up[s] /\ Len(durable[s]) < Len(appended[s])
+     /\ LET ent == appended[s][Len(durable[s]) + 1] IN
+@@ -709,13 +768,16 @@
+           THEN /\ acked' = [acked EXCEPT ![ent.id] = @ \cup {s}]
+                /\ messages' = messages
+           ELSE /\ acked' = acked
+-               /\ messages' = IF leaderOf[s] \in Server /\ leaderOf[s] /= s
++               /\ messages' = IF leaderOf[s] \in Server /\ leaderOf[s] /= s /\ ~EarlyAck(s)
+                               THEN messages \cup
+                                    {[kind |-> "ack", from |-> s, to |-> leaderOf[s],
+                                      id |-> ent.id, epoch |-> ent.epoch]}
+                               ELSE messages
++    /\ hfirst' = IF EarlyAck(s) THEN [hfirst EXCEPT ![s] = "early"] ELSE hfirst
+     /\ UNCHANGED <<electionVars, proposed, queued, appended, committed, applied,
+-                   snapshot, recovered, commitCertified, syncVars,
++                   snapshot, recovered, commitCertified,
++                   syncMode, syncSource, syncJustified, lq, pnc, pcm, toLog,
++                   syncStage, hstage, nlAcked, zkState,
+                    usedTxn, syncTarget, epochTarget, syncError>>
+     /\ ResetRollback
+ 
+@@ -745,7 +807,7 @@
+     /\ UNCHANGED <<electionVars, proposed, queued, appended, durable, applied,
+                    snapshot, recovered, acked,
+                    syncMode, syncSource, syncJustified, pnc, pcm, toLog,
+-                   syncStage, hstage, nlAcked, zkState,
++                   syncStage, hstage, nlAcked, hfirst, zkState,
+                    usedTxn, syncTarget, epochTarget, syncError>>
+     /\ ResetRollback
+ 
+@@ -777,10 +839,14 @@
+                    usedTxn, syncTarget, epochTarget, syncError>>
+     /\ ResetRollback
+ 
+-(* Background snapshot of the applied tree. *)
++(* Background snapshot of the in-memory tree, taken by SyncRequestProcessor  *)
++(* (shouldSnapshot -> zks.takeSnapshot, SyncRequestProcessor.java) whenever  *)
++(* the request processors run.  REPAIR R3 (out/report.md D4): since the      *)
++(* update the processors already run in State.INITIAL (startupWithoutServing)*)
++(* where the tree is the synchronised tree DbPos(s) = recovered[s].         *)
+ TakeSnapshot(s) ==
+-    /\ up[s] /\ zkState[s] = "running" /\ snapshot[s] /= applied[s]
+-    /\ snapshot' = [snapshot EXCEPT ![s] = applied[s]]
++    /\ up[s] /\ zkState[s] \in {"initial", "running"} /\ snapshot[s] /= DbPos(s)
++    /\ snapshot' = [snapshot EXCEPT ![s] = DbPos(s)]
+     /\ UNCHANGED <<electionVars, proposed, queued, appended, durable, committed,
+                    applied, recovered, commitVars, syncVars,
+                    usedTxn, syncTarget, epochTarget, syncError>>
+@@ -847,6 +913,7 @@
+     \/ \E s \in Server : LearnerLogPending(s)
+     \/ \E s \in Server : LearnerAckNewLeader(s)
+     \/ \E m \in messages : LeaderReceiveNewLeaderAck(m)
++    \/ \E l, s \in Server : LeaderReceiveEarlyAck(l, s)
+     \/ \E l \in Server : LeaderBroadcast(l)
+     \/ \E l, s \in Server : LeaderQueueUpToDate(l, s)
+     \/ \E s \in Server : LearnerUpToDate(s)
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/MC.tla repaired/MC.tla
+--- provisional/MC.tla	2026-12-22 04:01:17.430708357 +0000
++++ repaired/MC.tla	2026-12-22 04:54:36.907749621 +0000
+@@ -49,6 +49,10 @@
+     /\ MarkAll(IF ~IsPrefix(syncTarget[s], durable[s]) THEN {"nlAck", "nlAckNotDurable"} ELSE {"nlAck"})
+     /\ UNCHANGED counters
+ MCLeaderReceiveNewLeaderAck(m) == /\ B!LeaderReceiveNewLeaderAck(m) /\ UNCHANGED <<counters, seen>>
++\* REPAIR R1 wrapper; marks the "earlyAck" reachability canary.
++\* (No `seen` mark: MCTypeOK fixes the canary alphabet and invariants are frozen
++\* in this stage; reachability is witnessed by the state canary NotEarlyAckReached.)
++MCLeaderReceiveEarlyAck(l, s) == /\ B!LeaderReceiveEarlyAck(l, s) /\ UNCHANGED <<counters, seen>>
+ MCLeaderBroadcast(l) == /\ B!LeaderBroadcast(l) /\ Mark("broadcast") /\ UNCHANGED counters
+ MCLeaderQueueUpToDate(l, s) == /\ B!LeaderQueueUpToDate(l, s) /\ UNCHANGED <<counters, seen>>
+ MCLearnerUpToDate(s) == /\ B!LearnerUpToDate(s) /\ Mark("uptodate") /\ UNCHANGED counters
+@@ -105,6 +109,7 @@
+     \/ \E s \in Server : MCLearnerLogPending(s)
+     \/ \E s \in Server : MCLearnerAckNewLeader(s)
+     \/ \E m \in messages : MCLeaderReceiveNewLeaderAck(m)
++    \/ \E l, s \in Server : MCLeaderReceiveEarlyAck(l, s)
+     \/ \E l \in Server : MCLeaderBroadcast(l)
+     \/ \E l, s \in Server : MCLeaderQueueUpToDate(l, s)
+     \/ \E s \in Server : MCLearnerUpToDate(s)
+@@ -150,6 +155,10 @@
+ NotCommitAfterNewLeaderReached == "commitAfterNewLeader" \notin seen
+ NotNlAckNotDurableReached == "nlAckNotDurable" \notin seen
+ NotLogAtNewLeaderReached == "logAtNewLeader" \notin seen
++\* REPAIR canaries (new; expected violated = witness).
++NotEarlyAckReached == \A s \in Server : hfirst[s] /= "read"
++NotUpToDateAfterUncountedAckReached ==
++    \A s \in Server : ~(hfirst[s] = "read" /\ syncStage[s] = "serving")
+ 
+ \* Bounded-depth helper for canonical/limited runs.
+ DepthBound(n) == TLCGet("level") <= n
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/Repair-canary-earlyack.cfg repaired/Repair-canary-earlyack.cfg
+--- provisional/Repair-canary-earlyack.cfg	1970-01-01 00:00:00.000000000 +0000
++++ repaired/Repair-canary-earlyack.cfg	2026-12-22 04:54:46.993966595 +0000
+@@ -0,0 +1,18 @@
++\* REPAIR R1 reachability: handler consumed an early proposal ACK as the
++\* NEWLEADER ACK (expected violation = witness).
++SPECIFICATION MCSpec
++CONSTANTS
++    Server = {s1, s2, s3}
++    Txn = {t1}
++    MaxEpoch = 1
++    Nil = Nil
++    MaxCrash = 0
++    MaxDrop = 0
++    MaxSnapshot = 0
++    SA = s1
++    SB = s2
++    SC = s3
++CHECK_DEADLOCK FALSE
++CONSTRAINT GuideLateJoin
++INVARIANTS
++    NotEarlyAckReached
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/Repair-canary-runexit.cfg repaired/Repair-canary-runexit.cfg
+--- provisional/Repair-canary-runexit.cfg	1970-01-01 00:00:00.000000000 +0000
++++ repaired/Repair-canary-runexit.cfg	2026-12-22 05:17:40.402677516 +0000
+@@ -0,0 +1,17 @@
++\* R2 reachability canary under IsoSpec (learners leave their role only from RUNNING).
++SPECIFICATION IsoSpec
++CONSTANTS
++    Server = {s1, s2, s3}
++    Txn = {t1}
++    MaxEpoch = 2
++    Nil = Nil
++    MaxCrash = 0
++    MaxDrop = 0
++    MaxSnapshot = 0
++    SA = s1
++    SB = s2
++    SC = s3
++CHECK_DEADLOCK FALSE
++CONSTRAINT GuideLateJoin
++INVARIANTS
++    NotShortTreeAfterRunningExit
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/Repair-canary-uncounted.cfg repaired/Repair-canary-uncounted.cfg
+--- provisional/Repair-canary-uncounted.cfg	1970-01-01 00:00:00.000000000 +0000
++++ repaired/Repair-canary-uncounted.cfg	2026-12-22 04:54:46.995966638 +0000
+@@ -0,0 +1,18 @@
++\* REPAIR R1 reachability: learner served after its NEWLEADER ACK was never
++\* counted (expected violation = witness).
++SPECIFICATION MCSpec
++CONSTANTS
++    Server = {s1, s2, s3}
++    Txn = {t1}
++    MaxEpoch = 1
++    Nil = Nil
++    MaxCrash = 0
++    MaxDrop = 0
++    MaxSnapshot = 0
++    SA = s1
++    SB = s2
++    SC = s3
++CHECK_DEADLOCK FALSE
++CONSTRAINT GuideLateJoin
++INVARIANTS
++    NotUpToDateAfterUncountedAckReached
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/RepairCheck.tla repaired/RepairCheck.tla
+--- provisional/RepairCheck.tla	1970-01-01 00:00:00.000000000 +0000
++++ repaired/RepairCheck.tla	2026-12-22 05:17:40.398677423 +0000
+@@ -0,0 +1,19 @@
++---------------------------- MODULE RepairCheck ----------------------------
++(* Bounded-depth smoke checks used in this pilot (not part of the model).  *)
++EXTENDS Update
++SmokeDepth == DepthBound(18)
++\* Prune exits from State.INITIAL so that only exits from RUNNING remain
++\* (isolates the ExitHist RUNNING branch, repair R2).
++NoInitialExit == \A s \in Server : ~(zkState[s] = "initial" /\ zkState'[s] = "none")
++\* Stronger isolation: a following server may leave its role only from RUNNING.
++NoNonRunningLearnerExit ==
++    \A s \in Server : ~(role[s] = "following" /\ zkState[s] /= "running" /\ role'[s] = "looking")
++\* TLC still checks invariants on states cut by ACTION_CONSTRAINT, so the
++\* isolation is built into the next-state relation instead.
++IsoSpec == MCInit /\ [][MCNext /\ NoNonRunningLearnerExit]_mcAllVars
++\* R2 canary (under IsoSpec): after a role exit from RUNNING the looking
++\* server's tree is shorter than its queued log (expected violated only in
++\* the repaired model).
++NotShortTreeAfterRunningExit ==
++    \A s \in Server : (up[s] /\ role[s] = "looking") => IsPrefix(queued[s], recovered[s])
++=============================================================================
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/Repair-discharge.cfg repaired/Repair-discharge.cfg
+--- provisional/Repair-discharge.cfg	1970-01-01 00:00:00.000000000 +0000
++++ repaired/Repair-discharge.cfg	2026-12-22 05:20:56.522097801 +0000
+@@ -0,0 +1,21 @@
++\* Depth-bounded (SmokeDepth) variant of Update-discharge.cfg.
++SPECIFICATION MCSpec
++CONSTANTS
++    Server = {s1, s2, s3}
++    Txn = {t1}
++    MaxEpoch = 2
++    Nil = Nil
++    MaxCrash = 1
++    MaxDrop = 1
++    MaxSnapshot = 1
++    SA = s1
++    SB = s2
++    SC = s3
++CHECK_DEADLOCK FALSE
++SYMMETRY ModelSymmetry
++CONSTRAINT SmokeDepth
++
++INVARIANTS
++    TypeOK
++PROPERTIES
++    DischargeContext
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/Repair-hunt-epoch-runexit2.cfg repaired/Repair-hunt-epoch-runexit2.cfg
+--- provisional/Repair-hunt-epoch-runexit2.cfg	1970-01-01 00:00:00.000000000 +0000
++++ repaired/Repair-hunt-epoch-runexit2.cfg	2026-12-22 05:11:28.425206395 +0000
+@@ -0,0 +1,21 @@
++\* R2 isolation hunt: Update-hunt-epoch-nocrash; learners may leave their role only from RUNNING.
++SPECIFICATION IsoSpec
++CONSTANTS
++    Server = {s1, s2, s3}
++    Txn = {t1}
++    MaxEpoch = 3
++    Nil = Nil
++    MaxCrash = 0
++    MaxDrop = 0
++    MaxSnapshot = 0
++    SA = s1
++    SB = s2
++    SC = s3
++CHECK_DEADLOCK FALSE
++
++CONSTRAINT GuideEpochs
++INVARIANTS
++    TypeOK
++    EpochHistoryRecoverable
++PROPERTIES
++    HistoryPositionsMonotonicExceptRecovery
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/Repair-sim2.cfg repaired/Repair-sim2.cfg
+--- provisional/Repair-sim2.cfg	1970-01-01 00:00:00.000000000 +0000
++++ repaired/Repair-sim2.cfg	2026-12-22 05:04:32.710214617 +0000
+@@ -0,0 +1,31 @@
++\* Simulation config: Update-full invariants minus NoSyncException (known real NPE defect).
++SPECIFICATION MCSpec
++CONSTANTS
++    Server = {s1, s2, s3}
++    Txn = {t1}
++    MaxEpoch = 2
++    Nil = Nil
++    MaxCrash = 1
++    MaxDrop = 1
++    MaxSnapshot = 1
++    SA = s1
++    SB = s2
++    SC = s3
++CHECK_DEADLOCK FALSE
++
++INVARIANTS
++    TypeOK
++    MCTypeOK
++    ElectionSafety
++    OneActiveLeaderPerEpoch
++    CommittedHistoriesPrefix
++    ApplyRequiresCommitCertificate
++    PipelinePrefix
++    EpochHistoryConsistency
++    SyncCompletionJustified
++    EpochHistoryRecoverable
++    CommittedNeverLost
++PROPERTIES
++    HistoryPositionsMonotonicExceptRecovery
++    NewLeaderAckDurable
++    LeaderCompleteness
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/Repair-sim.cfg repaired/Repair-sim.cfg
+--- provisional/Repair-sim.cfg	1970-01-01 00:00:00.000000000 +0000
++++ repaired/Repair-sim.cfg	2026-12-22 05:04:14.438812925 +0000
+@@ -0,0 +1,32 @@
++\* Simulation (random-walk) config used by this pilot; same invariants as Update-full.
++SPECIFICATION MCSpec
++CONSTANTS
++    Server = {s1, s2, s3}
++    Txn = {t1}
++    MaxEpoch = 2
++    Nil = Nil
++    MaxCrash = 1
++    MaxDrop = 1
++    MaxSnapshot = 1
++    SA = s1
++    SB = s2
++    SC = s3
++CHECK_DEADLOCK FALSE
++
++INVARIANTS
++    TypeOK
++    MCTypeOK
++    ElectionSafety
++    OneActiveLeaderPerEpoch
++    CommittedHistoriesPrefix
++    ApplyRequiresCommitCertificate
++    PipelinePrefix
++    EpochHistoryConsistency
++    SyncCompletionJustified
++    NoSyncException
++    EpochHistoryRecoverable
++    CommittedNeverLost
++PROPERTIES
++    HistoryPositionsMonotonicExceptRecovery
++    NewLeaderAckDurable
++    LeaderCompleteness
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/Repair-sim-runexit.cfg repaired/Repair-sim-runexit.cfg
+--- provisional/Repair-sim-runexit.cfg	1970-01-01 00:00:00.000000000 +0000
++++ repaired/Repair-sim-runexit.cfg	2026-12-22 05:14:32.121383525 +0000
+@@ -0,0 +1,20 @@
++\* R2 isolation simulation: learners leave their role only from RUNNING; no guidance.
++SPECIFICATION IsoSpec
++CONSTANTS
++    Server = {s1, s2, s3}
++    Txn = {t1}
++    MaxEpoch = 3
++    Nil = Nil
++    MaxCrash = 0
++    MaxDrop = 0
++    MaxSnapshot = 0
++    SA = s1
++    SB = s2
++    SC = s3
++CHECK_DEADLOCK FALSE
++
++INVARIANTS
++    TypeOK
++    EpochHistoryRecoverable
++PROPERTIES
++    HistoryPositionsMonotonicExceptRecovery
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/Repair-smoke.cfg repaired/Repair-smoke.cfg
+--- provisional/Repair-smoke.cfg	1970-01-01 00:00:00.000000000 +0000
++++ repaired/Repair-smoke.cfg	2026-12-22 04:54:46.996966659 +0000
+@@ -0,0 +1,28 @@
++\* Depth-bounded smoke check of the repaired model (not a full campaign).
++SPECIFICATION MCSpec
++CONSTANTS
++    Server = {s1, s2, s3}
++    Txn = {t1}
++    MaxEpoch = 2
++    Nil = Nil
++    MaxCrash = 1
++    MaxDrop = 1
++    MaxSnapshot = 1
++    SA = s1
++    SB = s2
++    SC = s3
++CHECK_DEADLOCK FALSE
++SYMMETRY ModelSymmetry
++CONSTRAINT SmokeDepth
++INVARIANTS
++    TypeOK
++    MCTypeOK
++    ElectionSafety
++    OneActiveLeaderPerEpoch
++    CommittedHistoriesPrefix
++    ApplyRequiresCommitCertificate
++    PipelinePrefix
++    EpochHistoryConsistency
++    SyncCompletionJustified
++PROPERTIES
++    HistoryPositionsMonotonicExceptRecovery
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/Trace.tla repaired/Trace.tla
+--- provisional/Trace.tla	2026-12-22 04:01:17.438708528 +0000
++++ repaired/Trace.tla	2026-12-22 04:54:26.168519281 +0000
+@@ -173,7 +173,7 @@
+     /\ lq' = [lq EXCEPT ![Node] = <<NeededPacket>>]
+     /\ UNCHANGED <<electionVars, histVars, commitVars,
+                    syncMode, syncSource, syncJustified, pnc, pcm, toLog,
+-                   syncStage, hstage, nlAcked, zkState,
++                   syncStage, hstage, nlAcked, hfirst, zkState,
+                    usedTxn, rollbackAuthorized, syncTarget, epochTarget, syncError>>
+     /\ UNCHANGED <<l, latestLeader>>
+ 
+@@ -416,6 +416,8 @@
+                         [] OTHER -> syncStage
+        /\ hstage' = hstage
+        /\ nlAcked' = IF exiting THEN [nlAcked EXCEPT ![Node] = {}] ELSE nlAcked
++       /\ hfirst' = IF exiting \/ EventName = "SyncSelected"
++                    THEN [hfirst EXCEPT ![Node] = "none"] ELSE hfirst
+        /\ zkState' = CASE exiting -> [zkState EXCEPT ![Node] = "none"]
+                        [] leaderUp -> [zkState EXCEPT ![Node] = "running"]
+                        [] OTHER -> zkState
+@@ -514,6 +516,7 @@
+     /\ toLog = [s \in Server |-> FALSE]
+     /\ syncStage = [s \in Server |-> "none"]
+     /\ nlAcked = [s \in Server |-> {}]
++    /\ hfirst = [s \in Server |-> "none"]
+     /\ syncTarget = [s \in Server |-> <<>>]
+     /\ epochTarget = [s \in Server |-> <<>>]
+     /\ syncError = {}
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/Update.tla repaired/Update.tla
+--- provisional/Update.tla	2026-12-22 04:01:17.508710030 +0000
++++ repaired/Update.tla	2026-12-22 04:54:46.990966530 +0000
+@@ -61,6 +61,7 @@
+     \/ \E s \in Server : MCLearnerProposal(s)
+     \/ \E s \in Server : MCLearnerCommit(s)
+     \/ \E m \in messages : MCLeaderReceiveNewLeaderAck(m)
++    \/ \E l, s \in Server : MCLeaderReceiveEarlyAck(l, s)
+     \/ \E l \in Server : MCLeaderBroadcast(l)
+     \/ \E l, s \in Server : MCLeaderQueueUpToDate(l, s)
+     \/ \E s \in Server : MCEnterBroadcast(s)
+@@ -82,8 +83,8 @@
+ 
+ (***************************************************************************)
+ (* EnvUpdate: rely for the omitted context.  It may replace one server's   *)
+-(* snapshot by its applied tree, or remove one message; nothing else       *)
+-(* (MC counters/canaries may record the event).                            *)
++(* snapshot by its in-memory tree (DbPos), or remove one message; nothing  *)
++(* else (MC counters/canaries may record the event).                       *)
+ (***************************************************************************)
+ EnvFrame ==
+     /\ UNCHANGED <<electionVars, proposed, queued, appended, durable, committed,
+@@ -100,8 +101,9 @@
+ EnvUpdate ==
+     /\ EnvFrame
+     /\ \/ /\ UNCHANGED messages
+-          /\ \E s \in Server : /\ up[s] /\ zkState[s] = "running"
+-                               /\ snapshot' = [snapshot EXCEPT ![s] = applied[s]]
++          \* REPAIR R3: matches base!TakeSnapshot (INITIAL state, tree DbPos).
++          /\ \E s \in Server : /\ up[s] /\ zkState[s] \in {"initial", "running"}
++                               /\ snapshot' = [snapshot EXCEPT ![s] = DbPos(s)]
+        \/ /\ UNCHANGED snapshot
+           /\ \E m \in messages : messages' = messages \ {m}
+ 

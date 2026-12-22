@@ -1,0 +1,131 @@
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/base.tla repaired/base.tla
+--- provisional/base.tla	2026-12-21 17:34:53.221108674 +0000
++++ repaired/base.tla	2026-12-22 04:13:58.838719902 +0000
+@@ -21,6 +21,14 @@
+ (*  - R4 restart/startup leadership requires membership containment;       *)
+ (*  - R5 handle_vote_req saves only a strictly greater vote and updates    *)
+ (*    last_seen_vote monotonically.                                        *)
++(* AUDIT REPAIRS (out/report.md; baseline preserved in new/spec):          *)
++(*  - A1 (MC.tla) MCTransfer accepts any receiver vote as `from`;          *)
++(*  - A2 ReceiveAppend promotes the previous effective membership to       *)
++(*    committed (MembershipState::append);                                 *)
++(*  - A3 ReceiveVoteResponseOther requires a live candidate                *)
++(*    (RaftCore does_vote_match filter);                                   *)
++(*  - A4 Restart derives committed membership like                         *)
++(*    StorageHelper::get_membership.                                       *)
+ (***************************************************************************)
+ 
+ EXTENDS Integers, Sequences, FiniteSets, TLC
+@@ -541,10 +549,17 @@
+                     voteGrants>>
+     /\ selfRespPending' = [selfRespPending EXCEPT ![n] = IF peer = n THEN FALSE ELSE @]
+ 
+-\* A response whose vote is not the candidate's (rejection, stale response,
+-\* or no candidate): only update_last_seen (engine_impl.rs:357-380).
++\* A response whose vote is not the candidate's (rejection): only
++\* update_last_seen (engine_impl.rs:357-380).
++\* AUDIT REPAIR A3: RaftCore forwards a VoteResponse to handle_vote_resp only
++\* when does_vote_match(sender_vote) holds, i.e. a live Candidate exists whose
++\* vote is the request's vote (core/raft_core.rs:1260, 1524-1549); stale
++\* responses and responses with no candidate are dropped before
++\* update_last_seen.  (A committed self SaveVote response matching the
++\* Leader reaches handle_vote_resp but update_last_seen is then a no-op.)
+ ReceiveVoteResponseOther(n, t, owner, c) ==
+     /\ up[n]
++    /\ candidate[n]
+     /\ ~(candidate[n] /\ t = candidateTerm[n] /\ owner = candidateNode[n] /\ ~c)
+     /\ LET seenUp == VoteLE(lastSeenTerm[n], lastSeenNode[n], lastSeenCommitted[n], t, owner, c)
+        IN /\ lastSeenTerm' = [lastSeenTerm EXCEPT ![n] = IF seenUp THEN t ELSE @]
+@@ -645,6 +660,15 @@
+            lastM == IF hasM THEN MaxElem(mps) ELSE 0
+            newCfg == IF hasM THEN ents[lastM].cfg ELSE configs[n]
+            newLrn == IF hasM THEN ents[lastM].learners ELSE learners[n]
++           \* AUDIT REPAIR A2: MembershipState::append promotes the previous
++           \* effective config to committed (raft_state/membership_state/
++           \* mod.rs:137-151); append_membership applies the last two
++           \* membership entries of the suffix in order (following_handler/
++           \* mod.rs:219-243).
++           twoM == Cardinality(mps) >= 2
++           prevM == IF twoM THEN MaxElem(mps \ {lastM}) ELSE 0
++           newComIdx == IF twoM THEN LastIndex(n) + prevM ELSE effectiveIndex[n]
++           newComCfg == IF twoM THEN ents[prevM].cfg ELSE configs[n]
+        IN
+        /\ voteTerm' = [voteTerm EXCEPT ![n] = vt]
+        /\ voteNode' = [voteNode EXCEPT ![n] = vo]
+@@ -659,6 +683,10 @@
+                                 ![n] = IF hasM THEN LastIndex(n) + lastM ELSE @]
+        /\ configs' = [configs EXCEPT ![n] = newCfg]
+        /\ learners' = [learners EXCEPT ![n] = newLrn]
++       /\ committedMembershipIndex' = [committedMembershipIndex EXCEPT
++                                          ![n] = IF hasM THEN newComIdx ELSE @]
++       /\ committedConfigs' = [committedConfigs EXCEPT
++                                 ![n] = IF hasM THEN newComCfg ELSE @]
+        /\ role' = [role EXCEPT ![n] = IF n \in Voters(newCfg) THEN "Follower" ELSE "Learner"]
+        /\ pendingVoteSave' = [pendingVoteSave EXCEPT
+                                    ![n] = IF greater THEN TRUE ELSE @]
+@@ -671,7 +699,6 @@
+     /\ UNCHANGED <<up, pendingVoteSend, durableVoteTerm, durableVoteNode,
+                     durableVoteCommitted, commitIndex, submittedIndex,
+                     flushedIndex, appliedIndex, durableLogs, durableCommit,
+-                    committedMembershipIndex, committedConfigs,
+                     candidateTerm, candidateNode,
+                     candidateConfigs, granters, leaderConfigs, leaderGrants,
+                     match, staleResponseSeen, netVars, panicked>>
+@@ -814,6 +841,12 @@
+                     staleResponseSeen, leaseEnabled, voteReqs, voteGrants,
+                     panicked, acceptedVoteIO>>
+ 
++RestartCommittedPos(ds, applied) ==
++    LET after == {p \in MembershipPositions(ds) : p - 1 > applied}
++    IN IF Cardinality(after) >= 2
++       THEN MaxElem(after \ {MaxElem(after)})
++       ELSE MaxElem({p \in MembershipPositions(ds) : p - 1 <= applied})
++
+ Restart(n) ==
+     /\ ~up[n]
+     /\ ~panicked[n]
+@@ -838,10 +871,15 @@
+        /\ flushedIndex' = [flushedIndex EXCEPT ![n] = li]
+        /\ commitIndex' = [commitIndex EXCEPT ![n] = durableCommit[n]]
+        /\ effectiveIndex' = [effectiveIndex EXCEPT ![n] = MaxElem(MembershipPositions(ds)) - 1]
++       \* AUDIT REPAIR A4: StorageHelper::get_membership (storage/helper.rs:
++       \* 189-257): with two membership entries after last_applied, committed
++       \* is the second-to-last; otherwise committed is the state machine's
++       \* (last applied) membership.
+        /\ committedMembershipIndex' = [committedMembershipIndex EXCEPT
+-                                          ![n] = MaxElem({p \in MembershipPositions(ds) : p - 1 <= durableCommit[n]}) - 1]
++                                          ![n] = RestartCommittedPos(ds, appliedIndex[n]) - 1]
+        /\ configs' = [configs EXCEPT ![n] = em.cfg]
+-       /\ committedConfigs' = [committedConfigs EXCEPT ![n] = em.cfg]
++       /\ committedConfigs' = [committedConfigs EXCEPT
++                                 ![n] = ds[RestartCommittedPos(ds, appliedIndex[n])].cfg]
+        /\ learners' = [learners EXCEPT ![n] = em.learners]
+        /\ candidate' = [candidate EXCEPT ![n] = FALSE]
+        /\ granters' = [granters EXCEPT ![n] = {}]
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/MC.tla repaired/MC.tla
+--- provisional/MC.tla	2026-12-21 17:34:53.231108889 +0000
++++ repaired/MC.tla	2026-12-22 04:10:51.781764649 +0000
+@@ -45,14 +45,17 @@
+ \* code: raft/mod.rs:645-703 (Raft::transfer_leader), core/raft_core.rs:1190-1202
+ \* update: Update!AffectedActions
+ \* The public API forwards (from, to) to every node it is called on; `from`
+-\* is the transferring Leader's (committed) vote.  Only the receiving node's
+-\* own vote matters to the handler, so a delivered message has an effect iff
+-\* the receiver still holds that committed vote; the ignored branch is a
+-\* stutter and is omitted here (it is replayed by Trace.tla).
++\* is an arbitrary caller-supplied Vote (raft/mod.rs:645-650 has no check),
++\* and the handler compares the full Vote including `committed`
++\* (raft_core.rs:1194).  A delivered message has an effect iff the receiver
++\* holds exactly `from`; the ignored branch is a stutter and is omitted here
++\* (it is replayed by Trace.tla).
++\* AUDIT REPAIR A1: the provisional update required voteCommitted[n] and
++\* passed committed = TRUE, refusing code-allowed transfers whose `from` is a
++\* non-committed vote (e.g. a candidate's or granted vote).
+ MCTransfer(n, to) ==
+     /\ transferCount < TransferLimit
+-    /\ voteCommitted[n]
+-    /\ TransferLeader(n, voteTerm[n], voteNode[n], TRUE, to)
++    /\ TransferLeader(n, voteTerm[n], voteNode[n], voteCommitted[n], to)
+     /\ transferCount' = transferCount + 1
+     /\ UNCHANGED <<electionCount, appendCount, replicateCount, membershipCount,
+                    ackCount, crashCount, staleCount>>

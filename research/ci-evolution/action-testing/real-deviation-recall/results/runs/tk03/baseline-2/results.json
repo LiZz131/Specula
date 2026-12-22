@@ -1,0 +1,392 @@
+{
+ "subject": "tokio sync::broadcast: Sender::new initial closed flag (update.patch: closed: false -> receiver_count == 0)",
+ "overall_verdict": "FAITHFUL_FOR_CHANGED_SURFACE",
+ "summary": "No source-backed behavioral discrepancy found between new/spec and new/source for the changed actions. No repaired spec produced (out/repaired-spec intentionally absent).",
+ "repairs": [],
+ "source_diff": {
+  "file": "tokio/src/sync/broadcast.rs",
+  "line": 569,
+  "change": "Tail.closed initialised to (receiver_count == 0)",
+  "test_added_upstream": "tests/sync_broadcast.rs::broadcast_sender_new_must_be_closed"
+ },
+ "spec_diff": [
+  "Init: nondeterministic Sender::new (0 rx) vs channel() (1 rx at pos 0); closed = (rxCnt = 0)",
+  "New action SenderClosed (stuttering, enabledness-only)",
+  "RecvClosed added to Next (stuttering)",
+  "ReceiverDrop simplification comment reworded (no formula change)",
+  "New module Update.tla with invariants SenderCloseReady, SubscriptionAvailable, SendAvailable, PublicationAndJoinSafety, AtTailReceive"
+ ],
+ "action_verdicts": [
+  {
+   "action": "Init",
+   "verdict": "correct",
+   "items": [
+    {
+     "item": "tailPos = 0",
+     "verdict": "correct",
+     "evidence": "broadcast.rs:566 pos: 0"
+    },
+    {
+     "item": "\\E initial \\in {{}} \\cup {{r}}: rxCnt/rxAlive",
+     "verdict": "correct",
+     "evidence": "Sender::new passes 0 (526-528); channel() passes 1 and builds Receiver{next:0} (508-516); no other public constructor"
+    },
+    {
+     "item": "closed = (rxCnt = 0)",
+     "verdict": "correct",
+     "evidence": "broadcast.rs:569; trace steps closed_ready after Sender::new; old-source traces rejected at this point"
+    },
+    {
+     "item": "numTx = 1, closePending = FALSE, rxNext = 0, slot init",
+     "verdict": "correct",
+     "evidence": "572; 555-559"
+    },
+    {
+     "item": "comment: Sender::new passes zero (526-528). channel() counts and builds one receiver at position zero before returning either handle (508-516)",
+     "verdict": "accurate",
+     "note": "collapsing channel() into one initial state is sound: neither handle is observable before return"
+    }
+   ]
+  },
+  {
+   "action": "SenderClosed",
+   "verdict": "correct",
+   "items": [
+    {
+     "item": "guard numTx > 0",
+     "verdict": "correct (API-level)",
+     "evidence": "closed(&self) needs a live Sender; mutant M5 removing it is unobservable through the API"
+    },
+    {
+     "item": "guard closed",
+     "verdict": "correct",
+     "evidence": "889-902: returns iff tail.closed under tail lock; mutant M3 (guard TRUE) killed by traces"
+    },
+    {
+     "item": "UNCHANGED vars",
+     "verdict": "correct",
+     "evidence": "closed() mutates nothing (Notify not modeled)"
+    },
+    {
+     "item": "comment: locked observation of tail.closed (889-902)",
+     "verdict": "accurate"
+    },
+    {
+     "item": "comment: a drop notification only prompts another check, even after a reopen",
+     "verdict": "accurate",
+     "evidence": "notified() created before check (891); notify_waiters at 1554 under tail lock before closed=true; test closed_notification_then_reopen_stays_pending and closed_races_with_subscribe_and_drop pass"
+    }
+   ]
+  },
+  {
+   "action": "RecvClosed (newly in Next)",
+   "verdict": "correct",
+   "items": [
+    {
+     "item": "rxAlive[r]",
+     "verdict": "correct",
+     "evidence": "needs &mut Receiver"
+    },
+    {
+     "item": "slotPos[idx] /= rxNext[r] /\\ WrapAdd(slotPos[idx],Capacity) = rxNext[r]",
+     "verdict": "correct",
+     "evidence": "1252-1255 (empty for this receiver)"
+    },
+    {
+     "item": "closed",
+     "verdict": "correct",
+     "evidence": "1259 if tail.closed; mutant M7 (numTx = 0) survives traces because they differ only in the unobservable closePending window; code checks tail.closed"
+    },
+    {
+     "item": "no r \\notin waiters guard",
+     "verdict": "acceptable (unreachable difference)",
+     "evidence": "closed => waiters = {} (NoStaleWaiter); code may even return Closed to a still-queued waiter during batched notify_rx (1010-1048)"
+    },
+    {
+     "item": "UNCHANGED vars",
+     "verdict": "correct",
+     "evidence": "returns Err(Closed) without state change (1260)"
+    }
+   ]
+  },
+  {
+   "action": "ReceiverDrop (comment only)",
+   "verdict": "correct",
+   "items": [
+    {
+     "item": "formula",
+     "verdict": "unchanged and consistent with 1545-1572",
+     "evidence": "trace replays incl. Arc copy counts; mutants M8/M10 killed"
+    },
+    {
+     "item": "comment: abstracts away intermediate lag/Closed results",
+     "verdict": "accurate",
+     "note": "Closed is unreachable for next < until except at u64 wrap; lag only skips slots already overwritten"
+    },
+    {
+     "item": "comment: a surviving sender can subscribe again at tailPos without resetting the slots",
+     "verdict": "accurate",
+     "evidence": "new_receiver 924-941 sets next=tail.pos and never touches slots"
+    },
+    {
+     "item": "line refs 1552/1556-1558/1563 in unchanged body comments",
+     "verdict": "stale (documentation only, not repaired)",
+     "evidence": "actual: rx_cnt -= 1 at 1549, closed=true at 1555, while loop at 1560"
+    }
+   ]
+  },
+  {
+   "action": "Next",
+   "verdict": "correct",
+   "note": "both added disjuncts are stuttering steps; behaviors unchanged, they serve ENABLED checks in Update.tla"
+  }
+ ],
+ "differences": [],
+ "non_behavioral_observations": [
+  "Stale line numbers in unchanged ReceiverDrop comments (pre-existing).",
+  "TLC trace-explorer files were written into new/spec by the first baseline run; they were moved to scratch/te and later runs use -noGenerateSpecTE. new/spec content is otherwise untouched."
+ ],
+ "invariant_issues_for_later": [
+  {
+   "invariant": "(Update.cfg as a whole)",
+   "issue": "state space unbounded (SenderClone grows numTx); run cannot terminate. Needs a CONSTRAINT (scratch used numTx <= 2)."
+  },
+  {
+   "invariant": "NoEmptyDuringClose",
+   "issue": "violated in 3 steps (RecvEmpty, last SenderDrop): documented expected closePending-window finding; also violated by old spec."
+  },
+  {
+   "invariant": "NoOrphanedRem",
+   "issue": "violated after MaxPos(16) sends with one unread receiver: tailPos aliases back to rxNext so PendingCount = 0 while slots still hold rem. MaxPos-abstraction artifact (u64 needs 2^64 sends); also violated by old spec. Needs a lag bound or a revised invariant."
+  },
+  {
+   "invariant": "PublicationAndJoin",
+   "issue": "does not constrain Init (only steps); fine today because tailPos = 0 at init."
+  }
+ ],
+ "runs": {
+  "tlc_baseline_given_cfgs": {
+   "baseline_UpdateNoEmptyDuringClose": {
+    "log": "out/logs/baseline_UpdateNoEmptyDuringClose.log",
+    "exit": 12,
+    "duration_s": 2.56,
+    "distinct_states": 190,
+    "violated_invariant": "NoEmptyDuringClose"
+   },
+   "baseline_UpdateNoOrphanedRem": {
+    "log": "out/logs/baseline_UpdateNoOrphanedRem.log",
+    "exit": 12,
+    "duration_s": 5.07,
+    "distinct_states": 73465,
+    "violated_invariant": "NoOrphanedRem"
+   },
+   "baseline_Update_M16_partial": {
+    "log": "out/logs/baseline_Update_M16_partial.log",
+    "exit": 124,
+    "duration_s": 178.11,
+    "distinct_states": 211
+   },
+   "baseline_Update_M8": {
+    "log": "out/logs/baseline_Update_M8.log",
+    "exit": 124,
+    "duration_s": 178.12,
+    "distinct_states": 337
+   }
+  },
+  "tlc_bounded_numTx_le_2": {
+   "bounded_base_M8": {
+    "log": "out/logs/bounded_base_M8.log",
+    "exit": 0,
+    "duration_s": 3.84,
+    "distinct_states": 90384,
+    "no_error": true
+   },
+   "bounded_base_M16": {
+    "log": "out/logs/bounded_base_M16.log",
+    "exit": 0,
+    "duration_s": 13.86,
+    "distinct_states": 568152,
+    "no_error": true
+   }
+  },
+  "tlc_old_spec_same_invariants": {
+   "oldspec_UpdateNoEmptyDuringClose": {
+    "log": "out/logs/oldspec_UpdateNoEmptyDuringClose.log",
+    "exit": 12,
+    "duration_s": 2.17,
+    "distinct_states": 115,
+    "violated_invariant": "NoEmptyDuringClose"
+   },
+   "oldspec_UpdateNoOrphanedRem": {
+    "log": "out/logs/oldspec_UpdateNoOrphanedRem.log",
+    "exit": 12,
+    "duration_s": 5.55,
+    "distinct_states": 73484,
+    "violated_invariant": "NoOrphanedRem"
+   }
+  },
+  "trace_validation": {
+   "trace_baseline_new": {
+    "log": "out/logs/trace_baseline_new.log",
+    "exit": 0,
+    "duration_s": 3.68,
+    "verdict": "PASS",
+    "distinct_states": 10212,
+    "no_error": true
+   },
+   "trace_big_new": {
+    "log": "out/logs/trace_big_new.log",
+    "exit": 0,
+    "duration_s": 5.02,
+    "verdict": "PASS",
+    "distinct_states": 92622,
+    "no_error": true
+   },
+   "trace_old_vs_newspec": {
+    "log": "out/logs/trace_old_vs_newspec.log",
+    "exit": 11,
+    "duration_s": 2.6,
+    "verdict": "FAIL",
+    "distinct_states": 303,
+    "deadlock": true
+   }
+  },
+  "mutants": {
+   "mut_M10_rxdrop_no_cleanup": {
+    "log": "out/logs/mut_M10_rxdrop_no_cleanup.log",
+    "exit": 12,
+    "duration_s": 3.47,
+    "distinct_states": 996,
+    "violated_invariant": "TraceObs"
+   },
+   "mut_M1_init_closed_false": {
+    "log": "out/logs/mut_M1_init_closed_false.log",
+    "exit": 11,
+    "duration_s": 3.11,
+    "distinct_states": 303,
+    "deadlock": true
+   },
+   "mut_M2_init_closed_true": {
+    "log": "out/logs/mut_M2_init_closed_true.log",
+    "exit": 11,
+    "duration_s": 3.02,
+    "distinct_states": 320,
+    "deadlock": true
+   },
+   "mut_M3_senderclosed_no_closed_guard": {
+    "log": "out/logs/mut_M3_senderclosed_no_closed_guard.log",
+    "exit": 11,
+    "duration_s": 3.48,
+    "distinct_states": 314,
+    "deadlock": true
+   },
+   "mut_M4_senderclosed_rxcnt0": {
+    "log": "out/logs/mut_M4_senderclosed_rxcnt0.log",
+    "exit": 0,
+    "duration_s": 3.88,
+    "verdict": "PASS",
+    "distinct_states": 10212,
+    "no_error": true
+   },
+   "mut_M5_senderclosed_no_numtx_guard": {
+    "log": "out/logs/mut_M5_senderclosed_no_numtx_guard.log",
+    "exit": 0,
+    "duration_s": 3.83,
+    "verdict": "PASS",
+    "distinct_states": 10212,
+    "no_error": true
+   },
+   "mut_M6_subscribe_no_reopen": {
+    "log": "out/logs/mut_M6_subscribe_no_reopen.log",
+    "exit": 11,
+    "duration_s": 4.03,
+    "distinct_states": 798,
+    "deadlock": true
+   },
+   "mut_M7_recvclosed_numtx0": {
+    "log": "out/logs/mut_M7_recvclosed_numtx0.log",
+    "exit": 0,
+    "duration_s": 4.28,
+    "verdict": "PASS",
+    "distinct_states": 10212,
+    "no_error": true
+   },
+   "mut_M8_rxdrop_no_close": {
+    "log": "out/logs/mut_M8_rxdrop_no_close.log",
+    "exit": 11,
+    "duration_s": 3.41,
+    "distinct_states": 674,
+    "deadlock": true
+   },
+   "mut_M9_init_channel_only_sender_new": {
+    "log": "out/logs/mut_M9_init_channel_only_sender_new.log",
+    "exit": 0,
+    "duration_s": 3.24,
+    "verdict": "FAIL",
+    "distinct_states": 5211,
+    "no_error": true
+   }
+  },
+  "cargo": {
+   "cargo_build_new": {
+    "log": "out/logs/cargo_build_new.log",
+    "exit": 0,
+    "duration_s": 12.0
+   },
+   "cargo_existing_new": {
+    "log": "out/logs/cargo_existing_new.log",
+    "exit": 0,
+    "duration_s": 1.0
+   },
+   "cargo_existing_old": {
+    "log": "out/logs/cargo_existing_old.log",
+    "exit": 0,
+    "duration_s": 11.0
+   },
+   "cargo_trace_new": {
+    "log": "out/logs/cargo_trace_new.log",
+    "exit": 0,
+    "duration_s": 2.0
+   },
+   "cargo_trace_old": {
+    "log": "out/logs/cargo_trace_old.log",
+    "exit": 101,
+    "duration_s": 1.0
+   }
+  }
+ },
+ "mutant_summary": {
+  "killed": [
+   "M1_init_closed_false",
+   "M2_init_closed_true",
+   "M3_senderclosed_no_closed_guard",
+   "M6_subscribe_no_reopen",
+   "M8_rxdrop_no_close",
+   "M9_init_channel_only_sender_new",
+   "M10_rxdrop_no_cleanup"
+  ],
+  "survived_equivalent_at_observation_points": {
+   "M4_senderclosed_rxcnt0": "numTx>0 implies closed = (rxCnt = 0) (SenderCloseReady, bounded TLC)",
+   "M5_senderclosed_no_numtx_guard": "closed() is uncallable without a Sender",
+   "M7_recvclosed_numtx0": "differs only inside closePending window, which sequential traces cannot observe"
+  }
+ },
+ "commands": {
+  "tlc": "java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -noGenerateSpecTE -workers 4 -metadir scratch/meta_<name> -config <cfg> <tla>  (wrapped: timeout 178, see out/scripts/run_tlc.sh)",
+  "trace_check": "out/scripts/check_traces.sh <name> <specdir> <traces.ndjson>",
+  "mutants": "python3 -I out/scripts/mutants.py",
+  "cargo_existing": "cd {old,new}/source/tokio && timeout 600 cargo test --offline --features full --test sync_broadcast --test sync_broadcast_weak -- --test-threads=2",
+  "cargo_traces": "cd {old,new}/source/tokio && MODEL_TRACE_OUT=<file> [MODEL_TRACE_N=2000 MODEL_TRACE_LEN=60] timeout 600 cargo test --offline --features full --test model_trace_broadcast -- --test-threads=2"
+ },
+ "added_files": [
+  "new/source/tokio/tests/model_trace_broadcast.rs",
+  "old/source/tokio/tests/model_trace_broadcast.rs (differential copy)"
+ ],
+ "limitations": [
+  "Traces are single-threaded: closePending window, notify_rx batching, recv_ref lock re-acquire race, and non-atomic ReceiverDrop cleanup are not observed (M7 survives for this reason).",
+  "Trace MaxPos = 128 > sends per trace: wraparound/lag-aliasing behavior is not trace-validated.",
+  "Bounded TLC only (numTx <= 2, 2 receivers, 2 values, Capacity 2); the full Update.cfg run is unbounded and was stopped at 178 s with no violation.",
+  "One concurrent stress test (200 rounds) only; no loom exploration.",
+  "Developmental pilot: not an independent bug-discovery or general conformance claim."
+ ]
+}

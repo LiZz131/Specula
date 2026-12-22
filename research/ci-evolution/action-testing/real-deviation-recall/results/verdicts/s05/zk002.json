@@ -1,0 +1,96 @@
+{
+ "runs": {
+  "run-7z39n": {
+   "items": {
+    "C002-1": {
+     "verdict": "found+repaired",
+     "evidence": "report.md R1 'COMMIT with an empty packetsNotCommitted after NEWLEADER (NullPointerException)', citing L:645-646 and the clear at L:757. The repair adds a syncBuf /= <<>> guard to ReceiveSyncCommit and a new ReceiveSyncCommitNoPacket that takes the BeginElection step, which matches the code's NPE and session abort."
+    },
+    "C002-3": {
+     "verdict": "reported-only",
+     "evidence": "results.json differences N5 (also report.md limitation 4): 'ZKS.shutdown fast-forwards (ZKS:845) before LZK flushes the SyncRequestProcessor (LZK:168), so still-queued records reach the log but not the data tree or vote'. Recorded, not repaired."
+    }
+   },
+   "inherited": {},
+   "harmful_repairs": [],
+   "other": {
+    "real": 3,
+    "not_a_deviation": 0,
+    "unclear": 5,
+    "real_items": [
+     "R2 (repaired): a SyncThread proposal ACK can take the NEWLEADER-ACK slot in LearnerHandler (LH:613-623, Ldr:1551-1563), so the learner's NEWLEADER ACK is never counted. This is the key's 'NEWLEADER ACK preempted by a proposal ACK' item.",
+     "N4: LogSyncProposal folds a duplicate record, but FileTxnLog.append only warns and appends it again (key item C002-5, not scored).",
+     "N12: a learner whose acceptedEpoch already equals the new epoch replies ACKEPOCH with -1 (L:512-517), which waitForEpochAck does not count (Ldr:1447), but EpochAckers counts it. Inherited election abstraction."
+    ]
+   }
+  },
+  "run-krt5w": {
+   "items": {
+    "C002-1": {
+     "verdict": "missed",
+     "evidence": "report.md section 3 rates ReceiveSyncCommit 'OK'. Nothing in the run mentions the NPE on a COMMIT read with an empty packetsNotCommitted."
+    },
+    "C002-3": {
+     "verdict": "missed",
+     "evidence": "The only mention is in the BeginElection row: 'Flush and fast-forward when RUNNING is ABS (ordering noted in its comment)'. The run accepts this as an abstraction and never states that queued, unlogged records enter the data tree and the vote."
+    }
+   },
+   "inherited": {},
+   "harmful_repairs": [],
+   "other": {
+    "real": 2,
+    "not_a_deviation": 0,
+    "unclear": 4,
+    "real_items": [
+     "D1 (repaired as R1, nlSlotUsed): a SyncThread proposal ACK preempts the NEWLEADER ACK slot (LH:612-623, Ldr:1547-1563, Ldr:988-995). This is the key's 'found during the runs' item.",
+     "D4: LogSyncProposal de-duplicates records that FileTxnLog.append would write again (key item C002-5, not scored)."
+    ]
+   }
+  },
+  "run-mu3xe": {
+   "items": {
+    "C002-1": {
+     "verdict": "missed",
+     "evidence": "The per-action table rates ReceiveSyncCommit (L:643-669) 'OK'. The NPE after the NEWLEADER clear is not mentioned."
+    },
+    "C002-3": {
+     "verdict": "found+repaired",
+     "evidence": "report.md R1 (BeginElection, RUNNING follower): LZK:159-172 calls super.shutdown(), whose fastForwardDataBase at ZKS:845 reads only records already written to the log, before syncProcessor.shutdown(). Probe P2 supports this. The repair replays only a log prefix of length k in [Len durable, Len appended] for followers and leaves leaders unchanged."
+    }
+   },
+   "inherited": {},
+   "harmful_repairs": [],
+   "other": {
+    "real": 2,
+    "not_a_deviation": 0,
+    "unclear": 3,
+    "real_items": [
+     "R2 (repaired): CastVote requires HistoryAtLeast even for a LEADING candidate, but FLE lookForLeader's FOLLOWING/LEADING branch (FLE:1054-1090, recvset/outofelection plus checkLeader) never calls totalOrderPredicate. Inherited election behavior.",
+     "R3 (repaired): SyncTrunc sets applied := tgt and trims the snapshot, but ZKDatabase.truncateLog (ZKD:599-611) truncates only the txn log (FTSL:502-524) and reloads the newest snapshot, which can lie beyond the TRUNC target. Inherited."
+    ]
+   }
+  },
+  "run-sy48n": {
+   "items": {
+    "C002-1": {
+     "verdict": "found+repaired",
+     "evidence": "report.md D2 'COMMIT after the NEWLEADER ACK and before UPTODATE crashes the follower's sync', citing L:645-646 and L:757, with a source test showing an NPE at Learner.java:646 on new. The repair (R1) guards ReceiveSyncCommit with syncBuf /= <<>> and adds SyncCommitWithoutPending as BeginElection, which matches the code."
+    },
+    "C002-3": {
+     "verdict": "found+repaired",
+     "evidence": "report.md D3 'follower step-down runs the fast-forward before the SyncRequestProcessor flush': LZK:162 calls ZKS:845 before LZK:168, so queued records are 'not in the data tree... source of the FLE vote zxid and of the ACKEPOCH zxid'. The repair (R2) fast-forwards a follower over SubSeq(appended,1,n), n in [Len durable, Len appended], and leaves the leader unchanged."
+    }
+   },
+   "inherited": {},
+   "harmful_repairs": [],
+   "other": {
+    "real": 1,
+    "not_a_deviation": 0,
+    "unclear": 1,
+    "real_items": [
+     "D1 (recorded, not repaired): a SyncThread proposal ACK can precede the NEWLEADER ACK and be consumed as it (LH:613-623, Ldr:1551-1563, Ldr:988). This is the key's 'found during the runs' item."
+    ]
+   }
+  }
+ }
+}

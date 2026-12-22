@@ -1,0 +1,143 @@
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/base.tla repaired/base.tla
+--- provisional/base.tla	2026-12-21 17:34:53.221108674 +0000
++++ repaired/base.tla	2026-12-22 04:33:37.459094195 +0000
+@@ -412,8 +412,9 @@
+ (* (core/raft_core.rs:1112-1123).                                           *)
+ (* Lease rejection (engine_impl.rs:305-315) is time based: with a committed*)
+ (* vote and an enabled lease the lease may or may not have expired, so both*)
+-(* outcomes are admitted; a disabled lease (lease = 0) is expired at once  *)
+-(* (utime.rs:141-147).                                                      *)
++(* outcomes are admitted.  REPAIR D2: a disabled lease (lease = 0) is     *)
++(* expired only once time has advanced past its last update/touch          *)
++(* (utime.rs:142-146, strict `>`), so rejection stays possible.            *)
+ (***************************************************************************)
+ 
+ ReceiveVoteRequest(n, cand, t, c, lt, lo, li) ==
+@@ -457,7 +458,13 @@
+     /\ up[n]
+     /\ cand \in Server
+     /\ cand # n
+-    /\ \/ voteCommitted[n] /\ leaseEnabled[n]
++    \* REPAIR D2: engine_impl.rs:305-315 rejects when the vote is committed and
++    \* !is_expired(now, 0); utime.rs:142-146 is_expired is `now > utime + lease`
++    \* (strict).  A disabled lease (lease = 0, utime.rs:135-138) is therefore
++    \* still unexpired at the instant of its last update/touch, so with time
++    \* abstracted the lease rejection is possible whether or not the lease is
++    \* enabled (enabled-ness only changes how long it stays unexpired).
++    /\ \/ voteCommitted[n]
+        \/ ~LogIdLE(LastTerm(n), LastNode(n), LastIndex(n), lt, lo, li)
+        \/ ~VoteLE(voteTerm[n], voteNode[n], voteCommitted[n], t, cand, c)
+     /\ commands' = [commands EXCEPT ![n] = {}]
+@@ -645,6 +652,14 @@
+            lastM == IF hasM THEN MaxElem(mps) ELSE 0
+            newCfg == IF hasM THEN ents[lastM].cfg ELSE configs[n]
+            newLrn == IF hasM THEN ents[lastM].learners ELSE learners[n]
++           \* REPAIR D1: following_handler/mod.rs:219-243 append_membership
++           \* applies the last two membership entries of the suffix via
++           \* MembershipState::append (membership_state/mod.rs:137-151), which
++           \* sets committed := previous effective each time.  Net effect:
++           \* committed = second-to-last membership entry of the suffix if
++           \* there are two, otherwise the previous effective membership.
++           twoM == Cardinality(mps) >= 2
++           prevM == IF twoM THEN MaxElem(mps \ {lastM}) ELSE 0
+        IN
+        /\ voteTerm' = [voteTerm EXCEPT ![n] = vt]
+        /\ voteNode' = [voteNode EXCEPT ![n] = vo]
+@@ -659,6 +674,14 @@
+                                 ![n] = IF hasM THEN LastIndex(n) + lastM ELSE @]
+        /\ configs' = [configs EXCEPT ![n] = newCfg]
+        /\ learners' = [learners EXCEPT ![n] = newLrn]
++       /\ committedMembershipIndex' = [committedMembershipIndex EXCEPT
++                                          ![n] = IF ~hasM THEN @
++                                                 ELSE IF twoM THEN LastIndex(n) + prevM
++                                                 ELSE effectiveIndex[n]]
++       /\ committedConfigs' = [committedConfigs EXCEPT
++                                 ![n] = IF ~hasM THEN @
++                                        ELSE IF twoM THEN ents[prevM].cfg
++                                        ELSE configs[n]]
+        /\ role' = [role EXCEPT ![n] = IF n \in Voters(newCfg) THEN "Follower" ELSE "Learner"]
+        /\ pendingVoteSave' = [pendingVoteSave EXCEPT
+                                    ![n] = IF greater THEN TRUE ELSE @]
+@@ -671,7 +694,6 @@
+     /\ UNCHANGED <<up, pendingVoteSend, durableVoteTerm, durableVoteNode,
+                     durableVoteCommitted, commitIndex, submittedIndex,
+                     flushedIndex, appliedIndex, durableLogs, durableCommit,
+-                    committedMembershipIndex, committedConfigs,
+                     candidateTerm, candidateNode,
+                     candidateConfigs, granters, leaderConfigs, leaderGrants,
+                     match, staleResponseSeen, netVars, panicked>>
+@@ -822,7 +844,18 @@
+            li == Len(ds) - 1
+            contained == n \in (Voters(em.cfg) \cup em.learners)
+            selfLeader == durableVoteCommitted[n] /\ durableVoteNode[n] = n /\ contained
++           \* REPAIR D3: startup -> update_internal_server_state -> become_leader
++           \* (vote_handler/mod.rs:186-239): Leader::new (proposer/leader.rs:94-
++           \* 106) reuses the first log id of the last leader only if that leader
++           \* is this vote's leader id; otherwise noop_log_id = (vote, last+1) and
++           \* `last_log_id < noop_log_id` appends a blank entry.  Witness:
++           \* engine/tests/startup_test.rs test_startup_as_leader_without_logs.
++           needBlank == selfLeader /\ ~(ds[li + 1].term = durableVoteTerm[n]
++                                         /\ ds[li + 1].node = n)
++           blank == NewEntry(durableVoteTerm[n], n, "blank", em.cfg, em.learners)
+        IN
++       \* Model bound only: keep the restart blank within MaxIndex.
++       /\ needBlank => li < MaxIndex
+        /\ up' = [up EXCEPT ![n] = TRUE]
+        /\ voteTerm' = [voteTerm EXCEPT ![n] = durableVoteTerm[n]]
+        /\ voteNode' = [voteNode EXCEPT ![n] = durableVoteNode[n]]
+@@ -832,8 +865,8 @@
+        /\ lastSeenCommitted' = [lastSeenCommitted EXCEPT ![n] = durableVoteCommitted[n]]
+        \* Fresh RaftState: Leased::new/without_last_update -> enabled.
+        /\ leaseEnabled' = [leaseEnabled EXCEPT ![n] = TRUE]
+-       /\ logs' = [logs EXCEPT ![n] = ds]
+-       /\ acceptedIndex' = [acceptedIndex EXCEPT ![n] = li]
++       /\ logs' = [logs EXCEPT ![n] = IF needBlank THEN Append(ds, blank) ELSE ds]
++       /\ acceptedIndex' = [acceptedIndex EXCEPT ![n] = IF needBlank THEN li + 1 ELSE li]
+        /\ submittedIndex' = [submittedIndex EXCEPT ![n] = li]
+        /\ flushedIndex' = [flushedIndex EXCEPT ![n] = li]
+        /\ commitIndex' = [commitIndex EXCEPT ![n] = durableCommit[n]]
+@@ -859,6 +892,7 @@
+        /\ commands' = [commands EXCEPT
+                          ![n] = IF selfLeader
+                                 THEN {"RebuildReplicationStreams"}
++                                     \cup (IF needBlank THEN {"AppendInputEntries"} ELSE {})
+                                      \cup (IF HasRemote(n, em.cfg, em.learners)
+                                            THEN {"Replicate"} ELSE {})
+                                 ELSE {}]
+@@ -880,19 +914,30 @@
+     /\ voteCommitted[n]
+     /\ voteNode[n] = n
+     /\ Contains(n, n)
++    \* REPAIR D3 (see Restart): blank appended iff the last log entry is not
++    \* from this vote's leader id (become_leader, vote_handler/mod.rs:233-236).
++    /\ LET needBlank == ~(LastTerm(n) = voteTerm[n] /\ LastNode(n) = n)
++       IN
++       /\ needBlank => LastIndex(n) < MaxIndex   \* model bound only
++       /\ logs' = [logs EXCEPT ![n] = IF needBlank
++                                      THEN Append(@, NewEntry(voteTerm[n], n, "blank",
++                                                              configs[n], learners[n]))
++                                      ELSE @]
++       /\ acceptedIndex' = [acceptedIndex EXCEPT
++                               ![n] = IF needBlank THEN LastIndex(n) + 1 ELSE LastIndex(n)]
++       /\ commands' = [commands EXCEPT
++                         ![n] = {"RebuildReplicationStreams"}
++                                \cup (IF needBlank THEN {"AppendInputEntries"} ELSE {})
++                                \cup (IF HasRemote(n, configs[n], learners[n])
++                                      THEN {"Replicate"} ELSE {})]
+     /\ leader' = [leader EXCEPT ![n] = TRUE]
+     /\ candidate' = [candidate EXCEPT ![n] = FALSE]
+     /\ role' = [role EXCEPT ![n] = "Leader"]
+-    /\ acceptedIndex' = [acceptedIndex EXCEPT ![n] = LastIndex(n)]
+     /\ match' = [match EXCEPT ![n] = [p \in Server |-> IF p = n THEN LastIndex(n) ELSE -1]]
+     /\ leaderConfigs' = [leaderConfigs EXCEPT ![n] = configs[n]]
+     /\ leaderGrants' = [leaderGrants EXCEPT ![n] = Voters(configs[n])]
+     /\ granters' = [granters EXCEPT ![n] = {}]
+-    /\ commands' = [commands EXCEPT
+-                      ![n] = {"RebuildReplicationStreams"}
+-                             \cup (IF HasRemote(n, configs[n], learners[n])
+-                                   THEN {"Replicate"} ELSE {})]
+-    /\ UNCHANGED <<up, voteVars, logs, commitIndex, submittedIndex,
++    /\ UNCHANGED <<up, voteVars, commitIndex, submittedIndex,
+                     flushedIndex, appliedIndex, durableLogs, durableCommit,
+                     membershipVars, candidateTerm, candidateNode,
+                     candidateConfigs, staleResponseSeen, leaseEnabled,

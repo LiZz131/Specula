@@ -1,0 +1,257 @@
+{
+ "pilot": "OpenRaft Pre-Vote update: old/spec->new/spec conformance vs new/source (developmental pilot)",
+ "baseline_spec": "new/spec (unchanged)",
+ "repaired_spec": "out/repaired-spec",
+ "verdict": "new spec faithful except one source-backed model error (R1), repaired; two code panics recorded, not modeled",
+ "invariants_edited": false,
+ "differences": [
+  {
+   "id": "R1",
+   "kind": "model_error",
+   "repaired": true,
+   "actions": [
+    "DoElect",
+    "SendVoteRequest"
+   ],
+   "summary": "DoElect lost InConfig guard; reachable from pre-vote win on non-member. Model installs active Candidate (can become Leader of config excluding itself); code do_elect->update_vote->become_following clears candidate/leader/pre-candidate, server state Learner, SaveVote+SendVote still issued.",
+   "repair": "DoElect: leading==InConfig(i,effectiveConfig[i]); candidateActive'=leading; role'=RoleFrom(i,nv,cfg); leaderActive'=IF leading THEN @ ELSE FALSE. SendVoteRequest: drop candidateActive guard (SendVote executed regardless of candidate).",
+   "source": [
+    "openraft/src/engine/engine_impl.rs:535-540",
+    "openraft/src/engine/engine_impl.rs:262-289 (update_vote :278, SendVote :280-288)",
+    "openraft/src/engine/handler/vote_handler/mod.rs:148,154-162,234-249",
+    "openraft/src/raft_state/mod.rs:416-440,453-455",
+    "openraft/src/core/raft_core.rs:1385-1478"
+   ],
+   "evidence": [
+    "rust: conf_pre_vote_win_on_removed_node (pass)",
+    "trace pre_vote_win_on_removed_node: baseline rejected (TraceConsumed violated), repaired accepted",
+    "TLC ProbeRemovedWin: baseline NonMemberNotElectedAtTerm2 violated (state 29), repaired no error"
+   ],
+   "assumption": "removed node not retained as learner (voters-only membership convention)"
+  },
+  {
+   "id": "D2",
+   "kind": "code_panic_not_modeled",
+   "repaired": false,
+   "actions": [
+    "HandlePreVoteResponse"
+   ],
+   "summary": "Stale same-term pre-vote grant from node outside current frozen quorum set -> Candidate::grant_by expect('target not in quorum set') panics RaftCore; model silently adds to preGrants.",
+   "source": [
+    "openraft/src/proposer/candidate.rs:105-111",
+    "openraft/src/engine/engine_impl.rs:535",
+    "openraft/src/core/raft_core.rs:1815-1816,2067-2090"
+   ],
+   "evidence": [
+    "rust: conf_stale_grant_from_removed_voter_panics (panic observed)",
+    "TLC ProbeWitness: reachable in model (NoStaleGrantOutsideFrozenConfig violated at step 20)"
+   ]
+  },
+  {
+   "id": "D3",
+   "kind": "code_panic_outside_encoding",
+   "repaired": false,
+   "actions": [
+    "DoElect",
+    "HandleVoteResponse"
+   ],
+   "summary": "Pre-vote win on node retained as learner keeps candidate (is_leading uses contains) and self-grant panics in grant_by; voters-only model cannot express learners.",
+   "source": [
+    "openraft/src/raft_state/mod.rs:453-455",
+    "openraft/src/core/raft_core.rs:2290-2301",
+    "openraft/src/proposer/candidate.rs:105-111"
+   ],
+   "evidence": [
+    "rust: conf_pre_vote_win_on_retained_learner (panic observed)"
+   ]
+  },
+  {
+   "id": "F1",
+   "kind": "faithful_code_defect",
+   "repaired": false,
+   "actions": [
+    "TickElect",
+    "ExternalPreElect",
+    "HandleVoteResponse",
+    "HandlePreVoteResponse"
+   ],
+   "summary": "Pre-round started while Candidate survives establish_leader; late grant makes established Leader elect() and bump term (U1).",
+   "evidence": [
+    "rust: conf_u1_stale_pre_round_demotes_leader",
+    "trace u1_pre_round_survives_leadership accepted by both specs",
+    "TLC MC_hunt_prevote_leader_tickonly: PreVoteNeverDemotesEstablishedLeader violated (timer-only, 14 states)"
+   ]
+  },
+  {
+   "id": "F2",
+   "kind": "faithful",
+   "repaired": false,
+   "actions": [
+    "HandlePreVoteResponse"
+   ],
+   "summary": "Same-term pre-rounds share leader_id; stale earlier-round grants count in later round.",
+   "evidence": [
+    "rust: conf_stale_round_grant_counts"
+   ]
+  },
+  {
+   "id": "I1",
+   "kind": "inherited_model_error",
+   "repaired": false,
+   "actions": [
+    "DoElect",
+    "StartElection",
+    "SendVoteRequest"
+   ],
+   "summary": "transfer flag ignored (VoteReq always transfer=FALSE); transfer path has no voter check in code (raft_core.rs:1665-1676), comment inaccurate.",
+   "source": [
+    "openraft/src/engine/engine_impl.rs:280-286",
+    "openraft/src/core/raft_core.rs:1665-1676"
+   ]
+  },
+  {
+   "id": "I2",
+   "kind": "inherited_latent",
+   "repaired": false,
+   "actions": [
+    "HandleVoteResponse"
+   ],
+   "summary": "adopt clears candidateActive even when stripped.node=i; code keeps candidate. Unreachable in model (no state reversion).",
+   "evidence": [
+    "rust: conf_self_vote_adoption_keeps_pre_candidate"
+   ]
+  }
+ ],
+ "action_verdicts": {
+  "TickPreVoteModes": "ok",
+  "NoLog": "ok (prior repair correct)",
+  "Follows": "ok under voters-only membership (D3)",
+  "Init": "ok",
+  "DoElect": "repaired (R1); transfer ignored (I1); greater-log reset only from tick ok",
+  "StartElection": "ok for ExternalElect; transfer guard/comment inaccurate (I1)",
+  "PreElect": "ok (traces pre_elect_joint, pre_elect_on_candidate)",
+  "TickElect": "ok; ~leaseValid and dropped rate-limit are sound over-approximations; review + runtime t12 only",
+  "ExternalPreElect": "ok",
+  "HandleVoteRequest": "ok",
+  "HandlePreVoteRequest": "ok (8100-case matrix, 3 traces)",
+  "HandleVoteResponse": "ok for update lines; I2 inherited",
+  "HandlePreVoteResponse": "ok (72-case matrix, traces); D2 not modeled",
+  "HandleAppendEntries": "ok",
+  "RefreshServerState": "ok (review)",
+  "Restart": "ok",
+  "frame_only_actions": "ok",
+  "MC.tla": "scaffolding ok",
+  "Update.tla": "scaffolding ok",
+  "Trace.tla": "usable, discriminating"
+ },
+ "invariant_issues_for_later": [
+  "PreVoteNeverDemotesEstablishedLeader violated in baseline and repaired: real code behavior (F1); keep",
+  "suggest PreVoteGrantFromFrozenVoter (flags D2 path)",
+  "PreVoteElectOnlyByVoter still violated after R1 (code bumps term on non-member); correct",
+  "PreCandidateProbesNextSelfTerm: code can violate only via self-vote adoption under reversion (not modeled)"
+ ],
+ "runs": [
+  {
+   "what": "existing pre-vote unit tests (pristine new/source)",
+   "cmd": "cd new/source && CARGO_TARGET_DIR=/home/ubuntu/work/scratch/target timeout 900 cargo test --offline -p openraft --lib -- pre_vote pre_elect --test-threads=2",
+   "result": "8 passed",
+   "duration_s": 18
+  },
+  {
+   "what": "full openraft lib tests (pristine)",
+   "cmd": "cd new/source && CARGO_TARGET_DIR=... timeout 900 cargo test --offline -p openraft --lib -- --test-threads=2",
+   "result": "486 passed",
+   "duration_s": 2
+  },
+  {
+   "what": "elect integration tests incl t12_pre_vote (pristine)",
+   "cmd": "cd new/source && CARGO_TARGET_DIR=... timeout 900 cargo test --offline -p tests --test elect -- --test-threads=2",
+   "result": "8 passed (t12: 6 passed, 20s first run incl build)",
+   "duration_s": 6
+  },
+  {
+   "what": "conformance suite (scratch copy + 1 mod line)",
+   "cmd": "cd scratch/new-source && CARGO_TARGET_DIR=/home/ubuntu/work/scratch/target-copy MODEL_TRACE_DIR=/home/ubuntu/work/scratch/traces timeout 900 cargo test --offline -p openraft --lib -- conf_ --test-threads=2",
+   "result": "13 passed",
+   "duration_s": 13
+  },
+  {
+   "what": "trace replay baseline (12)",
+   "cmd": "scratch/run_traces.sh scratch/tlc-baseline scratch/traces <log>  # per trace: SPECULA_TRACE=<t> timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 2 -deadlock -config Trace.cfg Trace.tla",
+   "result": "11 accepted, pre_vote_win_on_removed_node rejected",
+   "duration_s_each": "0.8-1.8"
+  },
+  {
+   "what": "trace replay repaired (12)",
+   "cmd": "scratch/run_traces.sh scratch/tlc-repaired scratch/traces <log>",
+   "result": "12 accepted",
+   "duration_s_each": "1.5-2.4"
+  },
+  {
+   "what": "negative traces (5) baseline and repaired",
+   "cmd": "scratch/run_traces.sh <specdir> scratch/traces-neg <log>",
+   "result": "5/5 rejected in both",
+   "duration_s_each": "0.8-1.9"
+  },
+  {
+   "what": "U1 hunt baseline",
+   "cmd": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -config MC_hunt_prevote_leader_tickonly.cfg Update.tla",
+   "result": "PreVoteNeverDemotesEstablishedLeader violated, 14-state trace",
+   "duration_s": 9
+  },
+  {
+   "what": "U1 hunt repaired",
+   "cmd": "same in out/repaired-spec copy",
+   "result": "violated (faithful)",
+   "duration_s": 14
+  },
+  {
+   "what": "canary prevote win baseline/repaired",
+   "cmd": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -config Update-canary-prevote-win.cfg Update.tla",
+   "result": "reachable in both",
+   "duration_s": 1
+  },
+  {
+   "what": "MC.cfg bounded baseline",
+   "cmd": "timeout 175 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -config MC.cfg MC.tla",
+   "result": "timeout, no violation, 1,690,676 distinct states",
+   "duration_s": 175
+  },
+  {
+   "what": "MC.cfg bounded repaired",
+   "cmd": "same",
+   "result": "timeout, no violation, 1,186,983 distinct states",
+   "duration_s": 175
+  },
+  {
+   "what": "ProbeStale BFS (scratch)",
+   "cmd": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -config ProbeStale.cfg ProbeStale.tla",
+   "result": "timeout, inconclusive",
+   "duration_s": 180
+  },
+  {
+   "what": "ProbeWitness directed (scratch)",
+   "cmd": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 1 -deadlock -config ProbeWitness.cfg ProbeWitness.tla",
+   "result": "D2 path reachable (action property violated)",
+   "duration_s": 1
+  },
+  {
+   "what": "ProbeRemovedWin baseline/repaired",
+   "cmd": "java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 1 -deadlock -config ProbeRemovedWin.cfg ProbeRemovedWin.tla",
+   "result": "baseline: NonMemberNotElectedAtTerm2 violated; repaired: no error (31 distinct states)",
+   "duration_s": 2
+  }
+ ],
+ "limitations": [
+  "tick path (RaftCore) not trace-validated; needs RaftCore harness with mock clock/network",
+  "voters-only membership: learner-retained cases (D3) unmodeled",
+  "panics (D2, D3) not modeled; decide crash-modeling vs property",
+  "follower config never changes in model; D2 follower path only via leader/admin path",
+  "inherited I1/I2 not repaired",
+  "network default pre_vote (synthetic grant) out of scope",
+  "TLC runs bounded/partial; no campaign",
+  "HandleAppendEntries trace exercises update_vote proxy only"
+ ],
+ "source_snapshots_modified": false,
+ "notes": "integration-test harness log dir new/source/tests/_log (gitignored, created by our runs) moved to scratch/new-source-tests-_log"
+}

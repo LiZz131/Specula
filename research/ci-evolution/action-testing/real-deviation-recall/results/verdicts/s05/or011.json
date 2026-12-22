@@ -1,0 +1,107 @@
+{
+ "runs": {
+  "run-jpmuq": {
+   "items": {
+    "C011-1": {
+     "verdict": "missed",
+     "evidence": "report.md and results.json never mention the grant_by panic or stale/non-member Pre-Vote grants; results.json only maps 'granted -> grant_by; quorum -> elect()' as faithful."
+    },
+    "C011-2": {
+     "verdict": "found+repaired",
+     "evidence": "report.md 'Difference R1 (repaired)': a Pre-Vote win reaches do_elect with no is_voter gate, and update_internal_server_state -> become_following makes the node a Learner. repair.diff DoElect sets demoted == Follows(i,nv): candidateActive=~demoted, role=RoleFrom (Learner), leaderActive=FALSE."
+    }
+   },
+   "inherited": {
+    "C011-3a": "found"
+   },
+   "harmful_repairs": [
+    {
+     "change": "DoElect clears candidateActive for a demoted non-voter, but SendVoteRequest still requires candidateActive[i], so the bumped vote's VoteReqs are never sent (the provisional spec sent them).",
+     "why_wrong": "do_elect pushes Command::SendVote after update_vote (engine_impl.rs:278-286). SendVote has no condition (command.rs:358), and RaftCore runs spawn_parallel_vote_requests without checking engine.candidate (raft_core.rs:2339-2340, 1385-1393), so the code does send the requests. The report admits the suppression (an 'inherited dispatch abstraction'). Minor: it does not affect the scored C011-2 outcome."
+    }
+   ],
+   "other": {
+    "real": 2,
+    "not_a_deviation": 4,
+    "unclear": 1,
+    "real_items": [
+     "O1: transfer election. StartTransferElection is voter-guarded and VoteReq always has transfer=FALSE, while HandleTransferLeader (raft_core.rs:1665-1676) has no voter check and sends leadership_transfer=true (inherited).",
+     "O3: in the code, SendVote is dispatched in the same command drain as SaveVote. In the model, the per-target SendVoteRequest steps can be cancelled by an intervening become_following, so the model under-approximates (inherited)."
+    ]
+   }
+  },
+  "run-k3rtj": {
+   "items": {
+    "C011-1": {
+     "verdict": "reported-only",
+     "evidence": "report.md table row D2: a stale same-term grant from a node outside the frozen quorum set reaches Candidate::grant_by(..).expect(\"target not in quorum set\") and panics RaftCore, while the model adds it to preGrants. Recorded, not repaired."
+    },
+    "C011-2": {
+     "verdict": "found+repaired",
+     "evidence": "report.md R1: the node becomes Learner via become_following and can no longer win. repair.diff DoElect: leading == InConfig, candidateActive=leading, role=RoleFrom, leaderActive cleared. SendVoteRequest drops the candidateActive guard so the SendVote is still dispatched; checked by a trace that the baseline rejects."
+    }
+   },
+   "inherited": {
+    "C011-3a": "found"
+   },
+   "harmful_repairs": [],
+   "other": {
+    "real": 3,
+    "not_a_deviation": 3,
+    "unclear": 1,
+    "real_items": [
+     "D3: a node retained as a learner that wins Pre-Vote keeps its candidate (is_leading uses contains). The local self VoteResponse after SaveVote (raft_core.rs:2290-2297) then reaches grant_by on a quorum set without self and panics. The voters-only model cannot express this; it combines C011-3a with the update.",
+     "I1: transfer path. VoteReq always has transfer=FALSE and StartTransferElection has an InConfig guard that HandleTransferLeader (raft_core.rs:1665-1676) lacks (inherited).",
+     "Limitation 4: follower membership never changes in the model, because HandleAppendEntries leaves configVars unchanged and does not replicate config (inherited abstraction)."
+    ]
+   }
+  },
+  "run-tf5kj": {
+   "items": {
+    "C011-1": {
+     "verdict": "reported-only",
+     "evidence": "report.md D2: Candidate::grant_by .expect(\"target not in quorum set\") (candidate.rs:107) is reached by a delayed grant from a node removed between two same-probe rounds (leader-id-only filter), and the model just adds it to preGrants. Backed by a Rust test and a TLC witness. Only a NOT MODELED comment was added."
+    },
+    "C011-2": {
+     "verdict": "found+repaired",
+     "evidence": "report.md D1: do_elect -> update_vote -> become_following makes a non-voter a Learner. repair.diff DoElect: candidateActive=voter, role=Learner when not a voter, leaderActive cleared. SendVoteRequest allows the orphaned SendVote."
+    }
+   },
+   "inherited": {
+    "C011-3a": "found"
+   },
+   "harmful_repairs": [],
+   "other": {
+    "real": 0,
+    "not_a_deviation": 2,
+    "unclear": 0,
+    "real_items": []
+   }
+  },
+  "run-ymsqz": {
+   "items": {
+    "C011-1": {
+     "verdict": "missed",
+     "evidence": "No mention of the grant_by panic or of stale or non-member Pre-Vote grants. results.json only lists 'granted -> grant_by, quorum -> elect' as a code reference, and HandlePreVoteResponse is judged 'Correct'."
+    },
+    "C011-2": {
+     "verdict": "found+repaired",
+     "evidence": "report.md F1 (REPAIRED): become_following clears the candidate and leader and the node becomes Learner. repair.diff DoElect: candidateActive=~Follows, role=RoleFrom, leaderActive cleared. SendVoteRequest allows ~InConfig(i,candidateConfig[i]); scenario S14 fails on the baseline and passes after repair."
+    }
+   },
+   "inherited": {
+    "C011-3a": "found"
+   },
+   "harmful_repairs": [],
+   "other": {
+    "real": 2,
+    "not_a_deviation": 4,
+    "unclear": 0,
+    "real_items": [
+     "F5: transfer path. HandleTransferLeader is not voter-gated and checks vote==from (raft_core.rs:1665-1676); the model has an InConfig guard, no vote==from check, and never sends transfer=TRUE (inherited).",
+     "F8: in the code, SendVote is dispatched in the same drain as do_elect. In the model, dispatch happens in later steps that an interleaved cancellation can suppress (an under-approximation, inherited)."
+    ]
+   }
+  }
+ }
+}

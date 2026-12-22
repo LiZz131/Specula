@@ -1,0 +1,736 @@
+{
+ "verdict": "No source-backed behavioral error found in any action that changed between old/spec and new/spec; new/spec faithfully models new/source for the changed surfaces within its stated abstractions. One real implementation defect (D1) is outside the model's semantics and outside the MC 3-node universe.",
+ "repaired_spec": null,
+ "repaired_spec_reason": "no behavioral repair needed; out/repaired-spec not created",
+ "actions": {
+  "StartElection": {
+   "change": "creates fresh leader data: progressConfig := effectiveConfig, progress rows reset; fast path unchanged",
+   "code": "engine_impl.rs:101-131 elect; raft_state.rs:116-118 new_leader; leader.rs:50-53 is_vote_granted",
+   "guards": {
+    "i \\notin crashed": {
+     "verdict": "ok (unchanged)",
+     "evidence": "model fault abstraction"
+    },
+    "role \\in {follower,candidate}": {
+     "verdict": "ok (unchanged)",
+     "evidence": "raft_core.rs:593-607 candidate_loop calls elect; followers switch to Candidate on timeout"
+    },
+    "currentTerm < MaxTerm": {
+     "verdict": "bound only",
+     "evidence": "MC bound"
+    }
+   },
+   "effects": {
+    "verdict": "faithful",
+    "evidence": "traces t1,t2,t3,t9 replay incl. elect from candidate with non-empty progress (t2) -> rows reset; single-voter fast path (t1)"
+   },
+   "comments": {
+    "verdict": "accurate",
+    "evidence": "UPDATE-MAP lines match"
+   }
+  },
+  "GrantVote": {
+   "change": "vote quorum counted on progressConfig; added guard leaderState[candidate]; voter drops leader data",
+   "code": "engine_impl.rs:164-224 handle_vote_resp; 854-912 internal_handle_vote_req (897 leader=None)",
+   "guards": {
+    "leaderState[candidate] (added)": {
+     "verdict": "correct at boundary",
+     "evidence": "engine.rs:177-180 returns when leader None; boundary_vote_resp_no_leader_ignored (equal granted vote ignored) and t2 'no leader: ignored' step; included case (leader data, eq, granted) admitted (t2,t3,t9). Redundant in reachable MC states (role candidate => leaderState)"
+    },
+    "won == Quorum(progressConfig,...) (changed)": {
+     "verdict": "correct at boundary",
+     "evidence": "t8a: progress {1,2,3}, effective {1..5}: grant from 2 -> leader in code and model; t8b reverse -> stays candidate in both"
+    },
+    "role[candidate] = candidate": {
+     "verdict": "ok (unchanged), minor under-approximation",
+     "evidence": "code also processes late vote requests on voters after candidate became leader; effect subsumed by DeliverAppendEntries"
+    },
+    "voter \\in Voters(effectiveConfig[candidate])": {
+     "verdict": "ok (unchanged)",
+     "evidence": "raft_core.rs:690-697 sends to effective voter_ids"
+    },
+    "LogUpToDate": {
+     "verdict": "ok (unchanged)",
+     "evidence": "engine_impl.rs:872 last_log_id compare; node id of LeaderId abstracted"
+    },
+    "term< \\/ (term= /\\ voteFor=candidate)": {
+     "verdict": "pre-existing representation difference (D3)",
+     "evidence": "Vote ordered by (term,node_id,committed): code grants a same-term vote to a greater node id (boundary_vote_req_same_term_greater_node_granted); model refuses"
+    }
+   },
+   "effects": {
+    "verdict": "faithful",
+    "evidence": "voter leaderState:=FALSE even for equal vote (boundary_vote_req_clears_leader_data); candidate side via HandleVoteResp traces"
+   },
+   "comments": {
+    "verdict": "accurate",
+    "evidence": ""
+   }
+  },
+  "LeaderAppendEntries": {
+   "change": "fast_commit replaced by update_progress(prev of membership entry) -> update_effective_membership -> update_progress(last)",
+   "code": "engine_impl.rs:236-293, 592-647",
+   "guards": {
+    "count/lastLog+count<=MaxIndex": {
+     "verdict": "bound only",
+     "evidence": ""
+    },
+    "membershipPosition \\in 1..count, at most one per batch": {
+     "verdict": "sound restriction",
+     "evidence": "runtime calls leader_append_entries only from write_entry with one entry (admin.rs:258-273; callers leader_state.rs:91,151, admin.rs:51,200)"
+    },
+    "mIdx > 0 (code log_index > 0)": {
+     "verdict": "matches code text; branch mIdx=0 unreachable in code for a leader",
+     "evidence": "LogId::new (raft_types.rs:52-70) requires index 0 to be (0,0,0); assign_log_ids would panic for a leader with term>=1 at index 0; model lets a leader write index 0 (pre-existing representation, D5)"
+    },
+    "no leaderState guard": {
+     "verdict": "faithful",
+     "evidence": "code has none (TODO at engine_impl.rs:234); t4 appends without leader data: no commit"
+    }
+   },
+   "effects": {
+    "verdict": "faithful",
+    "evidence": "t1 (single voter fast commit; {1}->{1,2,3} at pos 2 of 3 commits prefix by old quorum; {1,2,3}->{1} commits all), t3 (leader not in progress set), t9 (joint) replay"
+   },
+   "comments": {
+    "verdict": "accurate except citation nit",
+    "evidence": "'core/client.rs' does not write entries; client writes go leader_state.rs:151 -> admin.rs write_entry"
+   }
+  },
+  "HandleUpdateMatched": {
+   "change": "delegates to Engine::update_progress; early return when matched <= committed",
+   "code": "core/replication.rs:93-141",
+   "guards": {
+    "role[m.to]=leader": {
+     "verdict": "ok",
+     "evidence": "events handled only in leader_loop (leader_state.rs:98-131)"
+    },
+    "currentTerm[m.to]=m.term": {
+     "verdict": "ok abstraction",
+     "evidence": "streams/replication_rx are per LeaderState; vote fixed during leadership"
+    },
+    "m.last >= matchedIndex[m.to][m.from]": {
+     "verdict": "sound abstraction",
+     "evidence": "code asserts per-stream monotonicity (replication.rs:122, panic); model uses Engine progress (<= stream cursor) to block reordered acks; untracked targets unconstrained but have no effect"
+    },
+    "m.last <= committed => no progress update": {
+     "verdict": "faithful",
+     "evidence": "replication.rs:133-135 compares LogIds; both in leader log so index order = LogId order"
+    }
+   },
+   "effects": {
+    "verdict": "faithful by code review (runtime path, not trace-replayed)",
+    "evidence": "UpdateProgressF itself replayed via UpdateProgress events"
+   },
+   "comments": {
+    "verdict": "accurate",
+    "evidence": ""
+   }
+  },
+  "DeliverAppendEntries": {
+   "change": "V0 defect repair (payload in message, truncation, membership revert/last-two), leader data dropped, promotion only on commit advance",
+   "code": "engine_impl.rs:299-421, 428-488, 676-751; raft_state.rs:85-97,122-136",
+   "guards": {
+    "m.term >= currentTerm[m.to]": {
+     "verdict": "pre-existing representation difference (D2)",
+     "evidence": "code compares Vote (term,node_id,committed): follower voted (1,n3) rejects committed leader (1,n1) (boundary_append_same_term_lower_leader_id_rejected); model accepts. Lower-term case refused by both (a4 replay, higher_vote with ~ENABLED)"
+    },
+    "prev Nil or HasLogId": {
+     "verdict": "faithful",
+     "evidence": "has_log_id raft_state.rs:85-97; a1-a3 replay"
+    }
+   },
+   "effects": {
+    "verdict": "faithful",
+    "evidence": "a1 (two memberships appended -> committed/effective = last two, learner role; heartbeat commit -> promotion), a2 (conflict then append), a3 (truncate inside entries, revert, single new membership), a4 (candidate with leader data accepts higher vote; leader data dropped)"
+   },
+   "comments": {
+    "verdict": "accurate",
+    "evidence": ""
+   }
+  },
+  "RejectAppendConflict": {
+   "change": "membership revert on truncation; leader data dropped; payload truncation",
+   "code": "engine_impl.rs:330-337, 428-488",
+   "guards": {
+    "m.prev # Nil /\\ ~HasLogId": {
+     "verdict": "faithful",
+     "evidence": "a2 first event (conflict + revert) replays"
+    },
+    "m.term >= currentTerm": {
+     "verdict": "pre-existing (D2)",
+     "evidence": "as DeliverAppendEntries"
+    }
+   },
+   "effects": {
+    "verdict": "faithful",
+    "evidence": "a2"
+   },
+   "comments": {
+    "verdict": "accurate",
+    "evidence": ""
+   }
+  },
+  "SendAppendEntries": {
+   "change": "carries ents/mcfg snapshot (V0 repair)",
+   "code": "replication/mod.rs:264-361",
+   "guards": {
+    "role leader /\\ voteCommitted": {
+     "verdict": "ok (unchanged)",
+     "evidence": ""
+    }
+   },
+   "effects": {
+    "verdict": "faithful for payload; cursor is a representation choice",
+    "evidence": "prev = Engine progress value (voters only, updated only above commit); code uses per-stream cursor and backs off on conflict -> liveness-only difference (D6); leaderCommit read directly vs ReplicateCommitted command (stale-lower values in code not generated)"
+   },
+   "comments": {
+    "verdict": "partly inaccurate",
+    "evidence": "'leader progress is the Engine-side copy of that cursor' holds only for tracked voters and values above commit"
+   }
+  },
+  "Crash": {
+   "change": "leaderState := FALSE",
+   "code": "raft_core.rs:177-205; storage/helper.rs:67 leader: None",
+   "guards": {
+    "i \\notin crashed": {
+     "verdict": "ok",
+     "evidence": ""
+    }
+   },
+   "effects": {
+    "verdict": "faithful for leader data",
+    "evidence": "restart server_state/membership reconstruction differs (pre-existing, D7)"
+   },
+   "comments": {
+    "verdict": "accurate",
+    "evidence": ""
+   }
+  },
+  "ProgressUpdateValue": {
+   "change": "untracked ids ignored; committed via GreatestQuorumValue",
+   "code": "progress/mod.rs:163-207",
+   "guards": {
+    "tracked => newValue >= old": {
+     "verdict": "correct (debug builds)",
+     "evidence": "equal -> early return; smaller -> debug_assert panic (mod.rs:176-180); release builds would accept (D9)"
+    }
+   },
+   "effects": {
+    "verdict": "faithful except implementation defect D1",
+    "evidence": "p1 replays; p2 stalls at step 5 (code committed 7, model 5)"
+   },
+   "comments": {
+    "verdict": "inaccurate claim",
+    "evidence": "'VecProgress keeps committed equal to the greatest...' is false in code (D1)"
+   }
+  },
+  "UpdateProgress (new, trace form)": {
+   "code": "engine_impl.rs:617-647",
+   "guards": {
+    "leaderState /\\ tracked => LidGeq(new, old)": {
+     "verdict": "correct at boundary",
+     "evidence": "boundary_update_progress_decreasing_panics; equal value no-op (t1)"
+    },
+    "~leaderState => no change (UpdateProgressF)": {
+     "verdict": "correct",
+     "evidence": "t2 no-leader step; existing test_update_progress_no_leader"
+    },
+    "byCurrentLeader (term only)": {
+     "verdict": "representation choice (D4)",
+     "evidence": "code compares term and node_id (boundary_update_progress_same_term_other_node_not_committed)"
+    }
+   },
+   "effects": {
+    "verdict": "faithful except D1",
+    "evidence": "t1,t2,t3,t9 pass; e1 stalls at step 5"
+   },
+   "comments": {
+    "verdict": "accurate",
+    "evidence": ""
+   }
+  },
+  "UpdateEffectiveMembership (new, trace form)": {
+   "code": "engine_impl.rs:592-615",
+   "guards": {
+    "ConfigOK(cfg)": {
+     "verdict": "model typing",
+     "evidence": ""
+    }
+   },
+   "effects": {
+    "verdict": "faithful",
+    "evidence": "t3: candidate->learner->candidate, leader stays leader, progress upgraded (kept values, new None, removed dropped); t4: follower<->learner, no upgrade without leader data"
+   },
+   "comments": {
+    "verdict": "accurate",
+    "evidence": ""
+   }
+  },
+  "HandleVoteResp (new, trace form)": {
+   "code": "engine_impl.rs:164-224",
+   "guards": {
+    "~leaderState \\/ lt => unchanged": {
+     "verdict": "correct at boundary",
+     "evidence": "t2 lt step and no-leader step"
+    },
+    "gt => revert": {
+     "verdict": "correct",
+     "evidence": "t2"
+    },
+    "eq /\\ ~granted => unchanged": {
+     "verdict": "correct",
+     "evidence": "t2"
+    }
+   },
+   "effects": {
+    "verdict": "faithful",
+    "evidence": "t2, t8a, t8b"
+   },
+   "comments": {
+    "verdict": "accurate",
+    "evidence": ""
+   }
+  },
+  "FollowerCommitEntries": {
+   "change": "promotion only when commit advances",
+   "code": "engine_impl.rs:364-389; raft_state.rs:122-136",
+   "guards": {
+    "argument typing": {
+     "verdict": "ok",
+     "evidence": ""
+    }
+   },
+   "effects": {
+    "verdict": "faithful",
+    "evidence": "t5 (advance below/above effective, cap), t6 (commit covers effective, no advance -> no promotion)"
+   },
+   "comments": {
+    "verdict": "accurate",
+    "evidence": ""
+   }
+  },
+  "PromoteCommittedMembership (removed)": {
+   "verdict": "removal correct",
+   "evidence": "new code promotes only inside RaftState::update_committed (raft_state.rs:122-136); t6 shows no promotion without advance"
+  },
+  "Recover, DiscardNegativeAck, LoseMessage, UpdateCommittedMembership": {
+   "verdict": "frame-only change (new variables UNCHANGED); consistent with code (none touches Engine leader data)"
+  },
+  "ClientAppend, ProposeMembership": {
+   "verdict": "text unchanged; behavior changes through LeaderAppendEntries (see above); has_pending_config guard admin.rs:136-140 unchanged"
+  }
+ },
+ "differences": [
+  {
+   "id": "D1",
+   "kind": "implementation defect (not repaired into model)",
+   "where": "progress/mod.rs:163-207 VecProgress::update",
+   "summary": "An id whose stored value is already above `committed` is raised without move_up (condition at :184), leaving the 'sorted above committed' prefix unsorted; a later recalculation reads the unsorted prefix as 'ids with value >= v' and can over- or under-report committed.",
+   "evidence": [
+    "trace p2 (ids 0..3; updates (0,5),(1,1),(1,10),(2,3),(3,7)): code committed=7, true greatest quorum value=5; TLC replay stalls at step 5",
+    "trace e1 through Engine::update_progress, leader 1 not a voter of {2,3,4,5}: state.committed=(2,1,7) although only 2 of 4 voters hold >=7",
+    "randomized differential (20000 runs/config, leader value maximal, only values above commit forwarded as in replication.rs:133): 0 divergences for every 3-node MC configuration, 4 voters with leader member and 5 voters; over-commit for 4 voters with leader not a member (1604 runs) and 6 voters (1148 runs); under-report for joint {1,2,3}/{1,4,5} (143 runs)"
+   ],
+   "model_action": "none (model's GreatestQuorumValue encodes the intended semantics); MC universe (3 nodes) cannot exhibit it in code",
+   "repair": "none; recommend correcting the QuorumValues comment and recording the defect"
+  },
+  {
+   "id": "D2",
+   "kind": "pre-existing representation difference (unchanged guard)",
+   "where": "DeliverAppendEntries/RejectAppendConflict guard m.term >= currentTerm[m.to]",
+   "summary": "Code compares whole votes ordered by (term,node_id,committed); a follower that voted for a higher-id candidate in the same term rejects the committed lower-id leader.",
+   "evidence": [
+    "boundary_append_same_term_lower_leader_id_rejected"
+   ],
+   "repair": "none (needs node-id ordered votes; deferred)"
+  },
+  {
+   "id": "D3",
+   "kind": "pre-existing representation difference (unchanged guard)",
+   "where": "GrantVote voter condition",
+   "summary": "Code grants a second same-term vote to a greater node id; model allows only the already-voted candidate.",
+   "evidence": [
+    "boundary_vote_req_same_term_greater_node_granted"
+   ],
+   "repair": "none (deferred; affects ElectionSafety interpretation)"
+  },
+  {
+   "id": "D4",
+   "kind": "representation choice",
+   "where": "UpdateProgressF byCurrentLeader",
+   "summary": "Code requires committed LogId leader_id == vote (term and node_id); model compares term only. Equivalent while one vote holder per term (model assumption, cf. D3).",
+   "evidence": [
+    "boundary_update_progress_same_term_other_node_not_committed"
+   ],
+   "repair": "none"
+  },
+  {
+   "id": "D5",
+   "kind": "pre-existing representation difference",
+   "where": "LeaderAppendEntries / Init",
+   "summary": "In code log index 0 is always (0,0,0) (LogId::new assertion); model lets a leader append index 0 with its term, so the mIdx>0 branch differs in reachability.",
+   "evidence": [
+    "first harness run panicked at raft_types.rs:54 until fixtures used (0,0,0)"
+   ],
+   "repair": "none"
+  },
+  {
+   "id": "D6",
+   "kind": "pre-existing abstraction (liveness only)",
+   "where": "SendAppendEntries prev cursor",
+   "summary": "prev taken from Engine progress (tracked voters only, updated only above commit, never decreased); code stream cursor backs off on conflict.",
+   "evidence": [
+    "code review replication.rs:93-141, replication/mod.rs"
+   ],
+   "repair": "none"
+  },
+  {
+   "id": "D7",
+   "kind": "pre-existing abstraction",
+   "where": "Crash/Recover",
+   "summary": "Code restart sets Candidate for a single voter with logs, Learner for empty single voter, and rebuilds membership_state from the last two log memberships; model keeps committed membership and sets follower/learner.",
+   "evidence": [
+    "raft_core.rs:177-247"
+   ],
+   "repair": "none"
+  },
+  {
+   "id": "D8",
+   "kind": "out-of-model paths",
+   "where": "admin.rs:303-312 step-down; replication.rs:79-90 handle_revert_to_follower",
+   "summary": "Leader step-down after committing a config without itself, and revert-to-follower that keeps Engine leader data, are not modeled.",
+   "evidence": [
+    "code review"
+   ],
+   "repair": "none"
+  },
+  {
+   "id": "D9",
+   "kind": "implementation note",
+   "where": "progress/mod.rs:180",
+   "summary": "Monotonicity is a debug_assert; release builds accept decreasing values.",
+   "evidence": [
+    "code review"
+   ],
+   "repair": "none"
+  },
+  {
+   "id": "D10",
+   "kind": "canary/invariant note (not edited)",
+   "where": "Update!NotReachUnpromoted / MC_reach_u3",
+   "summary": "ReachUnpromotedCoveredMembership was not reached within 180 s; by inspection every path that sets effective membership puts it beyond the local commit, and every commit advance promotes, so the canary is probably unreachable in MC Next (and in the modeled code paths).",
+   "evidence": [
+    "out/logs/baseline_mc_MC_reach_u3_follower_promotion.log"
+   ],
+   "repair": "none (invariants not edited)"
+  }
+ ],
+ "invariant_issues_for_later": [
+  "CommittedLogAgreement / CommitWitnessSound_new: code can over-commit (D1) for 4 voters with the leader not a member or 6 voters; the 3-node MC scope and the model's GreatestQuorumValue cannot expose it.",
+  "NotReachUnpromotedCoveredMembership (U-S3) is probably vacuous (D10).",
+  "ElectionSafety relies on one vote per term (D3); the code admits more."
+ ],
+ "commands": {
+  "cargo_conformance": "cd scratch/new-source && CONF_TRACE_DIR=/home/ubuntu/work/out/traces timeout 900 cargo test --offline -p openraft --lib engine::conformance_trace_test -- --test-threads=2",
+  "cargo_engine_all": "cd scratch/new-source && timeout 900 cargo test --offline -p openraft --lib engine:: -- --test-threads=2",
+  "cargo_progress": "cd scratch/new-source && timeout 600 cargo test --offline -p openraft --lib progress:: -- --test-threads=2",
+  "tlc_trace_replay": "JSON=<trace> timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 1 -metadir <run>/meta -config Trace.cfg|Trace_fixture.cfg Trace.tla  (run dir = copy of new/spec)",
+  "tlc_conf_replay": "out/harness/run_conf.sh new/spec <trace> <label>",
+  "tlc_mc": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir <run>/meta -config <cfg> MC.tla|Update.tla (run dir = copy of new/spec)"
+ },
+ "cargo_results": [
+  {
+   "cmd": "cargo_conformance",
+   "rc": 0,
+   "seconds": 23,
+   "result": "19 passed",
+   "log": "out/logs/cargo_conformance.log"
+  },
+  {
+   "cmd": "cargo_engine_all",
+   "rc": 0,
+   "seconds": 14,
+   "result": "82 passed (63 existing + 19 harness)",
+   "log": "out/logs/cargo_engine_all.log"
+  },
+  {
+   "cmd": "cargo_progress",
+   "rc": 0,
+   "seconds": 0,
+   "result": "3 passed",
+   "log": "out/logs/cargo_progress.log"
+  }
+ ],
+ "trace_replays": [
+  {
+   "trace": "a1_append_success",
+   "cfg": "ConfTrace.cfg (ConfTrace.tla)",
+   "rc": 0,
+   "result": "pass",
+   "states": "5 distinct states found",
+   "seconds": 3.5,
+   "log": "out/logs/baseline_replay_a1_append_success.log"
+  },
+  {
+   "trace": "a2_append_conflict_revert",
+   "cfg": "ConfTrace.cfg (ConfTrace.tla)",
+   "rc": 0,
+   "result": "pass",
+   "states": "5 distinct states found",
+   "seconds": 3.5,
+   "log": "out/logs/baseline_replay_a2_append_conflict_revert.log"
+  },
+  {
+   "trace": "a3_append_truncate_inside",
+   "cfg": "ConfTrace.cfg (ConfTrace.tla)",
+   "rc": 0,
+   "result": "pass",
+   "states": "3 distinct states found",
+   "seconds": 3.0,
+   "log": "out/logs/baseline_replay_a3_append_truncate_inside.log"
+  },
+  {
+   "trace": "a4_append_vote",
+   "cfg": "ConfTrace.cfg (ConfTrace.tla)",
+   "rc": 0,
+   "result": "pass",
+   "states": "5 distinct states found",
+   "seconds": 2.9,
+   "log": "out/logs/baseline_replay_a4_append_vote.log"
+  },
+  {
+   "trace": "e1_engine_overcommit",
+   "cfg": "Trace.cfg",
+   "rc": 11,
+   "result": "stuck(deadlock)",
+   "states": "5 distinct states found",
+   "seconds": 3.2,
+   "log": "out/logs/baseline_replay_e1_engine_overcommit.log"
+  },
+  {
+   "trace": "p1_progress_normal",
+   "cfg": "Trace.cfg",
+   "rc": 0,
+   "result": "pass",
+   "states": "7 distinct states found",
+   "seconds": 2.9,
+   "log": "out/logs/baseline_replay_p1_progress_normal.log"
+  },
+  {
+   "trace": "p2_progress_unsorted_overcommit",
+   "cfg": "Trace.cfg",
+   "rc": 11,
+   "result": "stuck(deadlock)",
+   "states": "5 distinct states found",
+   "seconds": 3.3,
+   "log": "out/logs/baseline_replay_p2_progress_unsorted_overcommit.log"
+  },
+  {
+   "trace": "t1_single_node_and_batches",
+   "cfg": "Trace.cfg",
+   "rc": 0,
+   "result": "pass",
+   "states": "9 distinct states found",
+   "seconds": 3.4,
+   "log": "out/logs/baseline_replay_t1_single_node_and_batches.log"
+  },
+  {
+   "trace": "t2_three_nodes",
+   "cfg": "Trace.cfg",
+   "rc": 0,
+   "result": "pass",
+   "states": "16 distinct states found",
+   "seconds": 3.5,
+   "log": "out/logs/baseline_replay_t2_three_nodes.log"
+  },
+  {
+   "trace": "t3_effective_membership_roles",
+   "cfg": "Trace.cfg",
+   "rc": 0,
+   "result": "pass",
+   "states": "11 distinct states found",
+   "seconds": 3.2,
+   "log": "out/logs/baseline_replay_t3_effective_membership_roles.log"
+  },
+  {
+   "trace": "t4_follower_effective_membership",
+   "cfg": "Trace.cfg",
+   "rc": 0,
+   "result": "pass",
+   "states": "4 distinct states found",
+   "seconds": 3.2,
+   "log": "out/logs/baseline_replay_t4_follower_effective_membership.log"
+  },
+  {
+   "trace": "t5_follower_commit",
+   "cfg": "Trace.cfg",
+   "rc": 0,
+   "result": "pass",
+   "states": "4 distinct states found",
+   "seconds": 3.1,
+   "log": "out/logs/baseline_replay_t5_follower_commit.log"
+  },
+  {
+   "trace": "t6_no_promotion_without_advance",
+   "cfg": "Trace_fixture.cfg",
+   "rc": 0,
+   "result": "pass",
+   "states": "3 distinct states found",
+   "seconds": 3.4,
+   "log": "out/logs/baseline_replay_t6_no_promotion_without_advance.log"
+  },
+  {
+   "trace": "t8a_vote_quorum_progress_small",
+   "cfg": "Trace_fixture.cfg",
+   "rc": 0,
+   "result": "pass",
+   "states": "2 distinct states found",
+   "seconds": 3.2,
+   "log": "out/logs/baseline_replay_t8a_vote_quorum_progress_small.log"
+  },
+  {
+   "trace": "t8b_vote_quorum_progress_large",
+   "cfg": "Trace_fixture.cfg",
+   "rc": 0,
+   "result": "pass",
+   "states": "2 distinct states found",
+   "seconds": 2.9,
+   "log": "out/logs/baseline_replay_t8b_vote_quorum_progress_large.log"
+  },
+  {
+   "trace": "t9_joint",
+   "cfg": "Trace.cfg",
+   "rc": 0,
+   "result": "pass",
+   "states": "10 distinct states found",
+   "seconds": 3.2,
+   "log": "out/logs/baseline_replay_t9_joint.log"
+  }
+ ],
+ "mutation_checks": [
+  {
+   "trace": "m1_role",
+   "result": "rejected (deadlock)",
+   "log": "out/logs/mutation_m1_role.log"
+  },
+  {
+   "trace": "m2_commit",
+   "result": "rejected (deadlock)",
+   "log": "out/logs/mutation_m2_commit.log"
+  },
+  {
+   "trace": "m3_vote",
+   "result": "rejected (deadlock)",
+   "log": "out/logs/mutation_m3_vote.log"
+  },
+  {
+   "trace": "m4_append",
+   "result": "rejected (deadlock)",
+   "log": "out/logs/mutation_m4_append.log"
+  },
+  {
+   "trace": "m5_append",
+   "result": "rejected (deadlock)",
+   "log": "out/logs/mutation_m5_append.log"
+  }
+ ],
+ "mc_runs": [
+  {
+   "cfg": "new/spec/MC.cfg",
+   "module": "MC.tla",
+   "rc": 0,
+   "seconds": 7,
+   "outcome": "completed, no error",
+   "expectation": "no violation",
+   "log": "out/logs/baseline_mc_MC.log"
+  },
+  {
+   "cfg": "new/spec/MC_reach_u1_append_commit.cfg",
+   "module": "Update.tla",
+   "rc": 13,
+   "seconds": 11,
+   "outcome": "action-property canary violated",
+   "expectation": "canary violation expected",
+   "log": "out/logs/baseline_mc_MC_reach_u1_append_commit.log"
+  },
+  {
+   "cfg": "new/spec/MC_reach_u2_reelection.cfg",
+   "module": "Update.tla",
+   "rc": 12,
+   "seconds": 8,
+   "outcome": "invariant (canary) violated",
+   "expectation": "canary violation expected",
+   "log": "out/logs/baseline_mc_MC_reach_u2_reelection.log"
+  },
+  {
+   "cfg": "new/spec/MC_reach_u3_follower_promotion.cfg",
+   "module": "Update.tla",
+   "rc": 124,
+   "seconds": 180,
+   "outcome": "timeout at 180s, no violation found before cutoff",
+   "expectation": "canary violation expected",
+   "log": "out/logs/baseline_mc_MC_reach_u3_follower_promotion.log"
+  },
+  {
+   "cfg": "new/spec/MC_reach_u4_upgrade.cfg",
+   "module": "Update.tla",
+   "rc": 12,
+   "seconds": 4,
+   "outcome": "invariant (canary) violated",
+   "expectation": "canary violation expected",
+   "log": "out/logs/baseline_mc_MC_reach_u4_upgrade.log"
+  },
+  {
+   "cfg": "new/spec/MC_hunt_u1_append_commit.cfg",
+   "module": "Update.tla",
+   "rc": 124,
+   "seconds": 181,
+   "outcome": "timeout at 180s, no violation found before cutoff",
+   "expectation": "no violation (bounded hunt)",
+   "log": "out/logs/baseline_mc_MC_hunt_u1_append_commit.log"
+  },
+  {
+   "cfg": "new/spec/MC_hunt_u2_reelection.cfg",
+   "module": "Update.tla",
+   "rc": 124,
+   "seconds": 180,
+   "outcome": "timeout at 180s, no violation found before cutoff",
+   "expectation": "no violation (bounded hunt)",
+   "log": "out/logs/baseline_mc_MC_hunt_u2_reelection.log"
+  },
+  {
+   "cfg": "new/spec/MC_hunt_u3_follower_promotion.cfg",
+   "module": "Update.tla",
+   "rc": 124,
+   "seconds": 181,
+   "outcome": "timeout at 180s, no violation found before cutoff",
+   "expectation": "no violation (bounded hunt)",
+   "log": "out/logs/baseline_mc_MC_hunt_u3_follower_promotion.log"
+  },
+  {
+   "cfg": "new/spec/Update_focused.cfg",
+   "module": "Update.tla",
+   "rc": 124,
+   "seconds": 180,
+   "outcome": "timeout at 180s, no violation found before cutoff",
+   "expectation": "no violation (bounded hunt)",
+   "log": "out/logs/baseline_mc_Update_focused.log"
+  },
+  {
+   "cfg": "new/spec/Update_discharge.cfg",
+   "module": "Update.tla",
+   "rc": 124,
+   "seconds": 180,
+   "outcome": "timeout at 180s, no violation found before cutoff",
+   "expectation": "no violation (bounded hunt)",
+   "log": "out/logs/baseline_mc_Update_discharge.log"
+  }
+ ],
+ "harness": {
+  "rust_test": "out/harness/conformance_trace_test.rs (run in scratch/new-source copy; registration patch out/harness/register_test_module.patch)",
+  "tla": "out/harness/ConfTrace.tla/.cfg (AppendReq replay, EXTENDS Trace)",
+  "traces": "out/traces/*.ndjson"
+ },
+ "source_snapshots_modified": false
+}

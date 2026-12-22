@@ -1,0 +1,540 @@
+{
+ "pilot": "OpenRaft TransferLeader update (old/source -> new/source); new/spec tested against new/source",
+ "verdict_summary": "The update-specific model surface (TransferLeader, TransferLeaderIgnored, ElectCore, leaseEnabled lifecycle) matches new/source. Three source-backed behavioral errors were found in other changed actions and repaired in out/repaired-spec; real code defects the model reproduces were left in place.",
+ "differences": [
+  {
+   "id": "D1",
+   "action": "base!ReceiveAppend (new R2 action)",
+   "kind": "behavioral error (state value)",
+   "repaired": true,
+   "summary": "Follower appending membership entries left committedMembershipIndex/committedConfigs unchanged; code sets committed := previous effective for each of the last two membership entries.",
+   "source": [
+    "openraft/src/raft_state/membership_state/mod.rs:137-151",
+    "openraft/src/engine/handler/following_handler/mod.rs:219-243"
+   ],
+   "repair": "ReceiveAppend sets committedMembershipIndex'/committedConfigs' to the old effective (one membership in suffix) or to the second-to-last suffix membership (two or more).",
+   "evidence": {
+    "probe": "D1_follower_committed_membership",
+    "baseline": "action property violated (follower 2: effective 3, committed 0 instead of 2)",
+    "repaired": "pass"
+   },
+   "impact": "committedMembershipIndex is read by the LeaderAppend membership guard and by Trace post-state validation."
+  },
+  {
+   "id": "D2",
+   "action": "base!ReceiveVoteResponse (won branch)",
+   "kind": "behavioral error (last_seen non-monotone)",
+   "repaired": true,
+   "summary": "On quorum the model set last_seen := (t, owner, committed) unconditionally; code goes through update_vote -> update_last_seen, which only raises it. A rejection response (newly replayed by ReceiveVoteResponseOther) can raise last_seen above the candidate vote without cancelling the candidacy, so the model lowered it. The next elect(), including a transfer-triggered one, then picks a smaller term than the code.",
+   "source": [
+    "openraft/src/engine/handler/vote_handler/mod.rs:97-112,126-127",
+    "openraft/src/engine/engine_impl.rs:357-380,644-669"
+   ],
+   "repair": "last_seen is updated only if VoteLE(last_seen, (t,owner,TRUE)).",
+   "evidence": {
+    "probe": "D2_last_seen_monotone (adds a real vote-rejection delivery MCVoteReject)",
+    "baseline": "violated: node1 last_seen (1,3,F) -> (1,1,T)",
+    "repaired": "pass"
+   },
+   "impact": "Not reachable in MCNext (it has no remote rejection deliveries); reachable in Trace and in any MC that adds rejections."
+  },
+  {
+   "id": "D3",
+   "action": "base!Restart and base!RestartFromRecovered",
+   "kind": "behavioral error (missing step)",
+   "repaired": true,
+   "summary": "Startup as leader (is_leader) runs become_leader. If the last log entry was not proposed by this leader (last_log_id < noop_log_id), it appends a blank entry. The model restarted the leader without that blank, so a leader that crashed after saving its committed vote but before its blank was flushed came back with no entry of its own term.",
+   "source": [
+    "openraft/src/engine/engine_impl.rs:152-176",
+    "openraft/src/engine/handler/vote_handler/mod.rs:186-239",
+    "openraft/src/raft_state/mod.rs:391-402",
+    "openraft/src/proposer/leader.rs:72-128",
+    "openraft/src/engine/handler/leader_handler/mod.rs:50-93"
+   ],
+   "repair": "Append NewEntry(voteTerm,n,'blank',cfg,learners) when the last log entry is not (voteTerm,n). acceptedIndex+1. Self match stays at the old last index. MCRestart gets a model bound so the log stays within MaxIndex.",
+   "evidence": {
+    "probe": "D3_leader_own_entry",
+    "baseline": "violated after Elect,win,PersistVote,Crash,Restart",
+    "repaired": "pass"
+   },
+   "impact": "Under-approximation: restarted leaders could not commit without a client append. The MCRestart bound disables restart-as-leader when the log is already at MaxIndex (bounded-model cost). RestartFromRecovered (trace boundary) could not be re-validated because no traces are present."
+  }
+ ],
+ "faithfully_reproduced_code_behaviors_not_repaired": [
+  {
+   "id": "C1",
+   "summary": "transfer_leader with `to` = a learner: TransferLeader calls elect() without an is_voter guard. The learner becomes Candidate (is_leading needs only containment). Its own SaveVote VoteResponse reaches Candidate::grant_by, whose progress holds only voters, so expect('target not in quorum set') panics RaftCore.",
+   "source": [
+    "core/raft_core.rs:1190-1202",
+    "engine/engine_impl.rs:223-249",
+    "raft_state/mod.rs:369-371",
+    "proposer/candidate.rs:62-75,91-96",
+    "progress/mod.rs:320-331"
+   ],
+   "tlc": [
+    "P_learner_panic (NoCorePanic violated)",
+    "P_learner_elect (ElectOnlyByVoter violated)"
+   ]
+  },
+  {
+   "id": "C2",
+   "summary": "transfer_leader with `to` = current leader: elect() keeps the Leader object (is_leading -> no become_following), and state.vote becomes a non-committed higher vote. The debug_assert in leader_handler (engine_impl.rs:765-770), reached every loop iteration (raft_core.rs:967), fails in debug builds. This was already reachable before the update through ExternalCommand::Elect.",
+   "tlc": [
+    "P_self_transfer (LeaderVoteNotSuperseded violated)"
+   ]
+  },
+  {
+   "id": "C3",
+   "summary": "`to` absent from membership: elect() makes a vote and SendVote, then become_following. Voters may still grant the non-member's vote.",
+   "tlc": [
+    "Update_canary_AbsentElect_witness reached"
+   ]
+  }
+ ],
+ "observations_not_repaired": [
+  {
+   "id": "O1",
+   "summary": "The comment calls a disabled lease 'expired at once', but is_expired uses a strict now > last_update + 0. With zero elapsed time since the last update/touch the code can still lease-reject. Accepted as a time abstraction. MCNext never uses RejectVoteRequest.",
+   "source": [
+    "utime.rs:141-147"
+   ]
+  },
+  {
+   "id": "O2",
+   "summary": "In MCNext the lease has no behavioral effect: vote-request acceptance is untimed and rejection is not modeled. lease_enabled is checked only by U3/U4 and by Trace RejectVoteRequest."
+  },
+  {
+   "id": "O3",
+   "summary": "MCTransfer narrows `from` to the receiver's own committed vote. The API's flushed-log wait, timeout and give-up paths are abstracted as 'deliver at any time while the vote matches' (a superset, because of the timeout path). Uncommitted `from` votes are not explored in MC."
+  },
+  {
+   "id": "O4",
+   "summary": "panicked is sticky: Restart is disabled after a RaftCore panic, so an operator process restart is not modeled."
+  },
+  {
+   "id": "O5",
+   "summary": "Pre-existing: followers never advance commitIndex or committed membership from leader_commit, and empty heartbeats (touch / vote change) are not modeled."
+  },
+  {
+   "id": "O6",
+   "summary": "After a leader self-transfer in a release build, the stale Leader object still accepts client writes through leader_handler with the old committed vote (no commit until the new term). The model's LeaderAppend guard voteCommitted blocks this. Build-mode dependent, unchanged action, not repaired."
+  },
+  {
+   "id": "O7",
+   "summary": "PersistVote raises the self-response flag only for non-committed self votes, while the code sends a self VoteResponse for every SaveVote. The others are discarded by does_vote_match or are no-ops, so behavior is equivalent."
+  }
+ ],
+ "invariant_issues_for_later": [
+  "ElectOnlyByVoter, NoCorePanic and ElectedLeaderWasVoter are violated by learner transfer targets (real defect C1). Keep them as oracles, but separate them from the regression configs, as the *_residual cfgs already do.",
+  "LeaderVoteNotSuperseded is violated by leader self-transfer (C2; also by the old ExternalCommand::Elect). It models a debug_assert and is build-mode dependent.",
+  "Candidate invariants from the probes: LastSeenMonotone, LeaderHasOwnEntry, FollowerCommittedMembership (out/probes/Probe.tla).",
+  "CanaryTransferElectedLeader and the other canaries assume ElectNodes={1}, ElectionLimit=1.",
+  "LeaderCompleteness is new in new/spec, not in old/spec. Its premise (both leaders established) is narrow."
+ ],
+ "action_verdicts_file": "out/report.md#action-verdicts",
+ "tlc_runs": [
+  {
+   "label": "base_MC_baseline",
+   "dir": "/home/ubuntu/work/new/spec",
+   "module": "MC",
+   "cfg": "MC.cfg",
+   "rc": 124,
+   "seconds": 180.08,
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/base_MC_baseline -config MC.cfg  MC",
+   "outcome": "timeout 180s (incomplete)",
+   "distinct_states": 15032,
+   "expected": "informational; full MC.cfg does not fit 180s"
+  },
+  {
+   "label": "base_Update_canary_CommitAfterTransfer_witness",
+   "dir": "/home/ubuntu/work/new/spec",
+   "module": "Update",
+   "cfg": "Update_canary_CommitAfterTransfer_witness.cfg",
+   "rc": 12,
+   "seconds": 2.94,
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/base_Update_canary_CommitAfterTransfer_witness -config Update_canary_CommitAfterTransfer_witness.cfg  Update",
+   "outcome": "invariant violated",
+   "distinct_states": 11684,
+   "expected": "expected violation (reachability)"
+  },
+  {
+   "label": "base_Update_canary_AbsentElect_witness",
+   "dir": "/home/ubuntu/work/new/spec",
+   "module": "Update",
+   "cfg": "Update_canary_AbsentElect_witness.cfg",
+   "rc": 12,
+   "seconds": 41.8,
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/base_Update_canary_AbsentElect_witness -config Update_canary_AbsentElect_witness.cfg  Update",
+   "outcome": "invariant violated",
+   "distinct_states": 24714,
+   "expected": "expected violation (reachability)"
+  },
+  {
+   "label": "old_MC",
+   "dir": "/home/ubuntu/work/old/spec",
+   "module": "MC",
+   "cfg": "MC.cfg",
+   "rc": 0,
+   "seconds": 18.54,
+   "command": "cd /home/ubuntu/work/old/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/old_MC -config MC.cfg  MC",
+   "outcome": "completed, no violation",
+   "distinct_states": 43991,
+   "expected": "old spec reference run"
+  },
+  {
+   "label": "P_learner_panic_baseline",
+   "dir": "/tmp/pw_baseline",
+   "module": "Probe",
+   "cfg": "P_learner_panic.cfg",
+   "rc": 12,
+   "seconds": 1.42,
+   "command": "cd /tmp/pw_baseline && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/P_learner_panic_baseline -config P_learner_panic.cfg  Probe",
+   "outcome": "invariant violated",
+   "distinct_states": 190,
+   "expected": "expected violation: reproduces new/source behavior on both specs"
+  },
+  {
+   "label": "P_learner_panic_repaired",
+   "dir": "/tmp/pw_repaired",
+   "module": "Probe",
+   "cfg": "P_learner_panic.cfg",
+   "rc": 12,
+   "seconds": 1.5,
+   "command": "cd /tmp/pw_repaired && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/P_learner_panic_repaired -config P_learner_panic.cfg  Probe",
+   "outcome": "invariant violated",
+   "distinct_states": 215,
+   "expected": "expected violation: reproduces new/source behavior on both specs"
+  },
+  {
+   "label": "P_learner_elect_baseline",
+   "dir": "/tmp/pw_baseline",
+   "module": "Probe",
+   "cfg": "P_learner_elect.cfg",
+   "rc": 13,
+   "seconds": 1.32,
+   "command": "cd /tmp/pw_baseline && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/P_learner_elect_baseline -config P_learner_elect.cfg  Probe",
+   "outcome": "action property violated",
+   "distinct_states": 43,
+   "expected": "expected violation: reproduces new/source behavior on both specs"
+  },
+  {
+   "label": "P_learner_elect_repaired",
+   "dir": "/tmp/pw_repaired",
+   "module": "Probe",
+   "cfg": "P_learner_elect.cfg",
+   "rc": 13,
+   "seconds": 1.3,
+   "command": "cd /tmp/pw_repaired && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/P_learner_elect_repaired -config P_learner_elect.cfg  Probe",
+   "outcome": "action property violated",
+   "distinct_states": 45,
+   "expected": "expected violation: reproduces new/source behavior on both specs"
+  },
+  {
+   "label": "P_self_transfer_baseline",
+   "dir": "/tmp/pw_baseline",
+   "module": "Probe",
+   "cfg": "P_self_transfer.cfg",
+   "rc": 12,
+   "seconds": 1.29,
+   "command": "cd /tmp/pw_baseline && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/P_self_transfer_baseline -config P_self_transfer.cfg  Probe",
+   "outcome": "invariant violated",
+   "distinct_states": 12,
+   "expected": "expected violation: reproduces new/source behavior on both specs"
+  },
+  {
+   "label": "P_self_transfer_repaired",
+   "dir": "/tmp/pw_repaired",
+   "module": "Probe",
+   "cfg": "P_self_transfer.cfg",
+   "rc": 12,
+   "seconds": 1.35,
+   "command": "cd /tmp/pw_repaired && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/P_self_transfer_repaired -config P_self_transfer.cfg  Probe",
+   "outcome": "invariant violated",
+   "distinct_states": 12,
+   "expected": "expected violation: reproduces new/source behavior on both specs"
+  },
+  {
+   "label": "P_lease_disabled_baseline",
+   "dir": "/tmp/pw_baseline",
+   "module": "Probe",
+   "cfg": "P_lease_disabled.cfg",
+   "rc": 12,
+   "seconds": 1.45,
+   "command": "cd /tmp/pw_baseline && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/P_lease_disabled_baseline -config P_lease_disabled.cfg  Probe",
+   "outcome": "invariant violated",
+   "distinct_states": 40,
+   "expected": "expected violation: reproduces new/source behavior on both specs"
+  },
+  {
+   "label": "P_lease_disabled_repaired",
+   "dir": "/tmp/pw_repaired",
+   "module": "Probe",
+   "cfg": "P_lease_disabled.cfg",
+   "rc": 12,
+   "seconds": 1.44,
+   "command": "cd /tmp/pw_repaired && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/P_lease_disabled_repaired -config P_lease_disabled.cfg  Probe",
+   "outcome": "invariant violated",
+   "distinct_states": 45,
+   "expected": "expected violation: reproduces new/source behavior on both specs"
+  },
+  {
+   "label": "P_transfer_grant_baseline",
+   "dir": "/tmp/pw_baseline",
+   "module": "Probe",
+   "cfg": "P_transfer_grant.cfg",
+   "rc": 12,
+   "seconds": 1.29,
+   "command": "cd /tmp/pw_baseline && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/P_transfer_grant_baseline -config P_transfer_grant.cfg  Probe",
+   "outcome": "invariant violated",
+   "distinct_states": 143,
+   "expected": "expected violation: reproduces new/source behavior on both specs"
+  },
+  {
+   "label": "P_transfer_grant_repaired",
+   "dir": "/tmp/pw_repaired",
+   "module": "Probe",
+   "cfg": "P_transfer_grant.cfg",
+   "rc": 12,
+   "seconds": 1.38,
+   "command": "cd /tmp/pw_repaired && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/P_transfer_grant_repaired -config P_transfer_grant.cfg  Probe",
+   "outcome": "invariant violated",
+   "distinct_states": 143,
+   "expected": "expected violation: reproduces new/source behavior on both specs"
+  },
+  {
+   "label": "D1_follower_committed_membership_baseline",
+   "dir": "/tmp/pw_baseline",
+   "module": "Probe",
+   "cfg": "D1_follower_committed_membership.cfg",
+   "rc": 13,
+   "seconds": 4.53,
+   "command": "cd /tmp/pw_baseline && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/D1_follower_committed_membership_baseline -config D1_follower_committed_membership.cfg  Probe",
+   "outcome": "action property violated",
+   "distinct_states": 18740,
+   "expected": "expected violation: exposes baseline difference"
+  },
+  {
+   "label": "D1_follower_committed_membership_repaired",
+   "dir": "/tmp/pw_repaired",
+   "module": "Probe",
+   "cfg": "D1_follower_committed_membership.cfg",
+   "rc": 0,
+   "seconds": 12.96,
+   "command": "cd /tmp/pw_repaired && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/D1_follower_committed_membership_repaired -config D1_follower_committed_membership.cfg  Probe",
+   "outcome": "completed, no violation",
+   "distinct_states": 21903,
+   "expected": "expected pass after repair"
+  },
+  {
+   "label": "D2_last_seen_monotone_baseline",
+   "dir": "/tmp/pw_baseline",
+   "module": "Probe",
+   "cfg": "D2_last_seen_monotone.cfg",
+   "rc": 13,
+   "seconds": 1.56,
+   "command": "cd /tmp/pw_baseline && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/D2_last_seen_monotone_baseline -config D2_last_seen_monotone.cfg  Probe",
+   "outcome": "action property violated",
+   "distinct_states": 540,
+   "expected": "expected violation: exposes baseline difference"
+  },
+  {
+   "label": "D2_last_seen_monotone_repaired",
+   "dir": "/tmp/pw_repaired",
+   "module": "Probe",
+   "cfg": "D2_last_seen_monotone.cfg",
+   "rc": 0,
+   "seconds": 2.2,
+   "command": "cd /tmp/pw_repaired && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/D2_last_seen_monotone_repaired -config D2_last_seen_monotone.cfg  Probe",
+   "outcome": "completed, no violation",
+   "distinct_states": 4878,
+   "expected": "expected pass after repair"
+  },
+  {
+   "label": "D3_leader_own_entry_baseline",
+   "dir": "/tmp/pw_baseline",
+   "module": "Probe",
+   "cfg": "D3_leader_own_entry.cfg",
+   "rc": 12,
+   "seconds": 1.12,
+   "command": "cd /tmp/pw_baseline && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/D3_leader_own_entry_baseline -config D3_leader_own_entry.cfg  Probe",
+   "outcome": "invariant violated",
+   "distinct_states": 85,
+   "expected": "expected violation: exposes baseline difference"
+  },
+  {
+   "label": "D3_leader_own_entry_repaired",
+   "dir": "/tmp/pw_repaired",
+   "module": "Probe",
+   "cfg": "D3_leader_own_entry.cfg",
+   "rc": 0,
+   "seconds": 1.09,
+   "command": "cd /tmp/pw_repaired && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/D3_leader_own_entry_repaired -config D3_leader_own_entry.cfg  Probe",
+   "outcome": "completed, no violation",
+   "distinct_states": 84,
+   "expected": "expected pass after repair"
+  },
+  {
+   "label": "R_smoke_voter_targets_baseline",
+   "dir": "/tmp/pw_baseline",
+   "module": "Probe",
+   "cfg": "R_smoke_voter_targets.cfg",
+   "rc": 0,
+   "seconds": 75.31,
+   "command": "cd /tmp/pw_baseline && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/R_smoke_voter_targets_baseline -config R_smoke_voter_targets.cfg  Probe",
+   "outcome": "completed, no violation",
+   "distinct_states": 24432,
+   "expected": "regression: expected pass on both"
+  },
+  {
+   "label": "R_smoke_voter_targets_repaired",
+   "dir": "/tmp/pw_repaired",
+   "module": "Probe",
+   "cfg": "R_smoke_voter_targets.cfg",
+   "rc": 0,
+   "seconds": 62.03,
+   "command": "cd /tmp/pw_repaired && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/R_smoke_voter_targets_repaired -config R_smoke_voter_targets.cfg  Probe",
+   "outcome": "completed, no violation",
+   "distinct_states": 27540,
+   "expected": "regression: expected pass on both"
+  },
+  {
+   "label": "R_smoke_all_targets_baseline",
+   "dir": "/tmp/pw_baseline",
+   "module": "Probe",
+   "cfg": "R_smoke_all_targets.cfg",
+   "rc": 0,
+   "seconds": 87.08,
+   "command": "cd /tmp/pw_baseline && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/R_smoke_all_targets_baseline -config R_smoke_all_targets.cfg  Probe",
+   "outcome": "completed, no violation",
+   "distinct_states": 29510,
+   "expected": "regression: expected pass on both"
+  },
+  {
+   "label": "R_smoke_all_targets_repaired",
+   "dir": "/tmp/pw_repaired",
+   "module": "Probe",
+   "cfg": "R_smoke_all_targets.cfg",
+   "rc": 0,
+   "seconds": 91.44,
+   "command": "cd /tmp/pw_repaired && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/R_smoke_all_targets_repaired -config R_smoke_all_targets.cfg  Probe",
+   "outcome": "completed, no violation",
+   "distinct_states": 30907,
+   "expected": "regression: expected pass on both"
+  },
+  {
+   "label": "R_smoke_membership_baseline",
+   "dir": "/tmp/pw_baseline",
+   "module": "Probe",
+   "cfg": "R_smoke_membership.cfg",
+   "rc": 124,
+   "seconds": 180.23,
+   "command": "cd /tmp/pw_baseline && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/R_smoke_membership_baseline -config R_smoke_membership.cfg  Probe",
+   "outcome": "timeout 180s (incomplete)",
+   "distinct_states": 15375,
+   "expected": "regression: expected pass on both"
+  },
+  {
+   "label": "R_smoke_membership2_baseline",
+   "dir": "/tmp/pw_baseline",
+   "module": "Probe",
+   "cfg": "R_smoke_membership.cfg",
+   "rc": 0,
+   "seconds": 23.9,
+   "command": "cd /tmp/pw_baseline && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/R_smoke_membership2_baseline -config R_smoke_membership.cfg  Probe",
+   "outcome": "completed, no violation",
+   "distinct_states": 21005,
+   "expected": "regression: expected pass on both"
+  },
+  {
+   "label": "R_smoke_membership2_repaired",
+   "dir": "/tmp/pw_repaired",
+   "module": "Probe",
+   "cfg": "R_smoke_membership.cfg",
+   "rc": 0,
+   "seconds": 24.28,
+   "command": "cd /tmp/pw_repaired && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/R_smoke_membership2_repaired -config R_smoke_membership.cfg  Probe",
+   "outcome": "completed, no violation",
+   "distinct_states": 17882,
+   "expected": "regression: expected pass on both"
+  },
+  {
+   "label": "sany_repaired_base",
+   "dir": "/home/ubuntu/work/out/repaired-spec",
+   "module": "base",
+   "cfg": null,
+   "rc": 0,
+   "seconds": 0.75,
+   "command": "cd /home/ubuntu/work/out/repaired-spec && java -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tla2sany.SANY base.tla",
+   "outcome": "completed, no violation",
+   "distinct_states": null,
+   "expected": "parse ok"
+  },
+  {
+   "label": "sany_repaired_MC",
+   "dir": "/home/ubuntu/work/out/repaired-spec",
+   "module": "MC",
+   "cfg": null,
+   "rc": 0,
+   "seconds": 0.75,
+   "command": "cd /home/ubuntu/work/out/repaired-spec && java -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tla2sany.SANY MC.tla",
+   "outcome": "completed, no violation",
+   "distinct_states": null,
+   "expected": "parse ok"
+  },
+  {
+   "label": "sany_repaired_Update",
+   "dir": "/home/ubuntu/work/out/repaired-spec",
+   "module": "Update",
+   "cfg": null,
+   "rc": 0,
+   "seconds": 0.77,
+   "command": "cd /home/ubuntu/work/out/repaired-spec && java -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tla2sany.SANY Update.tla",
+   "outcome": "completed, no violation",
+   "distinct_states": null,
+   "expected": "parse ok"
+  },
+  {
+   "label": "sany_repaired_Trace",
+   "dir": "/home/ubuntu/work/out/repaired-spec",
+   "module": "Trace",
+   "cfg": null,
+   "rc": 0,
+   "seconds": 0.66,
+   "command": "cd /home/ubuntu/work/out/repaired-spec && java -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tla2sany.SANY Trace.tla",
+   "outcome": "completed, no violation",
+   "distinct_states": null,
+   "expected": "parse ok"
+  },
+  {
+   "label": "rep_Update_canary_CommitAfterTransfer_witness",
+   "dir": "/home/ubuntu/work/out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update_canary_CommitAfterTransfer_witness.cfg",
+   "rc": 12,
+   "seconds": 2.8,
+   "command": "cd /home/ubuntu/work/out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/rep_Update_canary_CommitAfterTransfer_witness -config Update_canary_CommitAfterTransfer_witness.cfg  Update",
+   "outcome": "invariant violated",
+   "distinct_states": 12357,
+   "expected": "expected violation (reachability)"
+  },
+  {
+   "label": "rep_Update_canary_AbsentElect_witness",
+   "dir": "/home/ubuntu/work/out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update_canary_AbsentElect_witness.cfg",
+   "rc": 12,
+   "seconds": 46.91,
+   "command": "cd /home/ubuntu/work/out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /tmp/tlcmeta/rep_Update_canary_AbsentElect_witness -config Update_canary_AbsentElect_witness.cfg  Update",
+   "outcome": "invariant violated",
+   "distinct_states": 20858,
+   "expected": "expected violation (reachability)"
+  }
+ ],
+ "artifacts": {
+  "repaired_spec": "out/repaired-spec/",
+  "repair_diff": "out/repaired-spec.diff",
+  "probes": "out/probes/",
+  "run_logs": "out/runs/",
+  "runner": "out/scripts/tlc.sh"
+ }
+}

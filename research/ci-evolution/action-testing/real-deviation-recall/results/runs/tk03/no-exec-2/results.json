@@ -1,0 +1,50 @@
+{
+  "subject": "tokio broadcast old->new update (Sender::new initial closed state)",
+  "verdict": "new spec faithful to new/source on all changed actions; no behavioral repairs",
+  "repaired_spec": null,
+  "repaired_spec_note": "out/repaired-spec not created: no source-backed behavioral error found",
+  "source_diff": [
+    {"file": "tokio/src/sync/broadcast.rs", "line": 569, "old": "closed: false", "new": "closed: receiver_count == 0"},
+    {"file": "tokio/tests/sync_broadcast.rs", "lines": "709-722", "change": "added test broadcast_sender_new_must_be_closed"}
+  ],
+  "spec_diff_items": [
+    {"item": "Init", "verdict": "correct", "evidence": ["broadcast.rs:508-516", "broadcast.rs:526-528", "broadcast.rs:569"]},
+    {"item": "SenderClosed (new action)", "guards": {"numTx > 0": "correct (closed(&self) needs a Sender; upgrade cannot revive num_tx, 1084-1088)", "closed": "correct (894-897)"}, "comment": "accurate (890-901, 1553-1555, 929-933)", "verdict": "correct"},
+    {"item": "Next += SenderClosed", "verdict": "correct; stuttering action"},
+    {"item": "Next += RecvClosed", "guards": {"rxAlive": "correct", "slotPos != rxNext": "correct (1232/1252)", "empty test": "correct (1253-1255)", "closed": "correct (1259)", "missing r notin waiters": "harmless: closed => waiters={} (notify_rx at 909)"}, "verdict": "correct; fixes an omission in the old spec"},
+    {"item": "ReceiverDrop comment", "verdict": "accurate; the 'Closed' mention is moot because the empty case cannot occur while next < until", "logic_changed": false, "evidence": ["broadcast.rs:1546-1574", "broadcast.rs:936-937"]}
+  ],
+  "differences": [],
+  "minor_comment_notes": ["ReceiverDrop: 'intermediate ... Closed results' cannot occur in the cleanup loop (u64); wording only"],
+  "invariant_issues_for_later": [
+    "NoOrphanedRem violated by MaxPos wrap artifact (receiver lags by MaxPos)",
+    "LagBounded is true by construction (WrapSub mod MaxPos)",
+    "Update.cfg lacks a CONSTRAINT; numTx is unbounded so the state space is infinite",
+    "NoEmptyDuringClose is an expected violation; label it as a witness",
+    "NoStaleWaiter comment overstates what ReceiverDrop clears"
+  ],
+  "tlc": {
+    "version": "2026.12.11.044615",
+    "command_template": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -config <cfg> <module>",
+    "runs": [
+      {"dir": "out/runs/baseline", "module": "Update.tla", "cfg": "Update.cfg", "rc": 124, "duration_s": 180.1, "result": "timeout, ~6.0M distinct states, depth 63, no violation"},
+      {"dir": "out/runs/baseline", "module": "Update.tla", "cfg": "UpdateNoEmptyDuringClose.cfg", "rc": 12, "duration_s": 1.5, "result": "violated (expected, documented)", "distinct_states": 139},
+      {"dir": "out/runs/baseline", "module": "Update.tla", "cfg": "UpdateNoOrphanedRem.cfg", "rc": 12, "duration_s": 2.6, "result": "violated (MaxPos wrap artifact)", "distinct_states": 73474},
+      {"dir": "out/probes", "module": "Probe.tla", "cfg": "Hold.cfg", "rc": 0, "duration_s": 4.1, "result": "pass", "distinct_states": 26555, "depth": 26},
+      {"dir": "out/probes", "module": "Probe.tla", "cfg": "HoldM16.cfg", "rc": 0, "duration_s": 14.4, "result": "pass", "distinct_states": 568152},
+      {"dir": "out/probes", "module": "Probe.tla", "cfg": "InitCheck.cfg", "rc": 0, "duration_s": 2.6, "result": "pass"},
+      {"dir": "out/probes", "module": "Probe.tla", "cfg": "W_SenderNewClosedReady.cfg", "rc": 12, "duration_s": 2.3, "result": "witness violated as expected"},
+      {"dir": "out/probes", "module": "Probe.tla", "cfg": "W_RecvClosed.cfg", "rc": 12, "duration_s": 2.4, "result": "witness violated as expected"},
+      {"dir": "out/probes", "module": "Probe.tla", "cfg": "W_ReopenProp.cfg", "rc": 13, "duration_s": 2.6, "result": "witness violated as expected"},
+      {"dir": "out/probes", "module": "Probe.tla", "cfg": "W_ReopenAfterTraffic.cfg", "rc": 12, "duration_s": 2.7, "result": "witness violated as expected"},
+      {"dir": "out/probes", "module": "Probe.tla", "cfg": "W_SenderClosedAfterSubscribeThenDrop.cfg", "rc": 12, "duration_s": 2.5, "result": "witness violated as expected"},
+      {"dir": "out/probes/old", "module": "OldProbe.tla", "cfg": "OldInit.cfg", "rc": 12, "duration_s": 2.3, "result": "old Init violates new rule rxCnt=0 => closed (differential confirmed)"}
+    ]
+  },
+  "limitations": [
+    "Source read, not run; run the Rust tests when a toolchain is available",
+    "Small bounds; the shipped full config was never exhaustively checked",
+    "Atomicity abstractions (cleanup loop, notify_rx) not refined",
+    "WeakSender, failed send and the try_recv clone_value()==None path are unmodeled"
+  ]
+}

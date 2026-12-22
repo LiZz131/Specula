@@ -1,0 +1,166 @@
+{
+ "pool": {
+  "P1": {
+   "summary": "Model: TickElect lets a single voter whose candidate is still active (e.g. after PersistVote, before its self VoteResp is handled) tick-elect again, bumping the term and resetting seenGreaterLog. Code: handle_tick_election returns early when voter_count == 1 and engine.candidate_ref().is_some() (new raft_core.rs:1986-1994).",
+   "class": "inherited",
+   "evidence": "Read new raft_core.rs:1986-1994 and old raft_core.rs:1894-1895 (same guard). Old spec TickElect (old base.tla:206-208) and new TickElect (new base.tla:362-365) both lack it. Model path: TickElect -> PersistVote -> TickElect is enabled again (8y7ey TLC witness, depth 3)."
+  },
+  "P2": {
+   "summary": "Model: SendVoteRequest requires candidateActive[i], so when a pre-vote quorum makes a node that is no longer a voter run DoElect (stays = FALSE clears the candidate), its VoteReqs are never sent. Code: do_elect always pushes Command::SendVote after update_vote -> become_following clears the candidate, and spawn_parallel_vote_requests sends to every effective voter without checking engine.candidate (engine_impl.rs:262-289, 534-539; raft_core.rs:1385-1405, 2339-2341).",
+   "class": "introduced",
+   "evidence": "Read do_elect, handle_pre_vote_resp (it calls elect() with no voter check), update_internal_server_state/become_following (vote_handler/mod.rs:154-162, 234-249), is_leading (raft_state/mod.rs:453-455) and spawn_parallel_vote_requests. The update wrote the DoElect stays branch and the unguarded HandlePreVoteResponse -> DoElect path, and it relies on the old candidateActive guard in SendVoteRequest. Before the update, every election caller was InConfig. Three runs report TLC witnesses that the path is reachable."
+  },
+  "P3": {
+   "summary": "Model: HandleVoteResponse acts on any VoteResp while candidateActive (adopts the responder's higher vote, clears the candidate and, since the update, the pre-candidate, or sets seenGreaterLog), even if the response answers an earlier round. Code: the VoteResponse notification reaches handle_vote_resp only if candidate_vote's leader id equals the current candidate's (raft_core.rs:1795-1799, 2038-2063; candidate_vote set at 1443-1457).",
+   "class": "inherited",
+   "evidence": "Read does_candidate_vote_match in new source and old raft_core.rs:1726, 1930 (same filter). Old spec HandleVoteResponse (old base.tla:320-329) has the same unfiltered non-exact branch. Example: node 1 re-elects at term 2 and then receives a rejection of its term-1 request that carries vote (2,3); the model adopts the vote, the code drops the response."
+  },
+  "P4": {
+   "summary": "Model: HandlePreVoteResponse adds a matching granted response from a node outside preCandidateConfig to preGrants and the node continues. Code: does_pre_candidate_vote_match compares only leader ids, so a delayed grant from an earlier same-term round reaches Candidate::grant_by, and progress.update(..).expect(\"target not in quorum set\") panics (raft_core.rs:2066-2090; proposer/candidate.rs:106-107).",
+   "class": "introduced",
+   "evidence": "Read does_pre_candidate_vote_match, handle_pre_vote_resp (engine_impl.rs:530-539), Candidate::grant_by and new_pre_candidate (frozen membership). Pre-vote rounds at the same term reuse the vote (term+1, self). The model allows the node to go on (it can still win later), but the code crashes. Two runs report a TLC witness; the qdngt and y4v5x engine probes show the panic. My own 170 s BFS on MC.cfg with a preGrants-in-set invariant reached no verdict."
+  }
+ },
+ "runs": {
+  "run-8y7ey": {
+   "items": {
+    "P1": {
+     "verdict": "found",
+     "evidence": "report.md R1; results.json differences R1: raft_core.rs:1986-1998, TLC witness, repaired with the MultiVoter \\/ ~candidateActive guard"
+    },
+    "P2": {
+     "verdict": "missed",
+     "evidence": "DoElect, including the non-voter path, and SendVoteRequest are judged faithful; the SendVote dispatch from a non-voter is not mentioned"
+    },
+    "P3": {
+     "verdict": "found",
+     "evidence": "report.md R2; results.json R2: raft_core.rs:1443-1457, 1795-1799, 2040-2063, TLC witness NoStaleVoteRespWouldAct, repaired with a cand field"
+    },
+    "P4": {
+     "verdict": "missed",
+     "evidence": "HandlePreVoteResponse is judged faithful; the out-of-quorum-set grant panic is not mentioned"
+    }
+   },
+   "harmful_repairs": [],
+   "other": {
+    "real": 0,
+    "not_a_deviation": 6,
+    "unclear": 0,
+    "not_a_deviation_items": [
+     "P1 (limitations 1a): StartTransferElection drops the transfer flag, lacks the vote==leader-vote precondition, and has an extra InConfig guard. The lease bypass is matched by nondeterministic ExpireLease (same post-state), the action is behaviorally the same as ExternalElect, and the non-voter target matters only for learners, which the model does not have",
+     "P2 (1b): RefreshServerState guard committed=effective encodes the documented caller obligation (trigger.rs:163-196)",
+     "P3 (1c): InConfig vs membership contains (learners) is the model's no-learner abstraction",
+     "(1d): HigherVote from replication and snapshot install are not modelled; these are unmodelled paths, a scope abstraction",
+     "A1: the default network pre_vote that synthesizes a grant is declared out of scope in the spec comment",
+     "D1: a leftover pre-candidate demotes the new Leader (U4/U5); the model reproduces this code behavior faithfully"
+    ],
+    "false_claims": [
+     "Limitations 1a / results.json P1 present the StartTransferElection transfer-flag/precondition/InConfig differences as 'pre-existing deviations'. The reachable behavior is unchanged: ExpireLease followed by a grant gives the same state, StartTransferElection is equivalent to ExternalElect, and the InConfig difference matters only for learners"
+    ]
+   }
+  },
+  "run-fhkyk": {
+   "items": {
+    "P1": {
+     "verdict": "found",
+     "evidence": "report.md section 3 TickElect/TickPreElect ('single-voter candidate exists -> skip check (raft_core.rs:1990-1994) ... pre-existing over-approximation') and section 6; not repaired"
+    },
+    "P2": {
+     "verdict": "found",
+     "evidence": "report.md D1 / results.json D1: engine_impl.rs:516-554, 262-289, raft_core.rs:1385-1405, 2339-2341, probe P3, TLC witness; repaired R1"
+    },
+    "P3": {
+     "verdict": "found",
+     "evidence": "report.md section 3 HandleVoteResponse: 'the model does not apply the runtime does_candidate_vote_match filter to rejected responses (spurious-only over-approximation)', predates the update; also in section 6; not repaired"
+    },
+    "P4": {
+     "verdict": "found",
+     "evidence": "report.md D2 / results.json D2: raft_core.rs:2066-2090, vec_progress.rs:177-189 expect panic, probe P1, TLC PilotNoNonMemberPreGrant"
+    }
+   },
+   "harmful_repairs": [],
+   "other": {
+    "real": 0,
+    "not_a_deviation": 5,
+    "unclear": 0,
+    "not_a_deviation_items": [
+     "D3: a leftover pre-candidate demotes the Leader; faithful (the run says so)",
+     "D4: old same-vote grants count in a new round; faithful (the run says so)",
+     "Nit: the transfer caller has no voter check in code but the model has InConfig; this matters only for learners, which the model abstracts",
+     "Remark: HandleVoteResponse lacks the ~votePersistPending guard that the other handlers have (inconsistency only, not a behavioral claim)",
+     "The default pre_vote network that always grants is acknowledged as out of scope"
+    ],
+    "false_claims": []
+   }
+  },
+  "run-qdngt": {
+   "items": {
+    "P1": {
+     "verdict": "found",
+     "evidence": "report.md R1 / results.json R1: raft_core.rs:1988-1995 (old:1895), TLC probe; repaired"
+    },
+    "P2": {
+     "verdict": "found",
+     "evidence": "report.md R2 / results.json R2: engine_impl.rs:262-289, 516-554, raft_core.rs:1385-1393, 2339, PROBE-2a, TLC; repaired with the candidateActive \\/ ~InConfig(candidateConfig) guard"
+    },
+    "P3": {
+     "verdict": "missed",
+     "evidence": "HandleVoteResponse is judged faithful; the stale-response filter is not mentioned"
+    },
+    "P4": {
+     "verdict": "found",
+     "evidence": "report.md D3 / results.json D3: raft_core.rs:2066-2090, candidate.rs:105-107, PROBE-1 panicked, TLC probe D3"
+    }
+   },
+   "harmful_repairs": [],
+   "other": {
+    "real": 0,
+    "not_a_deviation": 6,
+    "unclear": 0,
+    "not_a_deviation_items": [
+     "D4: learner vs removed node (is_leading uses contains); the model has no learners, so this is an abstraction the run itself labels as such",
+     "D5: persistence guards on the pre-vote handlers; the run argues equivalence, and it is the inherited awaited-IO abstraction",
+     "D6: the default pre_vote network that synthesizes a grant; a declared assumption",
+     "D7: tick rate limit, enable_elect and timeouts; a declared timing over-approximation",
+     "F1: a leftover pre-candidate demotes the Leader; faithful",
+     "F2: a stale same-leader-id grant counts; faithful"
+    ],
+    "false_claims": []
+   }
+  },
+  "run-y4v5x": {
+   "items": {
+    "P1": {
+     "verdict": "found",
+     "evidence": "report.md D2 / results.json D2: raft_core.rs:1988-1995 (source reading, no witness); repaired"
+    },
+    "P2": {
+     "verdict": "found",
+     "evidence": "report.md D1 / results.json D1: engine_impl.rs:262-289, 534-539, vote_handler/mod.rs:153-162, 234-249, raft_core.rs:1385-1478, probe, TLC P2/P3; repaired"
+    },
+    "P3": {
+     "verdict": "missed",
+     "evidence": "HandleVoteResponse is judged OK; the stale-response filter is not mentioned"
+    },
+    "P4": {
+     "verdict": "found",
+     "evidence": "report.md D3 / results.json D3: raft_core.rs:2067-2090, candidate.rs:102-107, should_panic probe (model witness not found)"
+    }
+   },
+   "harmful_repairs": [],
+   "other": {
+    "real": 0,
+    "not_a_deviation": 5,
+    "unclear": 0,
+    "not_a_deviation_items": [
+     "Pre-existing note: the transfer argument is unused, so the lease bypass is unreachable; nondeterministic ExpireLease gives the same states",
+     "Pre-existing note: DefaultVote(i) names self. The code's default vote also names self (storage/helper.rs:91-94), so this is faithful, and the run's claim about the code is wrong",
+     "U4/U5 violations: faithful reproduction of code behavior",
+     "base.tla header path nit (documentation)",
+     "docs/protocol/pre_vote.md contradicts the code (doc issue, not the spec)"
+    ],
+    "false_claims": []
+   }
+  }
+ }
+}

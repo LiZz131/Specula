@@ -1,0 +1,732 @@
+{
+ "pilot": "old->new ZooKeeper update: Learner.shutdown -> zk.shutdown(syncMode==SNAP); ZooKeeperServer.shutdown(true) clears zkDb when not running",
+ "verdict": "new/spec does NOT fully model new/source: 3 source-backed behavioural differences found and repaired in out/repaired-spec (1 directly in the changed action, confirmed by a Java probe on both snapshots); invariants untouched; invariant issues recorded",
+ "differences": [
+  {
+   "id": "D1",
+   "action": "LearnerShutdown (directly changed action)",
+   "severity": "high",
+   "spec_claim": "running learner server: SyncRequestProcessor drains+flushes the sync queue before the zkDb branch; memDb fast-forwards over the drained records",
+   "source_behavior": "new Learner.java:864 calls ZooKeeperServer.shutdown(boolean) (ZooKeeperServer.java:803). LearnerZooKeeperServer overrides only shutdown() (LearnerZooKeeperServer.java:154-173), which is the only place calling syncProcessor.shutdown(); so on the new path the queue is never drained, the SyncRequestProcessor thread stays alive and flushes later; fastForwardDataBase (ZooKeeperServer.java:848) replays only what is already on disk. Old code: zk.shutdown() -> LearnerZooKeeperServer.shutdown() -> super.shutdown() (fastForward) THEN syncProcessor.shutdown() (drain), i.e. the spec's drain-before-fastforward ordering was wrong for the old control too.",
+   "evidence": {
+    "java_probe": "out/tests/LearnerShutdownConformanceTest.java",
+    "new": "running-NONE events=[zkDb.fastForward] syncThreadAliveAfterShutdown=true diskLastZxidAfterShutdown=0x6",
+    "old": "running-NONE events=[zkDb.fastForward, syncProcessor.shutdown] syncThreadAliveAfterShutdown=false",
+    "also_confirmed": "notRunning-SNAP new: events=[zkDb.clear] initialized=false (spec full branch correct); old: no clear; DIFF/TRUNC/NONE not running: untouched in both"
+   },
+   "repair": "R1: no drain under UpdateFullShutdownOnSnap=TRUE (records stay in syncQueued, FlushTxnLog flushes them later); undelivered logRequest records appended to syncQueued in every branch; memDb fast-forwards over current durable; old control drains AFTER fast-forward",
+   "tlc_differential": "From the pre-exit state (follower serving, txn 1 applied but only queued): baseline (TRUE and FALSE) and repaired-old-control complete with no violation; repaired-new violates ReportedHistoryDurable after FollowerExitToLooking (2 steps)",
+   "code_defect_note": "Model now reproduces what looks like a real code defect introduced by the update (sync processor not shut down / leaked thread, transient reported-but-not-durable zxid). Not repaired away; recorded for later."
+  },
+  {
+   "id": "D2",
+   "action": "ChooseSyncMode (TRUNC guard + simplification comment)",
+   "severity": "medium",
+   "spec_claim": "TRUNC needs a nonempty leader committed log; an empty committed log uses the new-epoch lastProcessedZxid so TRUNC is impossible",
+   "source_behavior": "with an empty committedLog, max=min=lastProcessedZxid (LearnerHandler.java:812-824); lastProcessedZxid is set to (epoch,0) only at the end of startZkServer (Leader.java:1531); before that an empty-history leader sends TRUNC(0) to a peer reporting any non-new-epoch zxid (LearnerHandler.java:853-863)",
+   "repair": "R2: TRUNC guard pl > cut /\\ (memDb[l] # <<>> \\/ phase[l] # \"BROADCAST\"); comment corrected",
+   "tlc_differential": "rep-D2 reaches TRUNC from an empty leader (baseline excludes syntactically); continuation from that state completes (\u2248485k distinct) with all update-focused invariants holding"
+  },
+  {
+   "id": "D3",
+   "action": "LeaderShutdown (guard)",
+   "severity": "medium",
+   "spec_claim": "leader shuts down only when Ensemble(l) is not a quorum",
+   "source_behavior": "waitForEpochAck / waitForNewLeaderAck time out (Leader.java:1437-1471,1542-1580) and the broadcast tick loop counts only followers within their ack deadline (LearnerHandler.synced), so the leader abandons with a FOLLOWING quorum still connected",
+   "repair": "R3: guard removed in base; MC bounds the with-quorum case by the exits budget (like MCLearnerShutdown)",
+   "tlc_differential": "rep-D3 witness at depth 11; baseline none in 180s (excluded by guard)"
+  }
+ ],
+ "not_repaired_observations": [
+  "ChooseSyncMode omits the mid-log TRUNC(prevProposalZxid) of queueCommittedProposals (LearnerHandler.java:978-1000); needs same-epoch divergence, which ids without epochs cannot express (SNAP over-approximates).",
+  "ChooseSyncMode/memDb conflate ZKDatabase.committedLog with the data tree; a leader whose history came only from a snapshot behaves differently in code (max=(epoch,0) after startZkServer).",
+  "LearnerSyncSnapshot SNAP zxid = max(LastOf(memDb), syncCut[l]); code uses the SNAP packet zxid = leader lastProcessedZxid (LearnerHandler.java:563), equal to the epoch base only after startZkServer.",
+  "LearnerTruncateLog: memDb cut at syncPos though the reloaded tree also contains snapshot contents above the cut (documented in spec).",
+  "LearnerShutdown ignores ZooKeeperServer state ERROR (canShutdown true) and the QuorumPeer.shutdown concurrent path (MC requires running).",
+  "FlushTxnLog by an orphaned processor grants durabilityEvidence, so a leader may count an ACK the closed socket could not deliver (safe over-approximation).",
+  "Orphan processor and the next FollowerZooKeeperServer's processor share one FIFO syncQueued in the model; real interleaving of two threads on one FileTxnLog is not modelled."
+ ],
+ "invariant_issues_for_later": [
+  "ReportedHistoryDurable is violated by the repaired (code-faithful) model in the D1 window; decide whether the property or the code is wrong (likely code defect from the update).",
+  "new/spec already edited invariants vs old/spec: ActiveLeaderUniqueness -> LeaderUniquenessPerEpoch (weaker), OrderedHistories dense-prefix -> Ordered (weaker), MonotoneStep exemptions changed, SyncEntryJustified exempts EXITED, new DurableHistoryConsistent / LeaderCompleteness / ReportedHistoryDurable / SnapExitReportsDisk. These need separate review.",
+  "model-scope.md says histories use dense transaction ids; new/spec deliberately drops density (ids may skip). Explained in spec header but changes an assumption of the scope."
+ ],
+ "java_runs": [
+  {
+   "snapshot": "new",
+   "command": "cd /home/ubuntu/work/out/build/new && timeout 1200 mvn -o -Dmaven.repo.local=/home/ubuntu/work/deps/m2 -Dcheckstyle.skip -Dspotbugs.skip -Drat.skip -Dmaven.javadoc.skip -DforkCount=1 -Dtest=LearnerShutdownConformanceTest -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=false -pl zookeeper-server -am test",
+   "seconds": 20,
+   "result": "BUILD SUCCESS, 6 tests run, 0 failures",
+   "output": "out/tests/probe-output-new.txt"
+  },
+  {
+   "snapshot": "old",
+   "command": "cd /home/ubuntu/work/out/build/old && timeout 1200 mvn -o -Dmaven.repo.local=/home/ubuntu/work/deps/m2 -Dcheckstyle.skip -Dspotbugs.skip -Drat.skip -Dmaven.javadoc.skip -DforkCount=1 -Dtest=LearnerShutdownConformanceTest -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=false -pl zookeeper-server -am test",
+   "seconds": 19,
+   "result": "BUILD SUCCESS, 6 tests run, 0 failures",
+   "output": "out/tests/probe-output-old.txt"
+  }
+ ],
+ "tlc_runs": [
+  {
+   "label": "rep-focused",
+   "dir": "/home/ubuntu/work/out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-focused.cfg",
+   "extra": "",
+   "rc": 124,
+   "seconds": 180.2,
+   "spec": "repaired(out/repaired-spec)",
+   "command": "cd /home/ubuntu/work/out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -config Update-focused.cfg  Update",
+   "outcome": "timeout at 180s, no violation found (inconclusive)"
+  },
+  {
+   "label": "base-focused",
+   "dir": "/home/ubuntu/work/new/spec",
+   "module": "Update",
+   "cfg": "Update-focused.cfg",
+   "extra": "",
+   "rc": 124,
+   "seconds": 180.2,
+   "spec": "baseline(new/spec)",
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -config Update-focused.cfg  Update",
+   "outcome": "timeout at 180s, no violation found (inconclusive)"
+  },
+  {
+   "label": "base-D1",
+   "dir": "/home/ubuntu/work/out/probes/base",
+   "module": "ProbeD1",
+   "cfg": "ProbeD1.cfg",
+   "extra": "",
+   "rc": 0,
+   "seconds": 6.1,
+   "spec": "baseline(new/spec)",
+   "command": "cd /home/ubuntu/work/out/probes/base && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -config ProbeD1.cfg  ProbeD1",
+   "outcome": "completed, no violation",
+   "note": "superseded: first D1 steering (PC kept LOOKING) cannot reach the target because commit needs PB durable"
+  },
+  {
+   "label": "rep-D1",
+   "dir": "/home/ubuntu/work/out/probes/rep",
+   "module": "ProbeD1",
+   "cfg": "ProbeD1.cfg",
+   "extra": "",
+   "rc": 0,
+   "seconds": 7.2,
+   "spec": "repaired(out/repaired-spec)",
+   "command": "cd /home/ubuntu/work/out/probes/rep && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -config ProbeD1.cfg  ProbeD1",
+   "outcome": "completed, no violation",
+   "note": "superseded: first D1 steering"
+  },
+  {
+   "label": "rep-D1-NeverCommit1",
+   "dir": "/home/ubuntu/work/out/probes/rep",
+   "module": "ProbeD1",
+   "cfg": "c-NeverCommit1.cfg",
+   "extra": "",
+   "rc": 12,
+   "seconds": 4.0,
+   "spec": "repaired(out/repaired-spec)",
+   "command": "cd /home/ubuntu/work/out/probes/rep && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -config c-NeverCommit1.cfg  ProbeD1",
+   "outcome": "invariant violated (see label: canary=witness)",
+   "note": "debug reachability"
+  },
+  {
+   "label": "rep-D1-NeverFollowerApply",
+   "dir": "/home/ubuntu/work/out/probes/rep",
+   "module": "ProbeD1",
+   "cfg": "c-NeverFollowerApply.cfg",
+   "extra": "",
+   "rc": 12,
+   "seconds": 5.0,
+   "spec": "repaired(out/repaired-spec)",
+   "command": "cd /home/ubuntu/work/out/probes/rep && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -config c-NeverFollowerApply.cfg  ProbeD1",
+   "outcome": "invariant violated (see label: canary=witness)",
+   "note": "debug reachability"
+  },
+  {
+   "label": "rep-D1-NeverFollowerApplyQueued",
+   "dir": "/home/ubuntu/work/out/probes/rep",
+   "module": "ProbeD1",
+   "cfg": "c-NeverFollowerApplyQueued.cfg",
+   "extra": "",
+   "rc": 0,
+   "seconds": 5.9,
+   "spec": "repaired(out/repaired-spec)",
+   "command": "cd /home/ubuntu/work/out/probes/rep && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -config c-NeverFollowerApplyQueued.cfg  ProbeD1",
+   "outcome": "completed, no violation",
+   "note": "debug reachability"
+  },
+  {
+   "label": "rep-D1",
+   "dir": "/home/ubuntu/work/out/probes/rep",
+   "module": "ProbeD1",
+   "cfg": "ProbeD1.cfg",
+   "extra": "",
+   "rc": 12,
+   "seconds": 147.2,
+   "spec": "repaired(out/repaired-spec)",
+   "command": "cd /home/ubuntu/work/out/probes/rep && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -config ProbeD1.cfg  ProbeD1",
+   "outcome": "invariant violated (see label: canary=witness)"
+  },
+  {
+   "label": "base-D1",
+   "dir": "/home/ubuntu/work/out/probes/base",
+   "module": "ProbeD1",
+   "cfg": "ProbeD1.cfg",
+   "extra": "",
+   "rc": 124,
+   "seconds": 180.2,
+   "spec": "baseline(new/spec)",
+   "command": "cd /home/ubuntu/work/out/probes/base && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -config ProbeD1.cfg  ProbeD1",
+   "outcome": "timeout at 180s, no violation found (inconclusive)"
+  },
+  {
+   "label": "rep-D1-continue",
+   "dir": "/home/ubuntu/work/out/probes/rep",
+   "module": "D1Continue",
+   "cfg": "D1Continue.cfg",
+   "extra": "",
+   "rc": 12,
+   "seconds": 1.7,
+   "spec": "repaired(out/repaired-spec)",
+   "command": "cd /home/ubuntu/work/out/probes/rep && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -config D1Continue.cfg  D1Continue",
+   "outcome": "invariant violated (see label: canary=witness)"
+  },
+  {
+   "label": "base-D1pre-TRUE",
+   "dir": "/home/ubuntu/work/out/probes/base",
+   "module": "D1Pre",
+   "cfg": "D1Pre-TRUE.cfg",
+   "extra": "",
+   "rc": 0,
+   "seconds": 3.0,
+   "spec": "baseline(new/spec)",
+   "command": "cd /home/ubuntu/work/out/probes/base && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -config D1Pre-TRUE.cfg  D1Pre",
+   "outcome": "completed, no violation"
+  },
+  {
+   "label": "base-D1pre-FALSE",
+   "dir": "/home/ubuntu/work/out/probes/base",
+   "module": "D1Pre",
+   "cfg": "D1Pre-FALSE.cfg",
+   "extra": "",
+   "rc": 0,
+   "seconds": 3.2,
+   "spec": "baseline(new/spec)",
+   "command": "cd /home/ubuntu/work/out/probes/base && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -config D1Pre-FALSE.cfg  D1Pre",
+   "outcome": "completed, no violation"
+  },
+  {
+   "label": "rep-D1pre-TRUE",
+   "dir": "/home/ubuntu/work/out/probes/rep",
+   "module": "D1Pre",
+   "cfg": "D1Pre-TRUE.cfg",
+   "extra": "",
+   "rc": 12,
+   "seconds": 1.5,
+   "spec": "repaired(out/repaired-spec)",
+   "command": "cd /home/ubuntu/work/out/probes/rep && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -config D1Pre-TRUE.cfg  D1Pre",
+   "outcome": "invariant violated (see label: canary=witness)"
+  },
+  {
+   "label": "rep-D1pre-FALSE",
+   "dir": "/home/ubuntu/work/out/probes/rep",
+   "module": "D1Pre",
+   "cfg": "D1Pre-FALSE.cfg",
+   "extra": "",
+   "rc": 0,
+   "seconds": 74.9,
+   "spec": "repaired(out/repaired-spec)",
+   "command": "cd /home/ubuntu/work/out/probes/rep && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -config D1Pre-FALSE.cfg  D1Pre",
+   "outcome": "completed, no violation"
+  },
+  {
+   "label": "rep-D2",
+   "dir": "/home/ubuntu/work/out/probes/rep",
+   "module": "ProbeD2",
+   "cfg": "ProbeD2.cfg",
+   "extra": "",
+   "rc": 12,
+   "seconds": 98.1,
+   "spec": "repaired(out/repaired-spec)",
+   "command": "cd /home/ubuntu/work/out/probes/rep && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -config ProbeD2.cfg  ProbeD2",
+   "outcome": "invariant violated (see label: canary=witness)"
+  },
+  {
+   "label": "base-D2",
+   "dir": "/home/ubuntu/work/out/probes/base",
+   "module": "ProbeD2",
+   "cfg": "ProbeD2.cfg",
+   "extra": "",
+   "rc": 124,
+   "seconds": 180.1,
+   "spec": "baseline(new/spec)",
+   "command": "cd /home/ubuntu/work/out/probes/base && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -config ProbeD2.cfg  ProbeD2",
+   "outcome": "timeout at 180s, no violation found (inconclusive)"
+  },
+  {
+   "label": "rep-D2-continue",
+   "dir": "/home/ubuntu/work/out/probes/rep",
+   "module": "D2Continue",
+   "cfg": "D2Continue.cfg",
+   "extra": "",
+   "rc": 0,
+   "seconds": 107.6,
+   "spec": "repaired(out/repaired-spec)",
+   "command": "cd /home/ubuntu/work/out/probes/rep && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -config D2Continue.cfg  D2Continue",
+   "outcome": "completed, no violation"
+  },
+  {
+   "label": "base-D3",
+   "dir": "/home/ubuntu/work/out/probes/base",
+   "module": "ProbeD3",
+   "cfg": "ProbeD3.cfg",
+   "extra": "",
+   "rc": 12,
+   "seconds": 1.6,
+   "spec": "baseline(new/spec)",
+   "command": "cd /home/ubuntu/work/out/probes/base && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -config ProbeD3.cfg  ProbeD3",
+   "outcome": "invariant violated (see label: canary=witness)",
+   "note": "superseded: flawed first D3 canary"
+  },
+  {
+   "label": "rep-D3",
+   "dir": "/home/ubuntu/work/out/probes/rep",
+   "module": "ProbeD3",
+   "cfg": "ProbeD3.cfg",
+   "extra": "",
+   "rc": 12,
+   "seconds": 1.7,
+   "spec": "repaired(out/repaired-spec)",
+   "command": "cd /home/ubuntu/work/out/probes/rep && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -config ProbeD3.cfg  ProbeD3",
+   "outcome": "invariant violated (see label: canary=witness)",
+   "note": "superseded: flawed first D3 canary"
+  },
+  {
+   "label": "rep-D3",
+   "dir": "/home/ubuntu/work/out/probes/rep",
+   "module": "ProbeD3",
+   "cfg": "ProbeD3.cfg",
+   "extra": "",
+   "rc": 12,
+   "seconds": 2.3,
+   "spec": "repaired(out/repaired-spec)",
+   "command": "cd /home/ubuntu/work/out/probes/rep && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -config ProbeD3.cfg  ProbeD3",
+   "outcome": "invariant violated (see label: canary=witness)"
+  },
+  {
+   "label": "base-D3",
+   "dir": "/home/ubuntu/work/out/probes/base",
+   "module": "ProbeD3",
+   "cfg": "ProbeD3.cfg",
+   "extra": "",
+   "rc": 124,
+   "seconds": 180.2,
+   "spec": "baseline(new/spec)",
+   "command": "cd /home/ubuntu/work/out/probes/base && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -config ProbeD3.cfg  ProbeD3",
+   "outcome": "timeout at 180s, no violation found (inconclusive)"
+  },
+  {
+   "label": "rep-canary-snapabort",
+   "dir": "/home/ubuntu/work/out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-canary-snapabort.cfg",
+   "extra": "",
+   "rc": 12,
+   "seconds": 4.4,
+   "spec": "repaired(out/repaired-spec)",
+   "command": "cd /home/ubuntu/work/out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -config Update-canary-snapabort.cfg  Update",
+   "outcome": "invariant violated (see label: canary=witness)"
+  },
+  {
+   "label": "rep-canary-reload",
+   "dir": "/home/ubuntu/work/out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-canary-reload.cfg",
+   "extra": "",
+   "rc": 12,
+   "seconds": 5.2,
+   "spec": "repaired(out/repaired-spec)",
+   "command": "cd /home/ubuntu/work/out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -config Update-canary-reload.cfg  Update",
+   "outcome": "invariant violated (see label: canary=witness)"
+  },
+  {
+   "label": "rep-canary-truncabort",
+   "dir": "/home/ubuntu/work/out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-canary-truncabort.cfg",
+   "extra": "",
+   "rc": 124,
+   "seconds": 180.1,
+   "spec": "repaired(out/repaired-spec)",
+   "command": "cd /home/ubuntu/work/out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -config Update-canary-truncabort.cfg  Update",
+   "outcome": "timeout at 180s, no violation found (inconclusive)"
+  },
+  {
+   "label": "rep-canary-snapcommit",
+   "dir": "/home/ubuntu/work/out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-canary-snapcommit.cfg",
+   "extra": "",
+   "rc": 124,
+   "seconds": 180.1,
+   "spec": "repaired(out/repaired-spec)",
+   "command": "cd /home/ubuntu/work/out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -config Update-canary-snapcommit.cfg  Update",
+   "outcome": "timeout at 180s, no violation found (inconclusive)"
+  },
+  {
+   "label": "rep-canary-diffabort",
+   "dir": "/home/ubuntu/work/out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-canary-diffabort.cfg",
+   "extra": "",
+   "rc": 124,
+   "seconds": 180.2,
+   "spec": "repaired(out/repaired-spec)",
+   "command": "cd /home/ubuntu/work/out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -config Update-canary-diffabort.cfg  Update",
+   "outcome": "timeout at 180s, no violation found (inconclusive)"
+  },
+  {
+   "label": "rep-canary-snaponly-steered-snapcommit",
+   "dir": "/home/ubuntu/work/out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-canary-snaponly-steered-snapcommit.cfg",
+   "extra": "",
+   "rc": 12,
+   "seconds": 33.1,
+   "spec": "repaired(out/repaired-spec)",
+   "command": "cd /home/ubuntu/work/out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -config Update-canary-snaponly-steered-snapcommit.cfg  Update",
+   "outcome": "invariant violated (see label: canary=witness)"
+  },
+  {
+   "label": "base-hunt-snaponly-conseq",
+   "dir": "/home/ubuntu/work/new/spec",
+   "module": "Update",
+   "cfg": "Update-hunt-snap-only-steered-consequence.cfg",
+   "extra": "",
+   "rc": 124,
+   "seconds": 180.3,
+   "spec": "baseline(new/spec)",
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -config Update-hunt-snap-only-steered-consequence.cfg  Update",
+   "outcome": "timeout at 180s, no violation found (inconclusive)"
+  },
+  {
+   "label": "rep-canary-trunc-steered2",
+   "dir": "/home/ubuntu/work/out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-canary-trunc-steered2.cfg",
+   "extra": "",
+   "rc": 124,
+   "seconds": 180.3,
+   "spec": "repaired(out/repaired-spec)",
+   "command": "cd /home/ubuntu/work/out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -config Update-canary-trunc-steered2.cfg  Update",
+   "outcome": "timeout at 180s, no violation found (inconclusive)"
+  },
+  {
+   "label": "rep-hunt-snaponly-conseq",
+   "dir": "/home/ubuntu/work/out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-hunt-snap-only-steered-consequence.cfg",
+   "extra": "",
+   "rc": 124,
+   "seconds": 180.3,
+   "spec": "repaired(out/repaired-spec)",
+   "command": "cd /home/ubuntu/work/out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -config Update-hunt-snap-only-steered-consequence.cfg  Update",
+   "outcome": "timeout at 180s, no violation found (inconclusive)"
+  },
+  {
+   "label": "rep-canary-diffwindow-steered2",
+   "dir": "/home/ubuntu/work/out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-canary-diffwindow-steered2.cfg",
+   "extra": "",
+   "rc": 124,
+   "seconds": 180.3,
+   "spec": "repaired(out/repaired-spec)",
+   "command": "cd /home/ubuntu/work/out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -config Update-canary-diffwindow-steered2.cfg  Update",
+   "outcome": "timeout at 180s, no violation found (inconclusive)"
+  },
+  {
+   "label": "base-canary-diffwindow-steered2",
+   "dir": "/home/ubuntu/work/new/spec",
+   "module": "Update",
+   "cfg": "Update-canary-diffwindow-steered2.cfg",
+   "extra": "",
+   "rc": 124,
+   "seconds": 180.4,
+   "spec": "baseline(new/spec)",
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -config Update-canary-diffwindow-steered2.cfg  Update",
+   "outcome": "timeout at 180s, no violation found (inconclusive)"
+  },
+  {
+   "label": "base-canary-trunc-steered2",
+   "dir": "/home/ubuntu/work/new/spec",
+   "module": "Update",
+   "cfg": "Update-canary-trunc-steered2.cfg",
+   "extra": "",
+   "rc": 124,
+   "seconds": 180.4,
+   "spec": "baseline(new/spec)",
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -config Update-canary-trunc-steered2.cfg  Update",
+   "outcome": "timeout at 180s, no violation found (inconclusive)"
+  },
+  {
+   "label": "rep-basecfg",
+   "dir": "/home/ubuntu/work/out/repaired-spec",
+   "module": "base",
+   "cfg": "base.cfg",
+   "extra": "",
+   "rc": 124,
+   "seconds": 180.3,
+   "spec": "repaired(out/repaired-spec)",
+   "command": "cd /home/ubuntu/work/out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -config base.cfg  base",
+   "outcome": "timeout at 180s, no violation found (inconclusive)"
+  },
+  {
+   "label": "base-basecfg",
+   "dir": "/home/ubuntu/work/new/spec",
+   "module": "base",
+   "cfg": "base.cfg",
+   "extra": "",
+   "rc": 124,
+   "seconds": 180.5,
+   "spec": "baseline(new/spec)",
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -config base.cfg  base",
+   "outcome": "timeout at 180s, no violation found (inconclusive)"
+  },
+  {
+   "label": "base-smoke-sim",
+   "dir": "/home/ubuntu/work/new/spec",
+   "module": "Update",
+   "cfg": "Update-smoke.cfg",
+   "extra": "-simulate -depth 120 -seed 7",
+   "rc": 124,
+   "seconds": 180.3,
+   "spec": "baseline(new/spec)",
+   "command": "cd /home/ubuntu/work/new/spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -config Update-smoke.cfg -simulate -depth 120 -seed 7 Update",
+   "outcome": "timeout at 180s, no violation found (inconclusive)"
+  },
+  {
+   "label": "rep-smoke-sim",
+   "dir": "/home/ubuntu/work/out/repaired-spec",
+   "module": "Update",
+   "cfg": "Update-smoke.cfg",
+   "extra": "-simulate -depth 120 -seed 7",
+   "rc": 124,
+   "seconds": 180.5,
+   "spec": "repaired(out/repaired-spec)",
+   "command": "cd /home/ubuntu/work/out/repaired-spec && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -config Update-smoke.cfg -simulate -depth 120 -seed 7 Update",
+   "outcome": "timeout at 180s, no violation found (inconclusive)"
+  }
+ ],
+ "files": {
+  "repaired_spec": "out/repaired-spec/",
+  "repair_diff": "out/repaired-spec.diff",
+  "probes": "out/probes/{ProbeD1,ProbeD2,ProbeD3}.tla, base/ and rep/ copies, continuation modules",
+  "tlc_logs": "out/tlc/*.log",
+  "runner": "out/tlc/run.sh"
+ },
+ "action_verdicts": [
+  {
+   "action": "Init",
+   "verdict": "OK",
+   "evidence": "memInit=TRUE = loaded empty ZKDatabase; sync vars empty; QuorumPeer.syncMode init NONE (QuorumPeer.java:847)"
+  },
+  {
+   "action": "TraceInit",
+   "verdict": "NOT VERIFIED",
+   "evidence": "trace-only; no trace files in workspace"
+  },
+  {
+   "action": "RestartLoadDatabase",
+   "verdict": "OK",
+   "evidence": "new guard ~running ok; memDb:=durable = FileTxnSnapLog.restore via ZKDatabase.loadDataBase (ZKDatabase.java:284-293); fresh Leader/election state ok"
+  },
+  {
+   "action": "ReloadDatabase (new)",
+   "verdict": "OK",
+   "evidence": "guard running /\\ ~memInit = getLastLoggedZxid/loadData reload when !isInitialized (QuorumPeer.java:1257-1262, ZooKeeperServer.java:480-503); timing nondeterminism fine because CastVote/FinishElection/LeaderPersistEpoch/EnterFollowerSync/ChooseSyncMode require memInit"
+  },
+  {
+   "action": "GracefulShutdown",
+   "verdict": "OK",
+   "evidence": "UNCHANGED regrouping only; comment that FlushTxnLog need not be running is correct (and strengthened by D1)"
+  },
+  {
+   "action": "Crash",
+   "verdict": "OK",
+   "evidence": "adds syncMode/vote/memDb resets; volatile state lost, disk kept"
+  },
+  {
+   "action": "LearnerShutdown (new; update-changed)",
+   "verdict": "ERROR->R1",
+   "evidence": "guards: role FOLLOWING ok (QuorumPeer.java:1468-1479); syncStage#UPTODATE accepted simplification (post-loop has no I/O); full=syncMode SNAP ok (probe); zkRunning=syncComplete ok (canShutdown; ERROR state ignored); memInit/clear ok (probe initialized=false); pending cleared ok; syncMode not reset ok (only Learner.java:563/566/589/750 write it). WRONG: drain-before-zkDb comment and memDb fast-forward over drained records (D1)"
+  },
+  {
+   "action": "FollowerExitToLooking (new)",
+   "verdict": "OK",
+   "evidence": "updateServerState -> setPeerState(LOOKING) (QuorumPeer.java:1515-1520,852-858), reconfigFlag assumed false"
+  },
+  {
+   "action": "EnterElectionPhase (new)",
+   "verdict": "OK",
+   "evidence": "setPeerState(LOOKING) -> setZabState(ELECTION) (QuorumPeer.java:855-856)"
+  },
+  {
+   "action": "LeaderShutdown (new)",
+   "verdict": "ERROR->R3",
+   "evidence": "drain-before-fastForward correct for the leader (ProposalRequestProcessor.shutdown inside firstProcessor.shutdown, ZooKeeperServer.java:828-830, precedes zkDb branch); zkRunning=BROADCAST approx ok. WRONG guard ~Quorum(Ensemble(l)) (D3)"
+  },
+  {
+   "action": "BeginElectionRound",
+   "verdict": "OK",
+   "evidence": "now requires all running LOOKING instead of forcing roles; abstraction of FLE logicalclock"
+  },
+  {
+   "action": "CastVote",
+   "verdict": "OK",
+   "evidence": "role/phase LOOKING, memInit, UpToDate(epoch,zxid) = totalOrderPredicate (FastLeaderElection.java:722-747) on getInitLastLoggedZxid; vote replacement per sender ok"
+  },
+  {
+   "action": "FinishElection",
+   "verdict": "OK",
+   "evidence": "quorum of votes or out-of-election join of established leader (FastLeaderElection.java:1012-1088)"
+  },
+  {
+   "action": "ObserveElectionResult/ObserveSetZabState/ObserveSetPeerState/ObserveNewLeaderQuorum",
+   "verdict": "NOT VERIFIED",
+   "evidence": "trace-only"
+  },
+  {
+   "action": "EnterDiscovery",
+   "verdict": "OK",
+   "evidence": "Leader.java:591; Follower.java:86"
+  },
+  {
+   "action": "PersistAcceptedEpoch/FollowerPersistAcceptedEpoch",
+   "verdict": "OK",
+   "evidence": "Learner.java:504-511 (persist only if newer)"
+  },
+  {
+   "action": "PersistCurrentEpoch",
+   "verdict": "OK",
+   "evidence": "unchanged semantics"
+  },
+  {
+   "action": "RecordEpochAck",
+   "verdict": "OK",
+   "evidence": "late joiners excluded after quorum (electionFinished); f may already be in SYNCHRONIZATION (async LearnerHandler)"
+  },
+  {
+   "action": "LeaderPersistEpoch/LeaderProposeEpoch (replace part of FormEpochQuorum)",
+   "verdict": "OK",
+   "evidence": "loadData then getEpochToPropose (Leader.java:593-607); syncCut = nextTxn-1 is an epoch-base proxy"
+  },
+  {
+   "action": "LeaderEpochQuorum/LeaderStartSyncCore/LeaderStartSync (split of FormEpochQuorum)",
+   "verdict": "OK",
+   "evidence": "Leader.java:657-663"
+  },
+  {
+   "action": "LeaderEpochAgreed/EnterFollowerSync",
+   "verdict": "OK",
+   "evidence": "LearnerHandler leaves waitForEpochAck on quorum; Follower.java:107"
+  },
+  {
+   "action": "ChooseSyncMode",
+   "verdict": "ERROR->R2",
+   "evidence": "DIFF guard ok (over-approx); SNAP-always documented over-approx; syncCut=lastProposed (startForwarding) ok; WRONG TRUNC guard memDb[l]#<<>> and its comment (D2); mid-log TRUNC not modelled (limitation)"
+  },
+  {
+   "action": "LearnerApplySnapshot (new)",
+   "verdict": "OK",
+   "evidence": "deserializeSnapshot clears and sets initialized (ZKDatabase.java:618-622); disk untouched"
+  },
+  {
+   "action": "LearnerTruncateLog (new)",
+   "verdict": "OK (documented simplification)",
+   "evidence": "ZKDatabase.truncateLog clear+truncate+reload (ZKDatabase.java:599-611); snapshots kept (FileTxnSnapLog.truncateLog only cuts txn log); memDb cut at syncPos is an abstraction"
+  },
+  {
+   "action": "LearnerSyncPacket (new)",
+   "verdict": "OK",
+   "evidence": "Learner.java:621-642; FIFO before NEWLEADER"
+  },
+  {
+   "action": "LearnerSyncCommit (new)",
+   "verdict": "OK",
+   "evidence": "Learner.java:643-669 (in-memory before NEWLEADER for SNAP/TRUNC)"
+  },
+  {
+   "action": "LearnerSyncSnapshot (new)",
+   "verdict": "OK (caveat)",
+   "evidence": "takeSnapshot(syncSnapshot) Learner.java:739-741; SNAP zxid proxy differs from code before startZkServer (LearnerHandler.java:563)"
+  },
+  {
+   "action": "LearnerPersistCurrentEpoch (new)",
+   "verdict": "OK",
+   "evidence": "Learner.java:743"
+  },
+  {
+   "action": "LearnerNewLeaderModeNone (new)",
+   "verdict": "OK",
+   "evidence": "Learner.java:750"
+  },
+  {
+   "action": "LearnerAckNewLeader (new)",
+   "verdict": "OK",
+   "evidence": "ACK after logRequest of packetsNotCommitted, not after flush (Learner.java:752-760) - faithful"
+  },
+  {
+   "action": "FormNewLeaderQuorum",
+   "verdict": "OK",
+   "evidence": "Leader.java:663; commits initial history"
+  },
+  {
+   "action": "LearnerUpToDate (new)",
+   "verdict": "OK",
+   "evidence": "LearnerHandler waits for leader running; startServing Learner.java:767"
+  },
+  {
+   "action": "CompleteLearnerSync (reshaped)",
+   "verdict": "OK",
+   "evidence": "post-loop logRequest/commit done (Learner.java:777-785)"
+  },
+  {
+   "action": "LeaderEnterBroadcast/FollowerEnterBroadcast",
+   "verdict": "OK",
+   "evidence": "Leader.java:688-712; Follower.java:109"
+  },
+  {
+   "action": "LeaderPropose",
+   "verdict": "OK (documented simplification)",
+   "evidence": "new guard Quorum(Ensemble(l)) excludes proposals in the detection window"
+  },
+  {
+   "action": "FollowerPendingProposal",
+   "verdict": "OK",
+   "evidence": "FollowerZooKeeperServer.logRequest; sync and broadcast sources"
+  },
+  {
+   "action": "QueueForSync",
+   "verdict": "OK",
+   "evidence": "SyncRequestProcessor.processRequest"
+  },
+  {
+   "action": "FlushTxnLog",
+   "verdict": "OK",
+   "evidence": "guard running dropped; justified (orphaned SyncRequestProcessor keeps flushing - probe syncThreadAlive=true, disk 0x6)"
+  },
+  {
+   "action": "RecordProposalAck/CommitProposal/FollowerCommit/ApplyTxn",
+   "verdict": "OK",
+   "evidence": "Leader.processAck/tryToCommit; FollowerZooKeeperServer.commit head match; apply only when serving"
+  },
+  {
+   "action": "BeginSnapshot/FinishSnapshot",
+   "verdict": "OK",
+   "evidence": "snapZ frontier added"
+  }
+ ]
+}

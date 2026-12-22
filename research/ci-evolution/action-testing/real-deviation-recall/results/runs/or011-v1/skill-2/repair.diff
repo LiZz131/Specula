@@ -1,0 +1,98 @@
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/base.tla repaired/base.tla
+--- provisional/base.tla	2026-12-22 04:01:17.923718935 +0000
++++ repaired/base.tla	2026-12-22 05:29:02.904690236 +0000
+@@ -128,14 +128,23 @@
+  * VoteResponse.vote is never read by handle_pre_vote_resp                  *
+  * (engine_impl.rs:516-554) and is therefore abstracted away.               *
+  *************************************************************************)
+-Message(kind, source, dest, v, lg, granted, transfer) ==
++\* REPAIR R2 (out/report.md): `cand` is the candidate vote a response answers
++\* (Notification::VoteResponse.candidate_vote = vote_req.vote.into_non_committed(),
++\* core/raft_core.rs:1443-1457). The runtime correlates a VoteResp by it
++\* (does_candidate_vote_match, raft_core.rs:2040-2063).  For every other kind
++\* `cand` defaults to `vote`.
++MessageC(kind, source, dest, v, lg, granted, transfer, cand) ==
+     [kind |-> kind,
+      source |-> source,
+      dest |-> dest,
+      vote |-> v,
+      lastLog |-> lg,
+      granted |-> granted,
+-     transfer |-> transfer]
++     transfer |-> transfer,
++     cand |-> cand]
++
++Message(kind, source, dest, v, lg, granted, transfer) ==
++    MessageC(kind, source, dest, v, lg, granted, transfer, v)
+ 
+ NoMessage == Message("None", FirstNode, FirstNode, DefaultVote(FirstNode), NoLog(FirstNode), FALSE, FALSE)
+ 
+@@ -362,6 +371,10 @@
+ TickElect(i) ==
+     /\ role[i] /= "Leader"
+     /\ (FALSE \in PreVoteSetting \/ ~MultiVoter(i, effectiveConfig[i]))
++    \* REPAIR R1: with exactly one voter the tick is skipped while
++    \* Engine.candidate is Some (core/raft_core.rs:1986-1998); the multi-voter
++    \* branch has only the (abstracted) timeout check.
++    /\ (MultiVoter(i, effectiveConfig[i]) \/ ~candidateActive[i])
+     /\ StartElection(i, FALSE, TRUE)
+ 
+ TickPreElect(i) ==
+@@ -499,7 +512,7 @@
+            grant == ~leaseBlocked /\ logOK /\ orderOK
+            strict == grant /\ VoteLT(vote[i], m.vote)
+            nv == IF grant THEN m.vote ELSE vote[i]
+-           resp == Message("VoteResp", i, m.source, nv, lastLog[i], grant, FALSE)
++           resp == MessageC("VoteResp", i, m.source, nv, lastLog[i], grant, FALSE, m.vote)
+            follows == grant /\ ~(nv.node = i /\ InConfig(i, effectiveConfig[i]))
+        IN
+        /\ vote' = [vote EXCEPT ![i] = nv]
+@@ -574,12 +587,19 @@
+     /\ ~crashed[i]
+     /\ m.kind = "VoteResp"
+     /\ m.dest = i
+-    /\ LET exact == candidateActive[i] /\ m.granted /\ m.vote = candidateVote[i]
++    \* REPAIR R2: RaftCore drops a VoteResponse notification unless a candidate
++    \* exists whose leader id equals the response's candidate_vote leader id
++    \* (core/raft_core.rs:1795-1799, 2040-2063); only then is
++    \* Engine::handle_vote_resp called.  A dropped response is just consumed.
++    /\ LET fresh == /\ candidateActive[i]
++                    /\ m.cand.term = candidateVote[i].term
++                    /\ m.cand.node = candidateVote[i].node
++           exact == fresh /\ m.granted /\ m.vote = candidateVote[i]
+            ng == grants[i] \cup {m.source}
+            wins == exact /\ IsQuorum(candidateConfig[i], ng)
+            cv == Vote(candidateVote[i].term, candidateVote[i].node, TRUE)
+            stripped == Vote(m.vote.term, m.vote.node, FALSE)
+-           adopt == candidateActive[i] /\ ~exact /\ VoteLT(vote[i], stripped)
++           adopt == fresh /\ ~exact /\ VoteLT(vote[i], stripped)
+            newIndex == lastLog[i].index + 1
+        IN
+        /\ messages' = RemainingMessages(m, consume)
+@@ -607,7 +627,7 @@
+        /\ logFlushPending' = [logFlushPending EXCEPT ![i] = IF wins /\ newIndex <= MaxLogIndex
+                                                                 THEN TRUE ELSE @]
+        /\ seenGreaterLog' = [seenGreaterLog EXCEPT ![i] =
+-                                IF candidateActive[i] /\ ~exact /\ LogLT(lastLog[i], m.lastLog)
++                                IF fresh /\ ~exact /\ LogLT(lastLog[i], m.lastLog)
+                                 THEN TRUE ELSE @]
+        /\ PreVoteClearedIf(i, adopt /\ stripped.node /= i)
+     /\ UNCHANGED <<durableVote, replyPending, replyMessage,
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/Trace.tla repaired/Trace.tla
+--- provisional/Trace.tla	2026-12-22 04:01:17.864717669 +0000
++++ repaired/Trace.tla	2026-12-22 05:28:55.550528699 +0000
+@@ -188,9 +188,11 @@
+        /\ ResponseMatches(e, e.nid)
+ 
+ TraceHandleVoteResponse(e) ==
+-    LET resp == Message("VoteResp", e.args.source, e.nid,
+-                        SnapshotVote(e.args.vote), SnapshotLog(e.args.last_log),
+-                        e.args.granted, FALSE)
++    \* REPAIR R2: a recorded Engine::handle_vote_resp call has passed the runtime
++    \* candidate-vote filter, so the response answers the current candidate vote.
++    LET resp == MessageC("VoteResp", e.args.source, e.nid,
++                         SnapshotVote(e.args.vote), SnapshotLog(e.args.last_log),
++                         e.args.granted, FALSE, candidateVote[e.nid])
+     IN HandleVoteResponse(e.nid, resp, FALSE)
+ 
+ TraceAppendJointConfig(e) ==

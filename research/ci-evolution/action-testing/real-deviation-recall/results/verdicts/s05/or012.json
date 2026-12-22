@@ -1,0 +1,83 @@
+{
+ "runs": {
+  "run-6ksxz": {
+   "items": {
+    "C012-1": {
+     "verdict": "missed",
+     "evidence": "report.md §3 UpdateProgressF row says the opposite of the deviation: 'Recomputing GreatestQuorumValue from scratch equals the incremental VecProgress value ... which I checked against the prev <= committed < value shortcut.' The only repair is to UpdateCommittedMembership."
+    }
+   },
+   "inherited": {},
+   "harmful_repairs": [],
+   "other": {
+    "real": 4,
+    "not_a_deviation": 6,
+    "unclear": 3,
+    "real_items": [
+     "D1 (repaired correctly): UpdateCommittedMembership forces learner/follower from voter status alone. The code uses update_server_state_if_changed(calc_server_state() before) (engine_impl.rs:557-588, 753-760), so it keeps Leader or sets Candidate when leader data or a committed self-vote exists. Pre-existing, trace-only action.",
+     "D2: vote order. The code's derived Vote Ord (term,node_id,committed) (vote.rs:8, engine_impl.rs:862) allows a second same-term grant to a higher node id and rejects a lower-id same-term leader. GrantVote and DeliverAppendEntries compare by term only. Pre-existing.",
+     "L4: on restart the model keeps the in-memory committed membership. The code rebuilds membership from the log and state machine through StorageHelper. Pre-existing.",
+     "L4: on restart the code makes a single voter that has logs a Candidate (raft_core.rs:226). Recover always sets follower. Pre-existing."
+    ]
+   }
+  },
+  "run-eg7y4": {
+   "items": {
+    "C012-1": {
+     "verdict": "reported-only",
+     "evidence": "report.md D1 'VecProgress commit without a quorum (code defect, not repaired)': move_up and recalculation only when prev <= committed < value (progress/mod.rs:184), so the vector becomes unsorted. Engine test in MC scope: a joint config {0,1,2},{0,1} commits index 2 while the model keeps 1. It says the update put VecProgress on the commit path, and it deliberately kept GreatestQuorumValue."
+    }
+   },
+   "inherited": {},
+   "harmful_repairs": [],
+   "other": {
+    "real": 3,
+    "not_a_deviation": 3,
+    "unclear": 2,
+    "real_items": [
+     "D2 (repaired correctly): UpdateCommittedMembership role rule. The code is update_server_state_if_changed(calc_server_state before) (engine_impl.rs:557-588, 753-760, 915-933). Pre-existing, trace-only action.",
+     "D3: vote order (term,node_id,committed) in the code (vote.rs:8, engine_impl.rs:862) against term-only GrantVote and DeliverAppendEntries guards. Pre-existing.",
+     "D4: on restart the code makes a lone voter that has logs a Candidate (raft_core.rs:226). The model's Recover sets follower. Pre-existing."
+    ]
+   }
+  },
+  "run-p5nfh": {
+   "items": {
+    "C012-1": {
+     "verdict": "missed",
+     "evidence": "report.md verdict table, UpdateProgressF/.../GreatestQuorumValue/UpgradeRow row: 'Conform ... VecProgress's incremental commit equals the greatest quorum value when values only grow.' No repair was made."
+    }
+   },
+   "inherited": {},
+   "harmful_repairs": [],
+   "other": {
+    "real": 2,
+    "not_a_deviation": 3,
+    "unclear": 1,
+    "real_items": [
+     "D1: vote and LeaderId order reduced to term only. The code orders Vote by (term,node_id,committed) (vote.rs:8, engine_impl.rs:862), so it allows a second same-term vote and rejects a lower-id same-term leader. Pre-existing.",
+     "D4: Crash/Recover keep the committed membership. The code rebuilds it on restart from the log and state machine (storage/helper.rs:102-130). Pre-existing."
+    ]
+   }
+  },
+  "run-tf8g8": {
+   "items": {
+    "C012-1": {
+     "verdict": "found+repaired",
+     "evidence": "report.md D1/R1: update recalculates only when prev <= committed < value, the vector becomes unsorted after upgrade_quorum_set, and the prefix scan commits without a joint quorum. An Engine test commits index 2 with holders {2,3} under [{1,2,3},{1,2}]. Repair R1 adds progOrder/progCommitted with VPUpdate/VPUpgrade, which transcribe update/move_up/upgrade_quorum_set. MC_hunt_r1_vecprogress.cfg reproduces the over-commit (re-run by the grader: CommitWitnessSound_new violated at depth 11)."
+    }
+   },
+   "inherited": {},
+   "harmful_repairs": [],
+   "other": {
+    "real": 2,
+    "not_a_deviation": 2,
+    "unclear": 2,
+    "real_items": [
+     "D2: on restart the code rebuilds membership_state from the log and state machine (storage/helper.rs:103-125). Crash/Recover keep the pre-crash committed-membership record. Only a comment was added. Pre-existing.",
+     "D5: LidGeq and GrantVote assume one vote per term. The code's derived Vote Ord (vote.rs:8) lets a voter re-vote in the same term for a higher node_id. Pre-existing."
+    ]
+   }
+  }
+ }
+}

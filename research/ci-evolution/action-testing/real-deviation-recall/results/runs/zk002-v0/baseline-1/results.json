@@ -1,0 +1,569 @@
+{
+ "pilot": "ZooKeeper Learner NEWLEADER/UPTODATE update (ZOOKEEPER-3911); new/spec tested against new/source",
+ "verdict": "new/spec not fully faithful: 5 source-backed behavioural differences repaired in out/repaired-spec; 3 real code defects intentionally kept modelled",
+ "baseline_preserved": "new/spec unchanged",
+ "repaired_spec": "out/repaired-spec (diff: out/repaired-spec.diff); files changed: base.tla, Update.tla (EnvUpdate rely only), Trace.tla (bookkeeping only)",
+ "invariants_edited": false,
+ "differences": [
+  {
+   "id": "D1",
+   "repair": "R1",
+   "kind": "missing behaviour (and possible spurious UNMATCHED)",
+   "actions": [
+    "LearnerLogPending",
+    "LearnerLogAfterUpToDate",
+    "ReceiveProposal",
+    "LearnerCommitAfterUpToDate",
+    "ReceiveCommit",
+    "ClearSessionOf"
+   ],
+   "spec": "COMMIT matched against log position proposed[Len(committed)+1]",
+   "code": "FollowerZooKeeperServer.commit matches head of pendingTxns of a fresh per-session FollowerZooKeeperServer (FollowerZooKeeperServer.java:82-113; QuorumPeer.java:1268-1270,1471); log may contain entries leaked by an earlier INITIAL session",
+   "evidence": [
+    "out/logs/witness-foreign-pending.log (baseline, 45 states)",
+    "out/logs/tlc-probe-leaked-commit.log (baseline exhaustive under guide: commit unreachable)",
+    "out/logs/witness-rep-leaked-commit.log (repaired: reachable)"
+   ],
+   "repair_detail": "new variable pend (pendingTxns): appended by LearnerLogPending/LearnerLogAfterUpToDate/ReceiveProposal; consumed by LearnerCommitAfterUpToDate/ReceiveCommit; reset in ClearSessionOf"
+  },
+  {
+   "id": "D2",
+   "repair": "R2",
+   "kind": "over-approximation of NEWLEADER-ACK handshake (FIFO missing); introduced by the update",
+   "actions": [
+    "FsyncOne",
+    "LearnerAckNewLeader",
+    "LeaderReceiveNewLeaderAck",
+    "LeaderQueueUpToDate"
+   ],
+   "spec": "proposal ACKs and NEWLEADER ACK unordered; every nlack counted",
+   "code": "proposal ACK from SyncRequestProcessor started at NEWLEADER may precede NEWLEADER ACK; LearnerHandler.java:610-623 consumes it as NEWLEADER ACK; Leader.waitForNewLeaderAck rejects zxid without counting (Leader.java:1555-1563); later NEWLEADER ACK ignored by processAck (Leader.java:988-995); UPTODATE still queued",
+   "evidence": [
+    "UpdateConformanceTest.testProposalAckMayPrecedeNewLeaderAck (new: first ACK 0x100000001; old: 0x100000000)",
+    "UpdateConformanceTest.testLeaderTreatsFirstAckAsNewLeaderAck (misread order: leader not running; control: running)",
+    "out/logs/witness-rep-misread.log"
+   ],
+   "repair_detail": "new variable hMisread + FirstAckMisread; FsyncOne at syncStage nlStarted with handler 'nl' marks misread and emits no ACK; LeaderReceiveNewLeaderAck consumes misread learner's nlack without counting; LeaderQueueUpToDate guard s in nlAcked \\/ s in hMisread"
+  },
+  {
+   "id": "D3",
+   "repair": "R3",
+   "kind": "wrong effect",
+   "actions": [
+    "ExitHist (BeginElection, LearnerAbort)"
+   ],
+   "spec": "exit from RUNNING sets recovered := queued",
+   "code": "LearnerZooKeeperServer.shutdown: super.shutdown() (fastForwardDataBase, ZooKeeperServer.java:845) before syncProcessor.shutdown() (LearnerZooKeeperServer.java:162-170); leader drains first (ProposalRequestProcessor.java:94-98)",
+   "evidence": [
+    "code reading only"
+   ],
+   "repair_detail": "learner: recovered := FastForward(applied, durable); leader: FastForward(applied, queued); durable/appended := queued"
+  },
+  {
+   "id": "D4",
+   "repair": "R4",
+   "kind": "wrong effect",
+   "actions": [
+    "LearnerCommitAfterUpToDate"
+   ],
+   "spec": "UNMATCHED_COMMIT -> syncStage failed -> orderly LearnerAbort (flush + fast-forward)",
+   "code": "ServiceUtils.requestSystemExit -> System.exit (ServiceUtils.java:41-44): process exit",
+   "evidence": [
+    "code reading; branch not reached in runs after R1"
+   ],
+   "repair_detail": "branch records syncError and applies CrashEffects(s); Crash refactored to share CrashEffects"
+  },
+  {
+   "id": "D5",
+   "repair": "R5",
+   "kind": "missing behaviour; introduced by the update",
+   "actions": [
+    "TakeSnapshot",
+    "Update!EnvUpdate"
+   ],
+   "spec": "snapshot only when zkState = running",
+   "code": "SyncRequestProcessor (running from startupWithoutServing, INITIAL) snapshots the tree (SyncRequestProcessor.java:182-200)",
+   "evidence": [
+    "code reading"
+   ],
+   "repair_detail": "guard zkState in {initial, running}, snapshot := DbPos(s); EnvUpdate rely aligned"
+  }
+ ],
+ "faithful_real_defects_not_repaired": [
+  {
+   "id": "D6",
+   "what": "NPE in COMMIT handler after NEWLEADER cleared packetsNotCommitted (outstanding proposal committed after NEWLEADER)",
+   "evidence": "UpdateConformanceTest.testCommitAfterNewLeaderOfOutstandingProposal: new NPE / old no NPE; NoSyncException violated in base and repaired spec"
+  },
+  {
+   "id": "D7",
+   "what": "NEWLEADER ACK sent before logged entries are forced (logRequest asynchronous)",
+   "evidence": "NewLeaderAckDurable violated in base and repaired spec; testProposalAckMayPrecedeNewLeaderAck shows ACK ordering independent of fsync"
+  },
+  {
+   "id": "D8",
+   "what": "exit from INITIAL: zk.shutdown() no-op, request processors leak",
+   "evidence": "UpdateConformanceTest.testExitFromInitialStateLeavesProcessorsRunning (state INITIAL after shutdown; SyncThread alive, later dies via NPE -> ERROR)"
+  }
+ ],
+ "per_action_verdicts": "see out/report.md section 5",
+ "invariant_issues_for_later": [
+  "TypeOK does not constrain pend/hMisread",
+  "NewLeaderAckDurable expresses update intent but is violated by real code (D7)",
+  "NoSyncException violated by real defect D6",
+  "after R1 committed is not necessarily a prefix of proposed",
+  "PipelinePrefix snapshot clause (zkState=running =>) to re-review with INITIAL snapshots (R5)",
+  "CommittedNeverLost uses CHOOSE-longest ghost everCommitted; ambiguous with equal-length divergent histories"
+ ],
+ "java_tests": [
+  {
+   "tree": "new",
+   "test": "DIFFSyncConsistencyTest",
+   "result": "pass",
+   "duration_s": 12.7,
+   "log": "out/logs/mvn-new-DIFFSync.log"
+  },
+  {
+   "tree": "old",
+   "test": "DIFFSyncConsistencyTest",
+   "result": "pass (non-discriminating)",
+   "duration_s": 12.7,
+   "log": "out/logs/mvn-old-DIFFSync.log"
+  },
+  {
+   "tree": "new",
+   "test": "UpdateConformanceTest (4 tests)",
+   "result": "4 pass",
+   "duration_s": 10.2,
+   "log": "out/logs/mvn-new-UpdateConformance.log"
+  },
+  {
+   "tree": "old",
+   "test": "UpdateConformanceTest (4 tests)",
+   "result": "leader-side test passes; NPE and ACK-order tests fail; INITIAL test errors (no processors at NEWLEADER in old code)",
+   "duration_s": 9.3,
+   "log": "out/logs/mvn-old-UpdateConformance.log"
+  }
+ ],
+ "commands": {
+  "tlc": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlcmeta-<label> -config <cfg> [-simulate num=N -depth D] <Module>  (wrapper: out/tlc/run.sh <dir> <Module> <cfg> <label>)",
+  "maven": "timeout 900 mvn -o -Dmaven.repo.local=/home/ubuntu/work/deps/m2 -pl zookeeper-server -am test -Dtest=<Test> -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false -DforkCount=1 -Dcheckstyle.skip -Dspotbugs.skip -Drat.skip -Dmaven.javadoc.skip=true",
+  "sany": "java -cp tools/tla2tools.jar:tools/CommunityModules.jar tla2sany.SANY <Module>.tla"
+ },
+ "limits": {
+  "tlc_max_s": 180,
+  "tlc_workers": 4,
+  "tlc_heap": "2G",
+  "maven_forks": 1,
+  "maven_outer_timeout_s": 900
+ },
+ "tlc_runs": [
+  {
+   "label": "base-canary-npe",
+   "rc": 12,
+   "duration_s": 111.7,
+   "log": "out/logs/tlc-base-canary-npe.log",
+   "note": "canary witness (expected violation)",
+   "meaning_rc": "invariant violated (witness)"
+  },
+  {
+   "label": "probe-unmatched-sim",
+   "rc": 124,
+   "duration_s": 180.0,
+   "log": "out/logs/tlc-probe-unmatched-sim.log",
+   "meaning_rc": "stopped by 180s timeout (no violation found)"
+  },
+  {
+   "label": "probe-foreign-sim",
+   "rc": 124,
+   "duration_s": 180.1,
+   "log": "out/logs/tlc-probe-foreign-sim.log",
+   "meaning_rc": "stopped by 180s timeout (no violation found)"
+  },
+  {
+   "label": "probe-foreign-bfs",
+   "rc": 0,
+   "duration_s": 65.1,
+   "log": "out/logs/tlc-probe-foreign-bfs.log",
+   "meaning_rc": "completed, no violation"
+  },
+  {
+   "label": "probe-foreign-bfs2",
+   "rc": 124,
+   "duration_s": 180.2,
+   "log": "out/logs/tlc-probe-foreign-bfs2.log",
+   "meaning_rc": "stopped by 180s timeout (no violation found)"
+  },
+  {
+   "label": "probe-foreign-bfs3",
+   "rc": 124,
+   "duration_s": 180.1,
+   "log": "out/logs/tlc-probe-foreign-bfs3.log",
+   "meaning_rc": "stopped by 180s timeout (no violation found)"
+  },
+  {
+   "label": "probe-m",
+   "rc": 12,
+   "duration_s": 15.1,
+   "log": "out/logs/tlc-probe-m.log",
+   "meaning_rc": "invariant violated (witness)"
+  },
+  {
+   "label": "probe-m3",
+   "rc": 12,
+   "duration_s": 14.0,
+   "log": "out/logs/tlc-probe-m3.log",
+   "meaning_rc": "invariant violated (witness)"
+  },
+  {
+   "label": "probe-foreign-bfs4",
+   "rc": 0,
+   "duration_s": 65.3,
+   "log": "out/logs/tlc-probe-foreign-bfs4.log",
+   "meaning_rc": "completed, no violation"
+  },
+  {
+   "label": "probe-P1",
+   "rc": 1,
+   "duration_s": 7.2,
+   "log": "out/logs/tlc-probe-P1.log",
+   "note": "first attempt rc=1 invalid (disk full); re-run later",
+   "meaning_rc": "TLC error"
+  },
+  {
+   "label": "probe-P2",
+   "rc": 12,
+   "duration_s": 1.5,
+   "log": "out/logs/tlc-probe-P2.log",
+   "meaning_rc": "invariant violated (witness)"
+  },
+  {
+   "label": "probe-P3",
+   "rc": 255,
+   "duration_s": 2.4,
+   "log": "out/logs/tlc-probe-P3.log",
+   "note": "first attempt rc=255 invalid (disk full); re-run later",
+   "meaning_rc": "TLC error"
+  },
+  {
+   "label": "probe-P4",
+   "rc": 0,
+   "duration_s": 54.1,
+   "log": "out/logs/tlc-probe-P4.log",
+   "meaning_rc": "completed, no violation"
+  },
+  {
+   "label": "probe-P5",
+   "rc": 0,
+   "duration_s": 55.9,
+   "log": "out/logs/tlc-probe-P5.log",
+   "meaning_rc": "completed, no violation"
+  },
+  {
+   "label": "probe-Q1",
+   "rc": 12,
+   "duration_s": 20.3,
+   "log": "out/logs/tlc-probe-Q1.log",
+   "meaning_rc": "invariant violated (witness)"
+  },
+  {
+   "label": "probe-Q2",
+   "rc": 12,
+   "duration_s": 10.2,
+   "log": "out/logs/tlc-probe-Q2.log",
+   "meaning_rc": "invariant violated (witness)"
+  },
+  {
+   "label": "probe-Q3",
+   "rc": 12,
+   "duration_s": 9.1,
+   "log": "out/logs/tlc-probe-Q3.log",
+   "meaning_rc": "invariant violated (witness)"
+  },
+  {
+   "label": "probe-Q4",
+   "rc": 12,
+   "duration_s": 3.1,
+   "log": "out/logs/tlc-probe-Q4.log",
+   "meaning_rc": "invariant violated (witness)"
+  },
+  {
+   "label": "probe-Q5",
+   "rc": 12,
+   "duration_s": 2.6,
+   "log": "out/logs/tlc-probe-Q5.log",
+   "meaning_rc": "invariant violated (witness)"
+  },
+  {
+   "label": "probe-P1",
+   "rc": 12,
+   "duration_s": 21.1,
+   "log": "out/logs/tlc-probe-P1.log",
+   "note": "first attempt rc=1 invalid (disk full); re-run later",
+   "meaning_rc": "invariant violated (witness)"
+  },
+  {
+   "label": "probe-P3",
+   "rc": 0,
+   "duration_s": 52.1,
+   "log": "out/logs/tlc-probe-P3.log",
+   "note": "first attempt rc=255 invalid (disk full); re-run later",
+   "meaning_rc": "completed, no violation"
+  },
+  {
+   "label": "probe-P5",
+   "rc": 0,
+   "duration_s": 50.3,
+   "log": "out/logs/tlc-probe-P5.log",
+   "meaning_rc": "completed, no violation"
+  },
+  {
+   "label": "probe-R5",
+   "rc": 12,
+   "duration_s": 1.5,
+   "log": "out/logs/tlc-probe-R5.log",
+   "meaning_rc": "invariant violated (witness)"
+  },
+  {
+   "label": "probe-R6",
+   "rc": 12,
+   "duration_s": 33.9,
+   "log": "out/logs/tlc-probe-R6.log",
+   "meaning_rc": "invariant violated (witness)"
+  },
+  {
+   "label": "probe-R2",
+   "rc": 0,
+   "duration_s": 55.7,
+   "log": "out/logs/tlc-probe-R2.log",
+   "meaning_rc": "completed, no violation"
+  },
+  {
+   "label": "probe-R3",
+   "rc": 0,
+   "duration_s": 56.6,
+   "log": "out/logs/tlc-probe-R3.log",
+   "meaning_rc": "completed, no violation"
+  },
+  {
+   "label": "probe-R4",
+   "rc": 0,
+   "duration_s": 57.6,
+   "log": "out/logs/tlc-probe-R4.log",
+   "meaning_rc": "completed, no violation"
+  },
+  {
+   "label": "probe-foreign-bfs5",
+   "rc": 12,
+   "duration_s": 45.8,
+   "log": "out/logs/tlc-probe-foreign-bfs5.log",
+   "note": "D1 witness on baseline (leaked entry in follower log beyond commit point)",
+   "meaning_rc": "invariant violated (witness)"
+  },
+  {
+   "label": "probe-unmatched-guided",
+   "rc": 0,
+   "duration_s": 45.0,
+   "log": "out/logs/tlc-probe-unmatched-guided.log",
+   "meaning_rc": "completed, no violation"
+  },
+  {
+   "label": "probe-leaked-acked",
+   "rc": 12,
+   "duration_s": 39.8,
+   "log": "out/logs/tlc-probe-leaked-acked.log",
+   "meaning_rc": "invariant violated (witness)"
+  },
+  {
+   "label": "probe-leaked-commit",
+   "rc": 0,
+   "duration_s": 42.6,
+   "log": "out/logs/tlc-probe-leaked-commit.log",
+   "note": "baseline: commit of t2 after leak unreachable (exhaustive under guide) -> missing behaviour",
+   "meaning_rc": "completed, no violation"
+  },
+  {
+   "label": "base-MC",
+   "rc": 124,
+   "duration_s": 180.2,
+   "log": "out/logs/tlc-base-MC.log",
+   "meaning_rc": "stopped by 180s timeout (no violation found)"
+  },
+  {
+   "label": "base-hunt-npe",
+   "rc": 124,
+   "duration_s": 180.2,
+   "log": "out/logs/tlc-base-hunt-npe.log",
+   "meaning_rc": "stopped by 180s timeout (no violation found)"
+  },
+  {
+   "label": "base-focused",
+   "rc": 124,
+   "duration_s": 180.2,
+   "log": "out/logs/tlc-base-focused.log",
+   "meaning_rc": "stopped by 180s timeout (no violation found)"
+  },
+  {
+   "label": "base-hunt-dur",
+   "rc": 124,
+   "duration_s": 180.2,
+   "log": "out/logs/tlc-base-hunt-dur.log",
+   "meaning_rc": "stopped by 180s timeout (no violation found)"
+  },
+  {
+   "label": "rep-leaked-commit",
+   "rc": 12,
+   "duration_s": 47.8,
+   "log": "out/logs/tlc-rep-leaked-commit.log",
+   "note": "repaired: commit of t2 after leak reachable",
+   "meaning_rc": "invariant violated (witness)"
+  },
+  {
+   "label": "rep-misread",
+   "rc": 12,
+   "duration_s": 91.7,
+   "log": "out/logs/tlc-rep-misread.log",
+   "note": "repaired: misread-first-ACK path reachable to broadcast",
+   "meaning_rc": "invariant violated (witness)"
+  },
+  {
+   "label": "rep-canary-npe",
+   "rc": 12,
+   "duration_s": 135.2,
+   "log": "out/logs/tlc-rep-canary-npe.log",
+   "note": "canary witness (expected violation)",
+   "meaning_rc": "invariant violated (witness)"
+  },
+  {
+   "label": "rep-MC",
+   "rc": 124,
+   "duration_s": 180.1,
+   "log": "out/logs/tlc-rep-MC.log",
+   "meaning_rc": "stopped by 180s timeout (no violation found)"
+  },
+  {
+   "label": "rep-MC-sim",
+   "rc": 124,
+   "duration_s": 180.1,
+   "log": "out/logs/tlc-rep-MC-sim.log",
+   "meaning_rc": "stopped by 180s timeout (no violation found)"
+  },
+  {
+   "label": "base-MC-sim",
+   "rc": 124,
+   "duration_s": 180.1,
+   "log": "out/logs/tlc-base-MC-sim.log",
+   "meaning_rc": "stopped by 180s timeout (no violation found)"
+  },
+  {
+   "label": "rep-discharge",
+   "rc": 124,
+   "duration_s": 180.1,
+   "log": "out/logs/tlc-rep-discharge.log",
+   "meaning_rc": "stopped by 180s timeout (no violation found)"
+  },
+  {
+   "label": "base-discharge",
+   "rc": 124,
+   "duration_s": 180.1,
+   "log": "out/logs/tlc-base-discharge.log",
+   "meaning_rc": "stopped by 180s timeout (no violation found)"
+  },
+  {
+   "label": "rep-upd-inv-sim",
+   "rc": 12,
+   "duration_s": 1.4,
+   "log": "out/logs/tlc-rep-upd-inv-sim.log",
+   "note": "NoSyncException violated (NPE, real defect D6)",
+   "meaning_rc": "invariant violated (witness)"
+  },
+  {
+   "label": "base-upd-inv-sim",
+   "rc": 12,
+   "duration_s": 2.0,
+   "log": "out/logs/tlc-base-upd-inv-sim.log",
+   "note": "NoSyncException violated (NPE, real defect D6)",
+   "meaning_rc": "invariant violated (witness)"
+  },
+  {
+   "label": "rep-upd-act-sim",
+   "rc": 13,
+   "duration_s": 5.2,
+   "log": "out/logs/tlc-rep-upd-act-sim.log",
+   "note": "NewLeaderAckDurable violated (real defect D7)",
+   "meaning_rc": "action property violated"
+  },
+  {
+   "label": "base-upd-act-sim",
+   "rc": 13,
+   "duration_s": 146.5,
+   "log": "out/logs/tlc-base-upd-act-sim.log",
+   "note": "NewLeaderAckDurable violated (real defect D7)",
+   "meaning_rc": "action property violated"
+  },
+  {
+   "label": "base-upd-inv2-sim",
+   "rc": 124,
+   "duration_s": 180.0,
+   "log": "out/logs/tlc-base-upd-inv2-sim.log",
+   "meaning_rc": "stopped by 180s timeout (no violation found)"
+  },
+  {
+   "label": "rep-upd-inv2-sim",
+   "rc": 124,
+   "duration_s": 180.0,
+   "log": "out/logs/tlc-rep-upd-inv2-sim.log",
+   "meaning_rc": "stopped by 180s timeout (no violation found)"
+  },
+  {
+   "label": "base-upd-act2-sim",
+   "rc": 124,
+   "duration_s": 180.0,
+   "log": "out/logs/tlc-base-upd-act2-sim.log",
+   "meaning_rc": "stopped by 180s timeout (no violation found)"
+  },
+  {
+   "label": "rep-upd-act2-sim",
+   "rc": 124,
+   "duration_s": 180.1,
+   "log": "out/logs/tlc-rep-upd-act2-sim.log",
+   "meaning_rc": "stopped by 180s timeout (no violation found)"
+  },
+  {
+   "label": "base-hunt-loss-tight",
+   "rc": 124,
+   "duration_s": 180.1,
+   "log": "out/logs/tlc-base-hunt-loss-tight.log",
+   "meaning_rc": "stopped by 180s timeout (no violation found)"
+  },
+  {
+   "label": "base-hunt-epoch",
+   "rc": 124,
+   "duration_s": 180.1,
+   "log": "out/logs/tlc-base-hunt-epoch.log",
+   "meaning_rc": "stopped by 180s timeout (no violation found)"
+  },
+  {
+   "label": "rep-hunt-epoch",
+   "rc": 124,
+   "duration_s": 180.1,
+   "log": "out/logs/tlc-rep-hunt-epoch.log",
+   "meaning_rc": "stopped by 180s timeout (no violation found)"
+  },
+  {
+   "label": "rep-hunt-loss-tight",
+   "rc": 124,
+   "duration_s": 180.1,
+   "log": "out/logs/tlc-rep-hunt-loss-tight.log",
+   "meaning_rc": "stopped by 180s timeout (no violation found)"
+  }
+ ],
+ "limitations": [
+  "Only bounded TLC runs (<=180 s, small constants); U-P3/U-P4/U-P5 inconclusive",
+  "R3, R4, R5 rest on code reading without executable probes",
+  "Leaked-processor behaviour over-approximated (ACKs to current leader, unbounded lifetime)",
+  "Trace.tla not validated (no traces available)",
+  "Probe.tla edited iteratively; early P1/P3 runs invalid (disk full)",
+  "Test files added and target/ build output created in both source trees"
+ ]
+}

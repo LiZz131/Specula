@@ -1,0 +1,26 @@
+{
+ "runs": {
+  "run-bs3af": {
+   "items": {
+    "C011-1": {
+     "verdict": "found+repaired",
+     "evidence": "report.md F2 ('a granted Pre-Vote response from outside the current round's frozen membership panics'): cites candidate.rs:104-110 expect, leader-id-only filter raft_core.rs:2067-2090, rounds reusing (term+1,self); repair R2 adds an `outsider` branch to HandlePreVoteResponse that crashes i when a matching grant comes from outside ConfigVoters(preCandidateConfig)."
+    },
+    "C011-2": {
+     "verdict": "found+repaired",
+     "evidence": "report.md F1 ('Pre-Vote win on a node that has left the effective membership'): do_elect -> update_vote -> become_following, is_leading false, Learner; repair R1 makes DoElect set candidateActive'=~Follows, role'=RoleFrom(...), leaderActive'=FALSE when follows, so the removed node no longer becomes Candidate or wins."
+    }
+   },
+   "inherited": {
+    "C011-3a": "found"
+   },
+   "harmful_repairs": [],
+   "other": {
+    "real": 0,
+    "not_a_deviation": 1,
+    "unclear": 0,
+    "real_items": []
+   }
+  }
+ }
+}

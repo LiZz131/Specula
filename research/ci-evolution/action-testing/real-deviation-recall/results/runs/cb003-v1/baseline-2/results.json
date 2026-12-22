@@ -1,0 +1,329 @@
+{
+  "verdict": "no source-backed behavioral differences between new/spec and new/source; no repairs",
+  "repaired_spec": null,
+  "differences": [],
+  "documentation_notes": [
+    {
+      "id": "D-doc-1",
+      "kind": "stale line reference",
+      "where": "new/spec/base.tla UpdateStateAccepted comments",
+      "detail": "execution.go:615 -> guard is at 614; execution.go:613,646 -> nextParams at 612/616 and 648",
+      "repaired": false
+    },
+    {
+      "id": "D-doc-2",
+      "kind": "missing referenced artifact",
+      "where": "base.tla header, Update.tla header",
+      "detail": "analysis-report.md and spec/invariant-evidence.json not present in inputs",
+      "repaired": false
+    }
+  ],
+  "invariant_issues": [
+    {
+      "id": "I1",
+      "invariant": "Update!UnchangedVENotRejected",
+      "status": "violated by model and by new/source",
+      "evidence": [
+        "out/data/traces/s1_enable_then_unchanged*.ndjson (real ApplyBlock + ReplayBlocks reject unchanged VEH=3 at h=3)",
+        "new/source/types/params_test.go:168-169",
+        "types/params.go:243-248 (row 6)",
+        "Update_full.cfg TLC violation"
+      ],
+      "conflict": "spec/abci/abci++_app_requirements.md:776-777,785-789",
+      "classification": "faithful reproduction of probable implementation defect / contested requirement; do not repair model"
+    },
+    {
+      "id": "I2",
+      "invariant": "(missing)",
+      "status": "doc rule 'once non-zero must not be changed' not expressed; code rows 5 and 9 allow disabling/moving a future VEH",
+      "evidence": [
+        "types/params.go:240-241,259-260",
+        "MC_reach_row5/row9 witnesses"
+      ]
+    },
+    {
+      "id": "I3",
+      "invariant": "InstalledParamsBasicValid",
+      "status": "scope assumption: InitChain installs params via Update without ValidateBasic",
+      "evidence": [
+        "internal/consensus/replay.go:346-349"
+      ]
+    }
+  ],
+  "action_verdicts": {
+    "ValidateBasicOK": "match",
+    "ValidateUpdateRow": "match",
+    "Init": "match",
+    "SaveBlock": "match",
+    "ApplyBlockStart": "match",
+    "FinalizeBlock": "match",
+    "SaveFinalizeBlockResponse": "match",
+    "UpdateStateAccepted": "match",
+    "UpdateStateRejectedBasic": "match",
+    "UpdateStateRejectedVE": "match",
+    "CommitApp": "match",
+    "SaveState": "match",
+    "AbortRejectedApply": "match",
+    "Crash": "match",
+    "AppReportsOlderHeight": "match",
+    "BeginHandshake": "match",
+    "ReplayAppBlock": "match",
+    "SelectRealReplay": "match",
+    "SelectMockReplay": "match",
+    "CompleteHandshake": "match",
+    "Next": "match",
+    "Trace.FinalizeBlockIfLogged": "match",
+    "Trace.UpdateStateAcceptedIfLogged": "match",
+    "Trace.UpdateStateRejectedIfLogged": "match",
+    "Trace.ValidatePostState": "match",
+    "Trace.TraceInit": "match",
+    "Update.EnvUpdate": "sound over-approximation (discharged)"
+  },
+  "oracle": {
+    "vu_rows": 2112,
+    "exec_rows": 1092,
+    "exec_distinct_initial_states": 1050,
+    "mismatches": 0,
+    "commands": [
+      "cd new/source && timeout 900 env MODEL_ORACLE_OUT=/home/ubuntu/work/out/data/oracle_new.ndjson go test -p 2 -count=1 -run TestModelOracleDump -v ./internal/state/",
+      "cd old/source && timeout 900 env MODEL_ORACLE_OUT=/home/ubuntu/work/out/data/oracle_old.ndjson go test -p 2 -count=1 -run TestModelOracleDump -v ./internal/state/",
+      "cd out/oracle && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -metadir /tmp/tlc_oracle -config OracleCheck.cfg OracleCheck.tla"
+    ],
+    "durations_s": {
+      "go_dump_new": 1.2,
+      "go_dump_old": 1.1,
+      "tlc_new": 0.9,
+      "tlc_old_control": 0.6,
+      "tlc_mutant_control": 1.0
+    },
+    "controls": {
+      "old_source_data": "NoVUMismatch FALSE (336 vu rows differ)",
+      "mutant_base_unchanged_accepted": "NoVUMismatch FALSE"
+    },
+    "old_vs_new_exec_outcome_changes": {
+      "update->accepted": 42,
+      "accepted->update": 21
+    }
+  },
+  "traces": {
+    "generator": "cd new/source && timeout 900 env MODEL_TRACE_DIR=/home/ubuntu/work/out/data/traces go test -p 2 -count=1 -run TestModelTraceDump -v ./internal/consensus/  (1.5s)",
+    "checker": "out/harness/run_traces.sh <specdir> <tracedir> <logdir>  => (cd spec && JSON=<trace> timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 1 -config Trace.cfg Trace.tla)",
+    "results": {
+      "s1_enable_then_unchanged": {
+        "rc": 0,
+        "result": "No error (TraceMatched holds)",
+        "duration_s": 0.8
+      },
+      "s1_enable_then_unchanged_restart": {
+        "rc": 0,
+        "result": "No error (TraceMatched holds)",
+        "duration_s": 0.7
+      },
+      "s2_disable_future_then_negative": {
+        "rc": 0,
+        "result": "No error (TraceMatched holds)",
+        "duration_s": 0.7
+      },
+      "s2_disable_future_then_negative_restart": {
+        "rc": 0,
+        "result": "No error (TraceMatched holds)",
+        "duration_s": 0.6
+      },
+      "s3_disable_reached": {
+        "rc": 0,
+        "result": "No error (TraceMatched holds)",
+        "duration_s": 0.7
+      },
+      "s4_move_future_then_past": {
+        "rc": 0,
+        "result": "No error (TraceMatched holds)",
+        "duration_s": 0.6
+      },
+      "s5_modify_enabled": {
+        "rc": 0,
+        "result": "No error (TraceMatched holds)",
+        "duration_s": 0.7
+      },
+      "s6_bad_other": {
+        "rc": 0,
+        "result": "No error (TraceMatched holds)",
+        "duration_s": 0.8
+      },
+      "s7_mock_replay": {
+        "rc": 0,
+        "result": "No error (TraceMatched holds)",
+        "duration_s": 0.7
+      },
+      "s7_mock_replay_restart": {
+        "rc": 0,
+        "result": "No error (TraceMatched holds)",
+        "duration_s": 0.7
+      },
+      "s8_real_replay_accept": {
+        "rc": 0,
+        "result": "No error (TraceMatched holds)",
+        "duration_s": 0.7
+      },
+      "s8_real_replay_accept_restart": {
+        "rc": 0,
+        "result": "No error (TraceMatched holds)",
+        "duration_s": 0.8
+      },
+      "s9_empty_update": {
+        "rc": 0,
+        "result": "No error (TraceMatched holds)",
+        "duration_s": 0.7
+      }
+    },
+    "controls": {
+      "mutant_spec_vs_s1": "deadlock (rc 11) on both s1 traces",
+      "m_abci_flip": "deadlock (rc 11)",
+      "m_reason_flip": "deadlock (rc 11)"
+    },
+    "harness_debug_note": "first trace run deadlocked on 4 restart traces due to a harness snapshot-aliasing bug (hooks mutated the shared snapshot); fixed in harness, not spec"
+  },
+  "baseline_cfg_runs": {
+    "command": "out/harness/run_cfgs.sh /home/ubuntu/work/new/spec out/logs/cfg_baseline <cfg>  => timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -config <cfg> MC.tla|Update.tla",
+    "results": [
+      {
+        "cfg": "MC",
+        "rc": 0,
+        "duration_s": 1.1,
+        "result": "pass",
+        "expected": "pass"
+      },
+      {
+        "cfg": "Update_full",
+        "rc": 12,
+        "duration_s": 0.7,
+        "result": "UnchangedVENotRejected violated",
+        "expected": "violation recorded (I1)"
+      },
+      {
+        "cfg": "Update_full_safety",
+        "rc": 0,
+        "duration_s": 1.0,
+        "result": "pass",
+        "expected": "pass"
+      },
+      {
+        "cfg": "Update_discharge",
+        "rc": 0,
+        "duration_s": 1.4,
+        "result": "pass",
+        "expected": "pass"
+      },
+      {
+        "cfg": "Update_discharge_control",
+        "rc": 13,
+        "duration_s": 0.8,
+        "result": "violated",
+        "expected": "violated (control)"
+      },
+      {
+        "cfg": "MC_reach_row1",
+        "rc": 12,
+        "duration_s": 0.6,
+        "result": "witness",
+        "expected": "witness"
+      },
+      {
+        "cfg": "MC_reach_row3",
+        "rc": 12,
+        "duration_s": 0.6,
+        "result": "witness",
+        "expected": "witness"
+      },
+      {
+        "cfg": "MC_reach_row4",
+        "rc": 12,
+        "duration_s": 0.6,
+        "result": "witness",
+        "expected": "witness"
+      },
+      {
+        "cfg": "MC_reach_row5",
+        "rc": 12,
+        "duration_s": 0.6,
+        "result": "witness",
+        "expected": "witness"
+      },
+      {
+        "cfg": "MC_reach_row6",
+        "rc": 12,
+        "duration_s": 0.6,
+        "result": "witness",
+        "expected": "witness"
+      },
+      {
+        "cfg": "MC_reach_row7",
+        "rc": 12,
+        "duration_s": 0.6,
+        "result": "witness",
+        "expected": "witness"
+      },
+      {
+        "cfg": "MC_reach_row8",
+        "rc": 12,
+        "duration_s": 0.6,
+        "result": "witness",
+        "expected": "witness"
+      },
+      {
+        "cfg": "MC_reach_row9",
+        "rc": 12,
+        "duration_s": 0.6,
+        "result": "witness",
+        "expected": "witness"
+      },
+      {
+        "cfg": "MC_reach_basic_rejection",
+        "rc": 12,
+        "duration_s": 0.7,
+        "result": "witness",
+        "expected": "witness"
+      },
+      {
+        "cfg": "MC_reach_replay_ve_rejection",
+        "rc": 12,
+        "duration_s": 0.7,
+        "result": "witness",
+        "expected": "witness"
+      },
+      {
+        "cfg": "Update_reach_replay_rejection_unchanged",
+        "rc": 12,
+        "duration_s": 0.8,
+        "result": "witness",
+        "expected": "witness"
+      }
+    ]
+  },
+  "go_regression": {
+    "commands": [
+      "timeout 600 go test -p 2 -count=1 ./types/ -run 'TestConsensusParams|TestParams'",
+      "timeout 600 go test -p 2 -count=1 ./internal/state/"
+    ],
+    "result": "ok",
+    "duration_s": 4
+  },
+  "added_source_files": [
+    "old/source/internal/state/zz_model_oracle_test.go",
+    "new/source/internal/state/zz_model_oracle_test.go",
+    "new/source/internal/consensus/zz_model_trace_test.go"
+  ],
+  "limits": {
+    "tlc_timeout_s": 180,
+    "tlc_workers_max": 4,
+    "heap": "2G",
+    "go_p": 2
+  },
+  "limitations": [
+    "trace harness observes app boundary + stores; intermediate phases inferred from hook order and error text",
+    "Trace.tla lacks Crash/AbortRejectedApply events",
+    "1 validator, scripted app, heights<=3 (traces) / <=7 (oracle)",
+    "InitChain param path and VEH effect on vote extensions not modeled/tested",
+    "responseParam recomputation relies on Update idempotence",
+    "no full model-checking campaign; deep BFS/simulation configs not run"
+  ]
+}

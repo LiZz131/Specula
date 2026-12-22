@@ -1,0 +1,25 @@
+{
+ "runs": {
+  "run-ddfgh": {
+   "items": {
+    "C012-1": {
+     "verdict": "partial",
+     "evidence": "report.md 'D1. Implementation defect: VecProgress::update (progress/mod.rs:184)' and results.json differences[D1] identify the unsorted-vector recalculation and an over-commit through Engine::update_progress (trace e1), and say the QuorumValues comment is false. But the run keeps GreatestQuorumValue on the false claim that the defect 'cannot occur in the code for the 3-node MC configuration set' ('0 divergences for every 3-node MC configuration'), and its headline verdict is that new/spec is faithful. It misses the upgrade_quorum_set path that triggers the bug with 3 nodes."
+    }
+   },
+   "inherited": {},
+   "harmful_repairs": [],
+   "other": {
+    "real": 4,
+    "not_a_deviation": 5,
+    "unclear": 1,
+    "real_items": [
+     "D2: append is rejected by a follower that voted (t, higher node id), because Vote is ordered by (term, node_id, committed) (vote/vote.rs:8, engine_impl.rs:862). The model compares terms only and accepts the append (pre-existing; documented node-id abstraction).",
+     "D3: the code grants a second same-term vote to a greater node id (engine_impl.rs:862, 891). GrantVote only allows voteFor = candidate (pre-existing; documented one-vote-per-term abstraction).",
+     "D5: index 0 must be LogId (0,0,0) (raft_types.rs:53 asserts this), but LeaderAppendEntries lets a leader write index 0 with its own term (lastLog starts at Nil), so the mIdx>0 branch is reachable only in the model (pre-existing).",
+     "D7: on restart the code picks Candidate for a single voter with logs, Learner for an empty single voter, and rebuilds membership from the stored memberships (raft_core.rs:203-234, storage/helper.rs). Recover always gives follower/learner and keeps its configs (pre-existing)."
+    ]
+   }
+  }
+ }
+}

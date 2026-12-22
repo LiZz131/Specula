@@ -1,0 +1,49 @@
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/base.tla repaired/base.tla
+--- provisional/base.tla	2026-12-21 05:30:29.000000000 +0000
++++ repaired/base.tla	2026-12-21 17:53:26.122164561 +0000
+@@ -996,23 +996,30 @@
+ 
+ \* ApplyConfChange: a removed leader steps down as soon as the committed
+ \* configuration is applied (post_conf_change).
++\* Reference: raft.rs:2799-2811 (apply_conf_change -> post_conf_change)
++\* Reference: raft.rs:2714-2726 (post_conf_change: !is_voter && Leader ->
++\*            become_follower(self.term, INVALID_ID); return before any bcast)
++\* Reference: raft.rs:1148-1168, 1008-1037 (become_follower -> reset: same term
++\*            keeps vote, clears lead_transferee/votes/read_only, pending_conf_index = 0)
++\* Only the removed-leader branch is modeled; the follower branch only updates
++\* promotable, which this model derives from config.  Applied is abstracted as
++\* committed (as in AutoLeaveJoint).  In this model the leader's config is
++\* updated at proposal time and the leader leaves the voter set only via its own
++\* leave-joint entry at pendingConfIndex[i]; that entry being committed is the
++\* point at which the source applies it.
++\* REPAIR (out/report.md D1): old existential guard (idx > pendingConfIndex)
++\*   could never hold for a leader whose own conf entry is at pendingConfIndex.
++\* REPAIR (D2): is_voter = JointConfig::contains = incoming \cup outgoing
++\*   (quorum/joint.rs:88-90), i.e. AllVoters(i), not config[i].
++\* REPAIR (D3): reset() zeroes pending_conf_index (raft.rs:1022); expressed by
++\*   reusing BecomeFollower, as CheckQuorum does.
+ ApplyConfChange(i) ==
+-    /\ \E idx \in 1..commitIndex[i] :
+-        /\ log[i][idx].type = ConfigEntry
+-        /\ idx > pendingConfIndex[i] \/ pendingConfIndex[i] = 0
+     /\ state[i] = Leader
+-    /\ i \notin config[i]
+-    /\ state' = [state EXCEPT ![i] = Follower]
+-    /\ leaderId' = [leaderId EXCEPT ![i] = Nil]
+-    /\ votesGranted' = [votesGranted EXCEPT ![i] = {}]
+-    /\ preVotesGranted' = [preVotesGranted EXCEPT ![i] = {}]
+-    /\ transferTarget' = [transferTarget EXCEPT ![i] = Nil]
+-    /\ readRequestPending' = [readRequestPending EXCEPT ![i] = FALSE]
+-    /\ readIndex' = [readIndex EXCEPT ![i] = 0]
+-    /\ leaseValid' = [leaseValid EXCEPT ![i] = FALSE]
+-    /\ recentlyActive' = [recentlyActive EXCEPT ![i] = {}]
+-    /\ UNCHANGED <<currentTerm, votedFor, logVars, leaderVars, messages,
+-                   priority, configVars, persistVars>>
++    /\ i \notin AllVoters(i)
++    /\ pendingConfIndex[i] > 0
++    /\ pendingConfIndex[i] <= commitIndex[i]
++    /\ log[i][pendingConfIndex[i]].type = ConfigEntry
++    /\ BecomeFollower(i, currentTerm[i], Nil)
+ 
+ \* AutoLeaveJoint: leader proposes leave-joint after enter-joint is applied
+ \* Reference: raft.rs:984-1004 (auto_leave in commit_apply)

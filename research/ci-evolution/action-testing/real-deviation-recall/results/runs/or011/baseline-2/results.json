@@ -1,0 +1,240 @@
+{
+ "verdict": "new/spec is largely faithful; one source-backed model error (D1) repaired; one code-defect candidate (D2) masked by the model and left unrepaired; D3 faithfully modeled code behavior",
+ "differences": [
+  {
+   "id": "D1",
+   "kind": "model_error",
+   "repaired": true,
+   "summary": "Pre-Vote win on a node no longer a voter: model DoElect makes it Candidate with candidateActive; code do_elect->update_vote->become_following drops candidate/leader, server state Learner, while SaveVote+SendVote still run.",
+   "source_evidence": [
+    "openraft/src/engine/engine_impl.rs:262-289,516-554",
+    "openraft/src/engine/handler/vote_handler/mod.rs:149-162,234-250",
+    "openraft/src/raft_state/mod.rs:416-467",
+    "openraft/src/core/raft_core.rs:2339-2341"
+   ],
+   "tests": [
+    "d1_prevote_win_after_removal_becomes_learner_not_candidate",
+    "d1b_prevote_win_after_demotion_to_learner_keeps_candidate",
+    "d1c_do_elect_has_no_voter_check"
+   ],
+   "repair": {
+    "file": "out/repaired-spec/base.tla",
+    "actions": [
+     "DoElect",
+     "SendVoteRequest"
+    ],
+    "detail": "DoElect: candidateActive'=voter, role'=IF voter THEN Candidate ELSE Learner, leaderActive'=IF voter THEN @ ELSE FALSE (leaderVars split in UNCHANGED). SendVoteRequest guard: candidateActive[i] \\/ ~InConfig(i, effectiveConfig[i]) so the orphan SendVote is dispatched."
+   },
+   "tlc": {
+    "baseline": "Probe-D1-conform violated (4s)",
+    "repaired": "Probe-D1-conform no violation in 180s (incomplete, ~905k distinct); CanaryNoD1 and CanaryNoOrphanVoteReq violated as expected"
+   },
+   "assumption": "non-voters are not contained in membership (model RoleFrom reading)"
+  },
+  {
+   "id": "D2",
+   "kind": "code_defect_candidate_masked_by_model",
+   "repaired": false,
+   "summary": "Stale granted Pre-Vote response with matching leader id from a node outside the restarted round's quorum set (removed voter or learner) panics in Candidate::grant_by ('target not in quorum set'); model silently adds it to preGrants.",
+   "source_evidence": [
+    "openraft/src/proposer/candidate.rs:106-107",
+    "openraft/src/core/raft_core.rs:1803-1820,2066-2090",
+    "openraft/src/engine/engine_impl.rs:298-322"
+   ],
+   "tests": [
+    "d2_stale_prevote_grant_from_removed_node_panics",
+    "pvresp_granted_from_learner_panics"
+   ],
+   "tlc": "Probe-D2-canary-guided: CanaryNoForeignGrant violated at depth 15 (145s)",
+   "model_change": "comment only (NOT MODELED note on DeliverPreVoteResponse)"
+  },
+  {
+   "id": "D3",
+   "kind": "faithful_code_behavior",
+   "repaired": false,
+   "summary": "establish_leader keeps a live pre-candidate; later granted pre-vote makes the established leader elect at term+1 (leader state kept, server Candidate). Model reproduces it.",
+   "source_evidence": [
+    "openraft/src/engine/engine_impl.rs:855-881,516-554"
+   ],
+   "tests": [
+    "d3_leader_inherits_prevote_round_and_bumps_term"
+   ],
+   "tlc": "MC_hunt_prevote_leader.cfg: PreVoteNeverDemotesEstablishedLeader violated (29s)"
+  },
+  {
+   "id": "D4",
+   "kind": "undocumented_assumption",
+   "repaired": "comment only",
+   "summary": "Default RaftNetworkV2::pre_vote synthesizes Ok(granted) without contacting the target; model assumes a forwarding network implementation.",
+   "source_evidence": [
+    "openraft/src/network/v2/network.rs (pre_vote default)",
+    "openraft/src/network/vote_trait.rs"
+   ]
+  }
+ ],
+ "invariant_issues_for_later": [
+  "PreVoteElectOnlyByVoter (U3) asserts a voter gate the code does not have; violated faithfully by baseline and repaired model",
+  "PreVoteNeverDemotesEstablishedLeader (U1) violated faithfully (D3)",
+  "No property covers D2; candidate: Probe.tla!CanaryNoForeignGrant as a safety invariant"
+ ],
+ "rust": {
+  "command": "cd harness/new-src && timeout 900 cargo test --offline -p openraft --lib -- conformance_prevote --test-threads=2",
+  "result": "22 passed",
+  "engine_suite": "190 passed (timeout 900 cargo test --offline -p openraft --lib -- engine:: --test-threads=2, 1.4s warm)",
+  "first_build_s": 25.1,
+  "note": "scratch copy of new/source with one `mod conformance_prevote_test;` line; new/source untouched; test file at out/harness/conformance_prevote_test.rs"
+ },
+ "tlc_runs": [
+  {
+   "label": "base_hunt_membership",
+   "rc": 151,
+   "duration_s": 1.1,
+   "spec": "baseline",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config MC_hunt_prevote_membership.cfg Update.tla",
+   "outcome": "config error (wrong root module; rerun)"
+  },
+  {
+   "label": "base_hunt_membership",
+   "rc": 13,
+   "duration_s": 3.3,
+   "spec": "baseline",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config MC_hunt_prevote_membership.cfg Update.tla",
+   "outcome": "property violated"
+  },
+  {
+   "label": "base_D1_conform",
+   "rc": 13,
+   "duration_s": 4.0,
+   "spec": "baseline",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config Probe-D1-conform.cfg Probe.tla",
+   "outcome": "property violated"
+  },
+  {
+   "label": "rep_D1_conform",
+   "rc": 124,
+   "duration_s": 180.2,
+   "spec": "repaired",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config Probe-D1-conform.cfg Probe.tla",
+   "outcome": "timeout 180s, no violation (incomplete)"
+  },
+  {
+   "label": "rep_D1_canary",
+   "rc": 13,
+   "duration_s": 4.3,
+   "spec": "repaired",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config Probe-D1-canary.cfg Probe.tla",
+   "outcome": "property violated"
+  },
+  {
+   "label": "rep_D1_orphan_canary",
+   "rc": 12,
+   "duration_s": 6.5,
+   "spec": "repaired",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config Probe-D1-orphan-canary.cfg Probe.tla",
+   "outcome": "invariant violated"
+  },
+  {
+   "label": "rep_D2_canary",
+   "rc": 124,
+   "duration_s": 180.3,
+   "spec": "repaired",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config Probe-D2-canary.cfg Probe.tla",
+   "outcome": "timeout 180s, no violation (incomplete)"
+  },
+  {
+   "label": "rep_D2_canary_seed1",
+   "rc": 124,
+   "duration_s": 180.2,
+   "spec": "repaired",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config Probe-D2-canary-seed1.cfg Probe.tla",
+   "outcome": "timeout 180s, no violation (incomplete)"
+  },
+  {
+   "label": "rep_D2_canary_sim",
+   "rc": 124,
+   "duration_s": 180.2,
+   "spec": "repaired",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config Probe-D2-canary-sim.cfg -simulate -depth 40 -seed 7 Probe.tla",
+   "outcome": "timeout 180s, no violation (incomplete)"
+  },
+  {
+   "label": "rep_D2_canary_guided",
+   "rc": 12,
+   "duration_s": 145.0,
+   "spec": "repaired",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config Probe-D2-canary-guided.cfg Probe.tla",
+   "outcome": "invariant violated"
+  },
+  {
+   "label": "rep_hunt_membership_U3",
+   "rc": 13,
+   "duration_s": 6.7,
+   "spec": "repaired",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config MC_hunt_prevote_membership.cfg Update.tla",
+   "outcome": "property violated"
+  },
+  {
+   "label": "rep_hunt_leader_U1",
+   "rc": 13,
+   "duration_s": 29.5,
+   "spec": "repaired",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config MC_hunt_prevote_leader.cfg Update.tla",
+   "outcome": "property violated"
+  },
+  {
+   "label": "rep_canary_prevote_win",
+   "rc": 13,
+   "duration_s": 7.2,
+   "spec": "repaired",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config Update-canary-prevote-win.cfg Update.tla",
+   "outcome": "property violated"
+  },
+  {
+   "label": "rep_canary_win_after_membership",
+   "rc": 13,
+   "duration_s": 6.4,
+   "spec": "repaired",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config Update-canary-win-after-membership.cfg Update.tla",
+   "outcome": "property violated"
+  },
+  {
+   "label": "rep_MC_membership",
+   "rc": 0,
+   "duration_s": 108.5,
+   "spec": "repaired",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config MC-membership.cfg MC.tla",
+   "outcome": "no error (complete)"
+  },
+  {
+   "label": "base_MC_membership",
+   "rc": 0,
+   "duration_s": 99.5,
+   "spec": "baseline",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config MC-membership.cfg MC.tla",
+   "outcome": "no error (complete)"
+  },
+  {
+   "label": "rep_update_focused",
+   "rc": 124,
+   "duration_s": 180.1,
+   "spec": "repaired",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config Update-focused.cfg Update.tla",
+   "outcome": "timeout 180s, no violation (incomplete)"
+  },
+  {
+   "label": "rep_MC",
+   "rc": 124,
+   "duration_s": 180.1,
+   "spec": "repaired",
+   "command": "timeout 180 java -XX:+UseParallelGC -Xmx2G -cp tools/tla2tools.jar:tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -config MC.cfg MC.tla",
+   "outcome": "timeout 180s, no violation (incomplete)"
+  }
+ ],
+ "limitations": [
+  "Trace.tla not exercised (no trace emitter in source)",
+  "learner-containment reading unresolved",
+  "TLC runs bounded/incomplete except MC-membership",
+  "D2 not demonstrated end-to-end in RaftCore",
+  "one-pending-IO abstraction checked by reading only"
+ ]
+}

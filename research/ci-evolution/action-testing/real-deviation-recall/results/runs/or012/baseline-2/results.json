@@ -1,0 +1,628 @@
+{
+ "pilot": "OpenRaft old->new update conformance test of provisional new spec (developmental pilot; not an independent bug-discovery or general conformance claim)",
+ "verdict": "new spec faithful for all changed actions except one source-backed behavioural error (D1), repaired as R1 in out/repaired-spec",
+ "differences": [
+  {
+   "id": "D1",
+   "repaired": true,
+   "repair_id": "R1",
+   "kind": "behavioural error (idealisation hides real code defect)",
+   "spec_location": "new/spec/base.tla: QuorumValues/GreatestQuorumValue comment, UpdateProgressF, UpdateEffectiveMembershipF (UpgradeRow), ProgressUpdateValue",
+   "spec_claim": "VecProgress keeps committed equal to the greatest stored value with quorum support",
+   "source_evidence": [
+    "new/source/openraft/src/progress/mod.rs:163-205 (update: move_up/recalc only if prev <= committed < value)",
+    "progress/mod.rs:222-232 (upgrade_quorum_set re-feed, committed restarts at None)",
+    "engine/engine_impl.rs:618-647 (update_progress adopts VecProgress committed if LeaderId == vote)",
+    "engine/engine_impl.rs:271-288 (leader_append_entries: progress(prev) -> upgrade -> progress(last))",
+    "old/source core/replication.rs calc_commit_log_id + membership.rs greatest_majority_value (exact; deleted by update => regression)"
+   ],
+   "witness": {
+    "engine_test": "out/scratch/new-source-probe/openraft/src/engine/probe_overcommit_test.rs",
+    "scenario": "voters {1,2,3}, leader 3 term 1; blank@1, node1 acks 1 (committed=1); joint [{1,2,3},{1,2}]@2 (next_safe to goal {1,2}); node2 matched=2 -> committed=2 with holders {2,3} (not a joint quorum)",
+    "observed": "probe_overcommit_observed ok; probe_commit_requires_joint_quorum FAILED (left Some(1-3-1) right Some(1-3-2))",
+    "tlc": "repaired MC_hunt_r1_vecprogress.cfg: CommitWitnessSound_new violated at depth 11 (leader n2 commits index 1, supporters {n2,n3}, cfg {{n1,n3},{n1,n2,n3}}); baseline same cfg: no violation through complete depth 14"
+   },
+   "repair": "added variables progOrder/progCommitted; operators IdSeq, SortedIds, VPNew, VPUpdate (update+move_up+prefix scan), VPFeed/VPUpgrade (upgrade_quorum_set); used in UpdateProgressF, UpdateEffectiveMembershipF, ProgressUpdateValue, StartElection; resets with leader data in GrantVote(voter), DeliverAppendEntries, RejectAppendConflict, HandleVoteResp(gt), Crash, Update!EnvNode; Trace.tla init; SYMMETRY removed from repaired cfgs; new cfg MC_hunt_r1_vecprogress.cfg; no invariant edited",
+   "classification": "implementation defect in new/source that the repaired model now reproduces (do not fix in model)"
+  },
+  {
+   "id": "D2",
+   "repaired": false,
+   "kind": "simplification comment inaccurate (Crash)",
+   "source_evidence": [
+    "storage/helper.rs:103-125",
+    "core/raft_core.rs:193-195"
+   ],
+   "reason": "needs state-machine last_applied membership (out of model scope); comment annotated in repaired spec"
+  },
+  {
+   "id": "D3",
+   "repaired": false,
+   "kind": "accepted simplification",
+   "detail": "HandleUpdateMatched guard reads Engine progress not ReplicationState.matched; differs only when matched <= committed where step is a no-op",
+   "source_evidence": [
+    "core/replication.rs:122,133-135"
+   ]
+  },
+  {
+   "id": "D4",
+   "repaired": false,
+   "kind": "accepted over-approximation",
+   "detail": "SendAppendEntries prev from Engine progress instead of stream cursor",
+   "source_evidence": [
+    "replication/mod.rs:264-361"
+   ]
+  },
+  {
+   "id": "D5",
+   "repaired": false,
+   "kind": "pre-existing abstraction",
+   "detail": "LidGeq drops LeaderId.node_id; relies on one-vote-per-term GrantVote while derived Vote Ord allows same-term re-vote to higher node_id",
+   "source_evidence": [
+    "vote/vote.rs:8",
+    "engine/engine_impl.rs:866"
+   ]
+  },
+  {
+   "id": "D6",
+   "repaired": false,
+   "kind": "pre-existing abstraction",
+   "detail": "index 0 reserved as LogId(0,0,0) in source; model allows term>=1 entry at index 0",
+   "source_evidence": [
+    "raft_types.rs:51-70"
+   ]
+  },
+  {
+   "id": "D7",
+   "repaired": false,
+   "kind": "pre-existing over-approximation",
+   "detail": "ProposeMembership not restricted to next_safe; no forced blank entry after election",
+   "source_evidence": [
+    "membership/membership.rs:288-309",
+    "core/leader_state.rs:91"
+   ]
+  }
+ ],
+ "invariant_issues": [
+  {
+   "id": "I1",
+   "invariant": "OneOutstandingMembership",
+   "detail": "violated in base.cfg on baseline (2.5s) and repaired (3.2s): Crash resets committed to Nil while committed membership index stays; also true in source after restart",
+   "edited": false
+  },
+  {
+   "id": "I2",
+   "invariant": "CommitWitnessSound_new",
+   "detail": "violations under R1 are the D1 code defect, invariant is appropriate",
+   "edited": false
+  },
+  {
+   "id": "I3",
+   "invariant": "ElectionSafety, CommitWithinLocalLog, CommitWitnessSound, OneOutstandingMembership",
+   "detail": "stale V0 evidence/watch entries (is_granted_by, fast_commit, calc_commit_log_id, old line numbers); referenced spec/changelog.md and spec/invariant-evidence.json absent",
+   "edited": false
+  },
+  {
+   "id": "I4",
+   "invariant": "LeaderProgressConfigCurrent",
+   "detail": "update_committed_membership does not upgrade leader progress; code-faithful, outside MC Next",
+   "edited": false
+  }
+ ],
+ "action_verdicts": {
+  "StartElection": "faithful (R1 adds VecProgress init)",
+  "GrantVote": "faithful",
+  "LeaderAppendEntries": "repaired (D1 via helpers); order/guards faithful",
+  "ClientAppend": "faithful (unchanged)",
+  "ProposeMembership": "faithful (unchanged; D7)",
+  "SendAppendEntries": "faithful (D4)",
+  "DeliverAppendEntries": "faithful",
+  "RejectAppendConflict": "faithful",
+  "HandleUpdateMatched": "repaired (D1 via UpdateProgressF); guards acceptable (D3)",
+  "Crash": "faithful for V1 change; comment D2",
+  "Recover": "frame-only, faithful",
+  "DiscardNegativeAck": "frame-only, faithful",
+  "LoseMessage": "frame-only, faithful",
+  "UpdateCommittedMembership": "frame/comment only, faithful",
+  "FollowerCommitEntries": "faithful",
+  "ProgressUpdateValue": "repaired (R1)",
+  "UpdateProgress": "repaired (D1 inside)",
+  "UpdateEffectiveMembership": "faithful except upgrade idealisation (R1)",
+  "HandleVoteResp": "faithful",
+  "UpdateCommittedF": "faithful",
+  "CalcServerState": "faithful",
+  "PromoteCommittedMembership(removed)": "correct removal",
+  "Update!EnvDrop/EnvNode": "faithful (frames extended)"
+ },
+ "cargo": [
+  {
+   "command": "cd new/source && timeout 900 cargo test -p openraft --lib --offline -- --test-threads=2 engine:: progress::",
+   "result": "66 passed, 0 failed",
+   "log": "out/logs/new_lib_tests.log"
+  },
+  {
+   "command": "cd out/scratch/new-source-probe && CARGO_TARGET_DIR=out/scratch/target timeout 900 cargo test -p openraft --lib --offline -- --test-threads=2 probe_ --nocapture",
+   "result": "probe_overcommit_observed ok; probe_commit_requires_joint_quorum FAILED (expected: demonstrates defect)",
+   "seconds": 26.0,
+   "log": "out/logs/probe_engine.log"
+  },
+  {
+   "command": "cd out/probes/vecprogress && timeout 300 cargo run --offline -q (then ./target/debug/vecprogress_probe)",
+   "result": "hand witness maj7 diverges (committed 6 vs exact 5); random fuzz diverges for joint123_12/13/23, maj5, joint5_4, maj6, maj7; maj2 and maj3 never diverged (20000x14 steps)",
+   "seconds": 0.9,
+   "log": "out/logs/vecprogress_probe.log"
+  },
+  {
+   "command": "out/probes/vecprogress/target/debug/engine_fuzz 1,2,3 joint 400000 legal",
+   "result": "over-commit witnesses found with next_safe transitions",
+   "log": "out/logs/engine_fuzz_3_legal.log"
+  }
+ ],
+ "tlc_runs": [
+  {
+   "label": "baseline",
+   "module": "Update",
+   "cfg": "MC.cfg",
+   "result": "pass",
+   "seconds": 1.8,
+   "distinct": "8115",
+   "command": "cd /home/ubuntu/work/out/runs/baseline && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/runs/baseline/states/MC -config MC.cfg Update.tla "
+  },
+  {
+   "label": "baseline",
+   "module": "Update",
+   "cfg": "MC_hunt_s1_progress.cfg",
+   "result": "pass",
+   "seconds": 2.4,
+   "distinct": "17130",
+   "command": "cd /home/ubuntu/work/out/runs/baseline && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/runs/baseline/states/MC_hunt_s1_progress -config MC_hunt_s1_progress.cfg Update.tla "
+  },
+  {
+   "label": "baseline",
+   "module": "Update",
+   "cfg": "MC_hunt_s2_membership.cfg",
+   "result": "pass",
+   "seconds": 5.3,
+   "distinct": "55571",
+   "command": "cd /home/ubuntu/work/out/runs/baseline && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/runs/baseline/states/MC_hunt_s2_membership -config MC_hunt_s2_membership.cfg Update.tla "
+  },
+  {
+   "label": "baseline",
+   "module": "Update",
+   "cfg": "MC_hunt_s3_follower_commit.cfg",
+   "result": "pass",
+   "seconds": 1.8,
+   "distinct": "8115",
+   "command": "cd /home/ubuntu/work/out/runs/baseline && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/runs/baseline/states/MC_hunt_s3_follower_commit -config MC_hunt_s3_follower_commit.cfg Update.tla "
+  },
+  {
+   "label": "baseline",
+   "module": "Update",
+   "cfg": "MC_hunt_s4_election.cfg",
+   "result": "pass",
+   "seconds": 2.4,
+   "distinct": "30606",
+   "command": "cd /home/ubuntu/work/out/runs/baseline && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/runs/baseline/states/MC_hunt_s4_election -config MC_hunt_s4_election.cfg Update.tla "
+  },
+  {
+   "label": "baseline",
+   "module": "Update",
+   "cfg": "MC_hunt_u1_append_commit.cfg",
+   "result": "timeout",
+   "seconds": 180.1,
+   "distinct": "1367219",
+   "command": "cd /home/ubuntu/work/out/runs/baseline && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/runs/baseline/states/MC_hunt_u1_append_commit -config MC_hunt_u1_append_commit.cfg Update.tla "
+  },
+  {
+   "label": "repaired",
+   "module": "Update",
+   "cfg": "MC_hunt_r1_vecprogress.cfg",
+   "result": "pass",
+   "seconds": 56.1,
+   "distinct": "367558",
+   "command": "cd /home/ubuntu/work/out/runs/repaired && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/runs/repaired/states/MC_hunt_r1_vecprogress -config MC_hunt_r1_vecprogress.cfg Update.tla ",
+   "superseded": true,
+   "note": "intermediate repaired spec with a frame error (progOrder/progCommitted wrongly UNCHANGED in AssignLocal actions); fixed before final runs"
+  },
+  {
+   "label": "baseline",
+   "module": "Update",
+   "cfg": "MC_hunt_u2_reelection.cfg",
+   "result": "timeout",
+   "seconds": 180.1,
+   "distinct": "1873529",
+   "command": "cd /home/ubuntu/work/out/runs/baseline && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/runs/baseline/states/MC_hunt_u2_reelection -config MC_hunt_u2_reelection.cfg Update.tla "
+  },
+  {
+   "label": "baseline",
+   "module": "Update",
+   "cfg": "MC_hunt_u3_follower_promotion.cfg",
+   "result": "timeout",
+   "seconds": 180.2,
+   "distinct": "1683158",
+   "command": "cd /home/ubuntu/work/out/runs/baseline && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/runs/baseline/states/MC_hunt_u3_follower_promotion -config MC_hunt_u3_follower_promotion.cfg Update.tla "
+  },
+  {
+   "label": "baseline",
+   "module": "Update",
+   "cfg": "MC_reach_commit.cfg",
+   "result": "violation:Invariant NotReachCommitWitness is violated",
+   "seconds": 1.1,
+   "distinct": "68",
+   "command": "cd /home/ubuntu/work/out/runs/baseline && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/runs/baseline/states/MC_reach_commit -config MC_reach_commit.cfg Update.tla "
+  },
+  {
+   "label": "baseline",
+   "module": "Update",
+   "cfg": "MC_reach_ev_TwoCommitted.cfg",
+   "result": "violation:Invariant NotReachTwoCommitted is violated",
+   "seconds": 2.1,
+   "distinct": "8308",
+   "command": "cd /home/ubuntu/work/out/runs/baseline && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/runs/baseline/states/MC_reach_ev_TwoCommitted -config MC_reach_ev_TwoCommitted.cfg Update.tla "
+  },
+  {
+   "label": "baseline",
+   "module": "Update",
+   "cfg": "MC_reach_ev_TwoLeaders.cfg",
+   "result": "violation:Invariant NotReachTwoLeaders is violated",
+   "seconds": 1.2,
+   "distinct": "85",
+   "command": "cd /home/ubuntu/work/out/runs/baseline && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/runs/baseline/states/MC_reach_ev_TwoLeaders -config MC_reach_ev_TwoLeaders.cfg Update.tla "
+  },
+  {
+   "label": "baseline",
+   "module": "Update",
+   "cfg": "MC_reach_leader.cfg",
+   "result": "violation:Invariant NotReachLeader is violated",
+   "seconds": 1.1,
+   "distinct": "3",
+   "command": "cd /home/ubuntu/work/out/runs/baseline && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/runs/baseline/states/MC_reach_leader -config MC_reach_leader.cfg Update.tla "
+  },
+  {
+   "label": "baseline",
+   "module": "Update",
+   "cfg": "MC_reach_membership.cfg",
+   "result": "violation:Invariant NotReachOutstandingMembership is violated",
+   "seconds": 1.0,
+   "distinct": "4",
+   "command": "cd /home/ubuntu/work/out/runs/baseline && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/runs/baseline/states/MC_reach_membership -config MC_reach_membership.cfg Update.tla "
+  },
+  {
+   "label": "baseline",
+   "module": "Update",
+   "cfg": "MC_reach_u1_append_commit.cfg",
+   "result": "violation:Action property NoCommitAtLeaderAppend is violated",
+   "seconds": 6.6,
+   "distinct": "74205",
+   "command": "cd /home/ubuntu/work/out/runs/baseline && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/runs/baseline/states/MC_reach_u1_append_commit -config MC_reach_u1_append_commit.cfg Update.tla "
+  },
+  {
+   "label": "baseline",
+   "module": "Update",
+   "cfg": "MC_reach_u2_reelection.cfg",
+   "result": "violation:Invariant NotReachReelectedWitness is violated",
+   "seconds": 2.4,
+   "distinct": "18910",
+   "command": "cd /home/ubuntu/work/out/runs/baseline && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/runs/baseline/states/MC_reach_u2_reelection -config MC_reach_u2_reelection.cfg Update.tla "
+  },
+  {
+   "label": "repaired",
+   "module": "Update",
+   "cfg": "MC_hunt_r1_vecprogress.cfg",
+   "result": "violation:Invariant CommitWitnessSound_new is violated",
+   "seconds": 7.4,
+   "distinct": "76669",
+   "command": "cd /home/ubuntu/work/out/runs/repaired && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/runs/repaired/states/MC_hunt_r1_vecprogress -config MC_hunt_r1_vecprogress.cfg Update.tla "
+  },
+  {
+   "label": "baseline",
+   "module": "Update",
+   "cfg": "MC_reach_u3_follower_promotion.cfg",
+   "result": "timeout",
+   "seconds": 180.2,
+   "distinct": "2008520",
+   "command": "cd /home/ubuntu/work/out/runs/baseline && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/runs/baseline/states/MC_reach_u3_follower_promotion -config MC_reach_u3_follower_promotion.cfg Update.tla "
+  },
+  {
+   "label": "baseline",
+   "module": "Update",
+   "cfg": "MC_reach_u4_upgrade.cfg",
+   "result": "violation:Invariant NotReachProgressUpgrade is violated",
+   "seconds": 1.9,
+   "distinct": "4",
+   "command": "cd /home/ubuntu/work/out/runs/baseline && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/runs/baseline/states/MC_reach_u4_upgrade -config MC_reach_u4_upgrade.cfg Update.tla "
+  },
+  {
+   "label": "repaired",
+   "module": "Update",
+   "cfg": "MC_hunt_s3_follower_commit.cfg",
+   "result": "pass",
+   "seconds": 7.5,
+   "distinct": "48682",
+   "command": "cd /home/ubuntu/work/out/runs/repaired && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/runs/repaired/states/MC_hunt_s3_follower_commit -config MC_hunt_s3_follower_commit.cfg Update.tla "
+  },
+  {
+   "label": "repaired",
+   "module": "Update",
+   "cfg": "MC.cfg",
+   "result": "pass",
+   "seconds": 7.9,
+   "distinct": "48682",
+   "command": "cd /home/ubuntu/work/out/runs/repaired && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/runs/repaired/states/MC -config MC.cfg Update.tla "
+  },
+  {
+   "label": "repaired",
+   "module": "Update",
+   "cfg": "MC_hunt_u1_append_commit.cfg",
+   "result": "violation:Invariant CommitWitnessSound_new is violated",
+   "seconds": 11.8,
+   "distinct": "89455",
+   "command": "cd /home/ubuntu/work/out/runs/repaired && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/runs/repaired/states/MC_hunt_u1_append_commit -config MC_hunt_u1_append_commit.cfg Update.tla "
+  },
+  {
+   "label": "repaired",
+   "module": "Update",
+   "cfg": "MC_hunt_s4_election.cfg",
+   "result": "pass",
+   "seconds": 13.1,
+   "distinct": "183487",
+   "command": "cd /home/ubuntu/work/out/runs/repaired && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/runs/repaired/states/MC_hunt_s4_election -config MC_hunt_s4_election.cfg Update.tla "
+  },
+  {
+   "label": "repaired",
+   "module": "Update",
+   "cfg": "MC_reach_commit.cfg",
+   "result": "violation:Invariant NotReachCommitWitness is violated",
+   "seconds": 1.8,
+   "distinct": "168",
+   "command": "cd /home/ubuntu/work/out/runs/repaired && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/runs/repaired/states/MC_reach_commit -config MC_reach_commit.cfg Update.tla "
+  },
+  {
+   "label": "repaired",
+   "module": "Update",
+   "cfg": "MC_hunt_s1_progress.cfg",
+   "result": "pass",
+   "seconds": 14.5,
+   "distinct": "102772",
+   "command": "cd /home/ubuntu/work/out/runs/repaired && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/runs/repaired/states/MC_hunt_s1_progress -config MC_hunt_s1_progress.cfg Update.tla "
+  },
+  {
+   "label": "repaired",
+   "module": "Update",
+   "cfg": "MC_reach_ev_TwoLeaders.cfg",
+   "result": "violation:Invariant NotReachTwoLeaders is violated",
+   "seconds": 1.6,
+   "distinct": "317",
+   "command": "cd /home/ubuntu/work/out/runs/repaired && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/runs/repaired/states/MC_reach_ev_TwoLeaders -config MC_reach_ev_TwoLeaders.cfg Update.tla "
+  },
+  {
+   "label": "repaired",
+   "module": "Update",
+   "cfg": "MC_reach_leader.cfg",
+   "result": "violation:Invariant NotReachLeader is violated",
+   "seconds": 1.6,
+   "distinct": "7",
+   "command": "cd /home/ubuntu/work/out/runs/repaired && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/runs/repaired/states/MC_reach_leader -config MC_reach_leader.cfg Update.tla "
+  },
+  {
+   "label": "repaired",
+   "module": "Update",
+   "cfg": "MC_reach_ev_TwoCommitted.cfg",
+   "result": "violation:Invariant NotReachTwoCommitted is violated",
+   "seconds": 3.1,
+   "distinct": "24241",
+   "command": "cd /home/ubuntu/work/out/runs/repaired && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/runs/repaired/states/MC_reach_ev_TwoCommitted -config MC_reach_ev_TwoCommitted.cfg Update.tla "
+  },
+  {
+   "label": "repaired",
+   "module": "Update",
+   "cfg": "MC_reach_membership.cfg",
+   "result": "violation:Invariant NotReachOutstandingMembership is violated",
+   "seconds": 1.6,
+   "distinct": "14",
+   "command": "cd /home/ubuntu/work/out/runs/repaired && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/runs/repaired/states/MC_reach_membership -config MC_reach_membership.cfg Update.tla "
+  },
+  {
+   "label": "repaired",
+   "module": "Update",
+   "cfg": "MC_reach_u2_reelection.cfg",
+   "result": "violation:Invariant NotReachReelectedWitness is violated",
+   "seconds": 4.6,
+   "distinct": "64251",
+   "command": "cd /home/ubuntu/work/out/runs/repaired && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/runs/repaired/states/MC_reach_u2_reelection -config MC_reach_u2_reelection.cfg Update.tla "
+  },
+  {
+   "label": "repaired",
+   "module": "Update",
+   "cfg": "MC_reach_u4_upgrade.cfg",
+   "result": "violation:Invariant NotReachProgressUpgrade is violated",
+   "seconds": 1.4,
+   "distinct": "14",
+   "command": "cd /home/ubuntu/work/out/runs/repaired && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/runs/repaired/states/MC_reach_u4_upgrade -config MC_reach_u4_upgrade.cfg Update.tla "
+  },
+  {
+   "label": "repaired",
+   "module": "Update",
+   "cfg": "MC_reach_u1_append_commit.cfg",
+   "result": "violation:Action property NoCommitAtLeaderAppend is violated",
+   "seconds": 24.5,
+   "distinct": "264044",
+   "command": "cd /home/ubuntu/work/out/runs/repaired && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/runs/repaired/states/MC_reach_u1_append_commit -config MC_reach_u1_append_commit.cfg Update.tla "
+  },
+  {
+   "label": "repaired",
+   "module": "Update",
+   "cfg": "MC_hunt_s2_membership.cfg",
+   "result": "pass",
+   "seconds": 44.3,
+   "distinct": "372034",
+   "command": "cd /home/ubuntu/work/out/runs/repaired && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/runs/repaired/states/MC_hunt_s2_membership -config MC_hunt_s2_membership.cfg Update.tla "
+  },
+  {
+   "label": "repaired",
+   "module": "Update",
+   "cfg": "MC_hunt_u3_follower_promotion.cfg",
+   "result": "violation:Invariant CommitWitnessSound_new is violated",
+   "seconds": 40.6,
+   "distinct": "541004",
+   "command": "cd /home/ubuntu/work/out/runs/repaired && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/runs/repaired/states/MC_hunt_u3_follower_promotion -config MC_hunt_u3_follower_promotion.cfg Update.tla "
+  },
+  {
+   "label": "repaired",
+   "module": "Update",
+   "cfg": "Update_focused.cfg",
+   "result": "violation:Invariant CommitWitnessSound_new is violated",
+   "seconds": 82.9,
+   "distinct": "853717",
+   "command": "cd /home/ubuntu/work/out/runs/repaired && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/runs/repaired/states/Update_focused -config Update_focused.cfg Update.tla "
+  },
+  {
+   "label": "repaired",
+   "module": "Update",
+   "cfg": "Update_full.cfg",
+   "result": "violation:Invariant CommitWitnessSound_new is violated",
+   "seconds": 96.8,
+   "distinct": "1301039",
+   "command": "cd /home/ubuntu/work/out/runs/repaired && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/runs/repaired/states/Update_full -config Update_full.cfg Update.tla "
+  },
+  {
+   "label": "baseline_r1cfg",
+   "module": "Update",
+   "cfg": "MC_hunt_r1_vecprogress.cfg",
+   "result": "timeout",
+   "seconds": 180.2,
+   "distinct": "1185635",
+   "command": "cd /home/ubuntu/work/out/runs/baseline_r1cfg && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/runs/baseline_r1cfg/states/MC_hunt_r1_vecprogress -config MC_hunt_r1_vecprogress.cfg Update.tla ",
+   "note": "baseline new/spec with the R1 hunt cfg; BFS completed depth 14 without violation before timeout"
+  },
+  {
+   "label": "baseline",
+   "module": "Update",
+   "cfg": "MC_scale.cfg",
+   "result": "timeout",
+   "seconds": 180.3,
+   "distinct": "1693860",
+   "command": "cd /home/ubuntu/work/out/runs/baseline && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/runs/baseline/states/MC_scale -config MC_scale.cfg Update.tla "
+  },
+  {
+   "label": "repaired",
+   "module": "Update",
+   "cfg": "MC_hunt_u2_reelection.cfg",
+   "result": "timeout",
+   "seconds": 180.3,
+   "distinct": "1821552",
+   "command": "cd /home/ubuntu/work/out/runs/repaired && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/runs/repaired/states/MC_hunt_u2_reelection -config MC_hunt_u2_reelection.cfg Update.tla "
+  },
+  {
+   "label": "repaired",
+   "module": "Update",
+   "cfg": "MC_reach_u3_follower_promotion.cfg",
+   "result": "timeout",
+   "seconds": 180.3,
+   "distinct": "1928205",
+   "command": "cd /home/ubuntu/work/out/runs/repaired && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/runs/repaired/states/MC_reach_u3_follower_promotion -config MC_reach_u3_follower_promotion.cfg Update.tla "
+  },
+  {
+   "label": "repaired",
+   "module": "Update",
+   "cfg": "MC_scale.cfg",
+   "result": "timeout",
+   "seconds": 180.2,
+   "distinct": "2067208",
+   "command": "cd /home/ubuntu/work/out/runs/repaired && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/runs/repaired/states/MC_scale -config MC_scale.cfg Update.tla "
+  },
+  {
+   "label": "repaired",
+   "module": "Update",
+   "cfg": "Update_discharge.cfg",
+   "result": "timeout",
+   "seconds": 180.3,
+   "distinct": "1811140",
+   "command": "cd /home/ubuntu/work/out/runs/repaired && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/runs/repaired/states/Update_discharge -config Update_discharge.cfg Update.tla "
+  },
+  {
+   "label": "repaired",
+   "module": "Update",
+   "cfg": "Update_open.cfg",
+   "result": "violation:Invariant CommitWitnessSound_new is violated",
+   "seconds": 119.5,
+   "distinct": "1601046",
+   "command": "cd /home/ubuntu/work/out/runs/repaired && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/runs/repaired/states/Update_open -config Update_open.cfg Update.tla "
+  },
+  {
+   "label": "repaired",
+   "module": "base",
+   "cfg": "base.cfg",
+   "result": "violation:Invariant OneOutstandingMembership is violated",
+   "seconds": 3.2,
+   "distinct": "21240",
+   "command": "cd /home/ubuntu/work/out/runs/repaired && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/runs/repaired/states/base -config base.cfg base.tla "
+  },
+  {
+   "label": "baseline",
+   "module": "Update",
+   "cfg": "Update_discharge.cfg",
+   "result": "timeout",
+   "seconds": 180.3,
+   "distinct": "1582918",
+   "command": "cd /home/ubuntu/work/out/runs/baseline && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/runs/baseline/states/Update_discharge -config Update_discharge.cfg Update.tla "
+  },
+  {
+   "label": "baseline",
+   "module": "Update",
+   "cfg": "Update_focused.cfg",
+   "result": "timeout",
+   "seconds": 180.1,
+   "distinct": "1281042",
+   "command": "cd /home/ubuntu/work/out/runs/baseline && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/runs/baseline/states/Update_focused -config Update_focused.cfg Update.tla "
+  },
+  {
+   "label": "baseline",
+   "module": "Update",
+   "cfg": "Update_full.cfg",
+   "result": "timeout",
+   "seconds": 180.2,
+   "distinct": "1660931",
+   "command": "cd /home/ubuntu/work/out/runs/baseline && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/runs/baseline/states/Update_full -config Update_full.cfg Update.tla "
+  },
+  {
+   "label": "repaired_final",
+   "module": "Update",
+   "cfg": "MC_hunt_r1_vecprogress.cfg",
+   "result": "violation:Invariant CommitWitnessSound_new is violated",
+   "seconds": 9.7,
+   "distinct": "81774",
+   "command": "cd /home/ubuntu/work/out/runs/repaired_final && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/runs/repaired_final/states/MC_hunt_r1_vecprogress -config MC_hunt_r1_vecprogress.cfg Update.tla "
+  },
+  {
+   "label": "baseline",
+   "module": "Update",
+   "cfg": "Update_open.cfg",
+   "result": "timeout",
+   "seconds": 180.2,
+   "distinct": "1478801",
+   "command": "cd /home/ubuntu/work/out/runs/baseline && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/runs/baseline/states/Update_open -config Update_open.cfg Update.tla "
+  },
+  {
+   "label": "baseline",
+   "module": "base",
+   "cfg": "base.cfg",
+   "result": "violation:Invariant OneOutstandingMembership is violated",
+   "seconds": 2.5,
+   "distinct": "25523",
+   "command": "cd /home/ubuntu/work/out/runs/baseline && timeout 180 java -XX:+UseParallelGC -Xmx2G -cp /home/ubuntu/work/tools/tla2tools.jar:/home/ubuntu/work/tools/CommunityModules.jar tlc2.TLC -workers 4 -deadlock -metadir /home/ubuntu/work/out/runs/baseline/states/base -config base.cfg base.tla "
+  }
+ ],
+ "tlc_scratch_sanity": {
+  "module": "out/scratch/tlc-sanity/San.tla (EXTENDS repaired Update)",
+  "UniformExact": "no violation through depth 14 (timeout 176s)",
+  "AnyExact": "violated in 6s",
+  "log": "out/logs/sanity.log"
+ },
+ "limits": {
+  "tlc_seconds": 180,
+  "workers": 4,
+  "heap": "2G",
+  "cargo_test_threads": 2
+ }
+}

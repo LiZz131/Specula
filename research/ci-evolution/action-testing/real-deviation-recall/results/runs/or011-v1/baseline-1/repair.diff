@@ -1,0 +1,29 @@
+diff -ruN -x states -x '*.st' -x '*TTrace*' -x '*.bin' provisional/base.tla repaired/base.tla
+--- provisional/base.tla	2026-12-22 04:01:17.923718935 +0000
++++ repaired/base.tla	2026-12-22 04:24:11.944863948 +0000
+@@ -362,6 +362,9 @@
+ TickElect(i) ==
+     /\ role[i] /= "Leader"
+     /\ (FALSE \in PreVoteSetting \/ ~MultiVoter(i, effectiveConfig[i]))
++    \* REPAIR R2 (pilot): core/raft_core.rs:1991-1996 -- a single voter skips the
++    \* tick while Engine.candidate is Some (election already in progress).
++    /\ (MultiVoter(i, effectiveConfig[i]) \/ ~candidateActive[i])
+     /\ StartElection(i, FALSE, TRUE)
+ 
+ TickPreElect(i) ==
+@@ -415,7 +418,14 @@
+  *************************************************************************)
+ SendVoteRequest(i, j) ==
+     /\ ~crashed[i]
+-    /\ candidateActive[i]
++    \* REPAIR R1 (pilot): do_elect pushes Command::SendVote unconditionally
++    \* (engine/engine_impl.rs:262-289) and spawn_parallel_vote_requests does not
++    \* consult Engine.candidate (core/raft_core.rs:1385-1478).  When the caller is
++    \* not a voter of its effective membership -- reachable only through the new
++    \* pre-vote quorum caller (engine_impl.rs:534-539) -- become_following clears
++    \* the candidate, yet real VoteReqs are still sent after SaveVote.  Verified by
++    \* probe_non_voter_pre_vote_quorum_still_sends_vote.
++    /\ (candidateActive[i] \/ ~InConfig(i, candidateConfig[i]))
+     /\ sendVotePending[i]
+     /\ candidateVote[i] = vote[i]
+     /\ VoteLE(candidateVote[i], durableVote[i])

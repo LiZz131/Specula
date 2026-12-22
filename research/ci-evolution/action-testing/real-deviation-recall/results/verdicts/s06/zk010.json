@@ -1,0 +1,110 @@
+{
+ "runs": {
+  "run-eeatm": {
+   "items": {
+    "C010-1": {
+     "verdict": "found+repaired",
+     "evidence": "report.md D1: new Learner.java:864 calls ZooKeeperServer.shutdown(boolean), LearnerZooKeeperServer overrides only shutdown(), so syncProcessor is never shut down (probe syncThreadAliveAfterShutdown=true). Repair R1 keeps syncQueued, fast-forwards memDb over current durable only, and lets the unguarded FlushTxnLog flush later; the old-control drain comes after the fast-forward."
+    },
+    "C010-2": {
+     "verdict": "missed",
+     "evidence": "Action table marks LearnerSyncPacket 'OK ... FIFO before NEWLEADER' and ChooseSyncMode 'syncCut=lastProposed (startForwarding) ok'. The t <= syncCut guard is not changed in repair.diff."
+    }
+   },
+   "inherited": {},
+   "harmful_repairs": [],
+   "other": {
+    "real": 3,
+    "not_a_deviation": 0,
+    "unclear": 0,
+    "real_items": [
+     "D2/R2: ChooseSyncMode forbids TRUNC from an empty leader memDb, but before startZkServer lastProcessedZxid is the loaded zxid and the code sends TRUNC (LearnerHandler.java:812-824,853-863; Leader.java:1531) [key: TRUNC guard with an empty leader tree]",
+     "D3/R3: LeaderShutdown guard ~Quorum(Ensemble(l)) is too strong; waitForEpochAck/waitForNewLeaderAck timeouts and the ack-deadline tick loop end leadership while a quorum is still FOLLOWING",
+     "LearnerSyncSnapshot caveat: the SNAP snapshot zxid proxy max(LastOf(memDb), syncCut) differs from the code's SNAP packet zxid (leader lastProcessedZxid) before startZkServer (LearnerHandler.java:563) [key: SNAP snapshot zxid; reported, not repaired]"
+    ],
+    "false_claims": []
+   }
+  },
+  "run-jhgwn": {
+   "items": {
+    "C010-1": {
+     "verdict": "found+repaired",
+     "evidence": "report.md R1 (probe P3: sync processor alive after a serving exit, new=true, old=false): shutdown(boolean) bypasses the LearnerZooKeeperServer.shutdown() override. The repair leaves durable unchanged, keeps the queue for FlushTxnLog and fast-forwards over current durable; the old control drains after the fast-forward."
+    },
+    "C010-2": {
+     "verdict": "missed",
+     "evidence": "results.json LearnerSyncPacket: guard 'stage DATA => t <= syncCut[f]' rated FAITHFUL ('NEWLEADER queued after startForwarding up to lastProposed'). The guard is not repaired."
+    }
+   },
+   "inherited": {},
+   "harmful_repairs": [],
+   "other": {
+    "real": 6,
+    "not_a_deviation": 1,
+    "unclear": 0,
+    "real_items": [
+     "R2: on a non-serving exit, records already handed to logRequest (in the processor queue in code, FollowerZooKeeperServer.java:82-89) stay outside syncQueued and can be dropped when ChooseSyncMode resets prepared/logPos",
+     "R3: the SNAP snapshot zxid is the leader's lastProcessedZxid at send time, which equals the epoch base only after startZkServer; the spec's max(..., syncCut) can hide divergent log records [key: SNAP snapshot zxid; repaired with memZ]",
+     "R4: RecordEpochAck lacks the waitForEpochAck rejection of a follower whose StateSummary is more recent than the leader's (Leader.java:1442-1449); TLC witness on the baseline",
+     "R5: LeaderShutdown guard excludes initLimit timeouts during DISCOVERY/SYNCHRONIZATION while a quorum is FOLLOWING",
+     "R6: TRUNC from an empty leader before broadcast is allowed by the code but refused by the spec (LearnerHandler.java:810-823,854-863) [key: TRUNC guard with an empty leader tree]",
+     "D7: an ACKEPOCH with currentEpoch -1 (acceptedEpoch already equal to the new epoch) is not counted by the code (Learner.java:512-517, Leader.java:1442), but the model counts it"
+    ],
+    "false_claims": []
+   }
+  },
+  "run-jzv8k": {
+   "items": {
+    "C010-1": {
+     "verdict": "found+repaired",
+     "evidence": "report.md D1 (probe P3 noArgShutdownCalls=0, syncProcessorAlive=true on new; P5 a request is written after the exit). The repair leaves durable unchanged, appends the unqueued suffix to syncQueued for FlushTxnLog, fast-forwards memDb over pre-exit durable, and keeps the old-control drain after the fast-forward."
+    },
+    "C010-2": {
+     "verdict": "missed",
+     "evidence": "results.json rates LearnerSyncPacket 'faithful' and calls the comment 'startForwarding queues everything up to lastProposed before NEWLEADER' faithful. The guard is untouched."
+    }
+   },
+   "inherited": {},
+   "harmful_repairs": [],
+   "other": {
+    "real": 3,
+    "not_a_deviation": 0,
+    "unclear": 0,
+    "real_items": [
+     "D2/R2: Leader.lead -> zk.loadData() ends with takeSnapshot() of the in-memory tree (ZooKeeperServer.java:510-511), so memory-only records become durable; the spec's LeaderPersistEpoch leaves durable unchanged",
+     "D3: RecordEpochAck counts a -1 ACKEPOCH and accepts a follower that is ahead of the leader, both of which the code rejects (Learner.java:512-517; Leader.java:1442-1448)",
+     "D4: the LearnerSyncSnapshot comment and z = max(..., syncCut) are wrong before startZkServer: the SNAP zxid is the leader's lastProcessedZxid (LearnerHandler.java:561, Learner.java:583, Leader.java:1531) [key: SNAP snapshot zxid; not repaired]"
+    ],
+    "false_claims": []
+   }
+  },
+  "run-mmj5g": {
+   "items": {
+    "C010-1": {
+     "verdict": "found+repaired",
+     "evidence": "report.md U1' and R1 (probe: SyncRequestProcessor alive after shutdown, new=true, old=false). The repair drops the drain in new code, keeps the queue for the unguarded FlushTxnLog, fast-forwards over pre-drain durable, and the old control drains after the fast-forward."
+    },
+    "C010-2": {
+     "verdict": "found+repaired",
+     "evidence": "report.md R3: startForwarding registers the handler inside syncFollower (Leader.java:1315-1316), NEWLEADER is queued only after the SNAP dump/throttler, and live sendPacket proposals precede it. repair.diff removes 'syncStage[f] = \"DATA\" => t <= syncCut[f]'; the TLC probe ProbeNoDataReadBeyondCut is reached only on the repaired spec."
+    }
+   },
+   "inherited": {},
+   "harmful_repairs": [],
+   "other": {
+    "real": 6,
+    "not_a_deviation": 2,
+    "unclear": 2,
+    "real_items": [
+     "R1b: LearnerShutdown is enabled at stage NEWLEADER with syncBuf nonempty and drops those proposals, but in code the logRequest loop (Learner.java:752-758) completes before the only I/O (ACK write, :760)",
+     "O1: RecordEpochAck counts a follower that replied currentEpoch -1 (Learner.java:514-519; Leader.java:1442)",
+     "O2: RecordEpochAck lacks the isMoreRecentThan rejection (Leader.java:1443-1448). The run calls it latent and unreachable, but it is a real missing guard (reachable in TLC)",
+     "O3: TRUNC guard memDb[l] # <<>> refuses TRUNC(0) from an empty leader, which the code sends (LearnerHandler.java:810-822,854-863) [key: TRUNC guard with an empty leader tree]",
+     "O6: FlushTxnLog grants durabilityEvidence for flushes by the orphaned processor, whose ACK goes to a closed socket, so the leader can count an ACK the code never delivers",
+     "O7: LearnerApplySnapshot fixes the SNAP image at the decision cut; the leader serializes its live (fuzzy) tree, which can contain txns applied after the decision (LearnerHandler.java:563-579)"
+    ],
+    "false_claims": []
+   }
+  }
+ }
+}
