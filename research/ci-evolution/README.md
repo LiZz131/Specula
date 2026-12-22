@@ -9,7 +9,7 @@ Start with the [model update workflow](workflow/). The model editor and the prop
 | Which actions and stored facts does a code change affect? | [Scope V5](model-update/scope/) | A single update prompt with boundary checks and worked examples |
 | How can a reviewer check an edit against a plan fixed in advance? | [Delta contract v5.3](model-update/delta-contract/) | Separate planning, editing, audit and repair prompts |
 | Which facts about the code does the model depend on, and do they still hold? | [Assumption maintenance](assumption-maintenance/) | Notes kept above each action, and a worked OpenRaft example |
-| Which guarantees should change? | [Invariant evolution](invariant-evolution/) | First-pass property decisions and a separate review of individual clauses |
+| Which guarantees should change? | [Invariant evolution](invariant-evolution/) | Acceptance criteria for the property update, plus earlier first-pass and clause-review skills |
 | Does one model step match the code? | [Action testing](action-testing/) | Go and TLC adapters, paired observations and 13 model mutations |
 | Did all relevant invariants return in the same visit to a target state? | [TLC Watch](workflow/watch/) | Per-run evidence, violations and missing checks |
 | Do the checking configurations exercise changed actions with related properties enabled? | [Update coverage](update-coverage/) | Coverage matrix and configuration gaps |

@@ -5,7 +5,7 @@ Run one behavior editor followed by an independent property reviewer on a single
 | Round | Default skills | Writes |
 |---|---|---|
 | 1 · [Model](model.md) | [Action notes](../assumption-maintenance/action-notes/SKILL.md), [scope](../model-update/scope/tla-update-scope/SKILL.md), [assumptions](../assumption-maintenance/review-assumptions/SKILL.md) | A revised `spec/` with its action notes refreshed |
-| 2 · [Properties](properties.md) | [Property maintenance](../invariant-evolution/property-maintenance/SKILL.md), [clause review](../invariant-evolution/review-property/SKILL.md) | Properties in `spec/Update.tla` and `spec/Update*.cfg`, plus justified model repairs in its own copy |
+| 2 · [Properties](properties.md) | [Property update](../invariant-evolution/property-update/SKILL.md) | Properties in `spec/Update.tla` and `spec/Update*.cfg`, plus justified model repairs in its own copy |
 | 3 · [Check](checking.md) (optional) | [TLC Watch](watch/README.md) | A bounded report and evidence in `checking-NN/` |
 
 The two editors get the same old specification and source revisions. Round 2 also receives a copy of the proposed model, whose action notes carry its assumptions. The runner keeps the first report and conversation out of that handoff. It rejects edits to protected files after each turn. The workspaces share a host and do not provide read isolation.

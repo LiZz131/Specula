@@ -80,7 +80,7 @@ class WorkflowTest(unittest.TestCase):
         self.assertTrue(all("resume" not in cmd for _, cmd in self.calls))
         self.assertIn("tla-update-scope", (self.out / "model.prompt.md").read_text())
         self.assertIn("name: action-notes", (self.out / "model.prompt.md").read_text())
-        self.assertIn("review-property", (self.out / "properties.prompt.md").read_text())
+        self.assertIn("name: property-update", (self.out / "properties.prompt.md").read_text())
         self.assertFalse((self.out / "model-repairs.md").exists())
         self.assertEqual(run.main(["repair", str(self.out), "properties", "check timing"]), 0)
         self.assertEqual(run.main(["repair", str(self.out), "model", "refine state"]), 0)
@@ -95,7 +95,7 @@ class WorkflowTest(unittest.TestCase):
         config.write_text(json.dumps({"model": ["custom.md"], "properties": [], "checks": {"probe": check}}))
         self.assertEqual(run.main([*self.start, "--config", str(config)]), 2)
         self.assertIn("my scope rules", (self.out / "model.prompt.md").read_text())
-        self.assertNotIn("review-property", (self.out / "properties.prompt.md").read_text())
+        self.assertNotIn("name: property-update", (self.out / "properties.prompt.md").read_text())
         self.assertEqual((self.out / "checks-02/probe.log").read_text().strip(), str(self.out / "properties/spec"))
         self.assertEqual(json.loads((self.out / "run.json").read_text())["checks"], {"probe": "failed"})
 
