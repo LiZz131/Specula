@@ -39,6 +39,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `specular run` and the phase commands now stop with an error when two targets have the same name, including names that differ only in letter case. Before, both targets wrote to the same output folder and the run still passed.
 - `specular run`, `specular batch` and the phase commands now stop with an error when a target name is not a single folder name, such as `../name` or `/tmp/name`. Before, Specular wrote that target's outputs outside its run folder.
 - After `--legacy-confirm` replaces an earlier parallel confirmation, a repair round that starts afterwards now keeps the newer results. Before, it took each finding's older verdict instead, and could fail because a repair request no longer matched it.
+- Trace validation no longer leaves TLC state files in `/tmp/tlc_validation`. It now puts them in `TLC_STATE_DIR` or `TMPDIR` and deletes them when TLC ends. Before, `run_trace_validation` ignored both variables, and `run_trace_validation_parallel` ignored `TLC_STATE_DIR`.
 
 ## [1.7.1] - 2026-12-19
 
