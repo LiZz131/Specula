@@ -1,4 +1,4 @@
-"""Install a private TLC workspace and assess the evidence of a third turn."""
+"""Install a private TLC workspace and assess the evidence of the TLC review."""
 
 import hashlib
 import json
@@ -13,27 +13,11 @@ HERE = Path(__file__).resolve().parent
 WATCH = HERE / "watch"
 
 
-def verdict(text):
-    words = text.strip().lstrip("#* `\t").split(maxsplit=1)
-    return words[0].strip("*`:") if words else ""
-
-
-def upstream_gap(run, state):
-    for role in ("model", "properties"):
-        token = verdict((run / f"{role}.md").read_text())
-        if token in {"NEEDS_FULL_REMODEL", "NEEDS_MODEL_REVIEW"}:
-            return f"{role} reported {token}"
-    if state.get("pending_repairs") or "failed" in state["checks"].values():
-        return "Upstream review is outstanding"
-    return None
-
-
 def install(work, jar):
     if not jar or not Path(jar).is_file():
-        raise ValueError("Round 3 needs TLA2TOOLS pointing to the tested tla2tools.jar")
+        raise ValueError("The TLC review needs TLA2TOOLS pointing to the tested tla2tools.jar")
     tools = work / "tools"
     tools.mkdir()
-    (work / "work").mkdir()
     (work / ".runs").mkdir()
     for name in ("tlc", "observer.py", "history.py", "TOOLS.md"):
         shutil.copy2(WATCH / name, work / name)
@@ -69,12 +53,18 @@ def install(work, jar):
             stderr=subprocess.STDOUT,
             check=True,
         )
-    spec = work / "spec"
-    configs = sorted(spec.glob("Update*.cfg")) or sorted(spec.glob("*.cfg"))
-    inventory = {}
+    inventory(work)
+    return hashlib.sha256(target.read_bytes()).hexdigest()
+
+
+def inventory(work):
+    """List what each configuration enables. Repeated at the end, because the review may edit the suite."""
+    tools = work / "tools"
+    configs = sorted((work / "spec").glob("*.cfg"))
+    found = {}
     if configs:
         # Use the same TLC parser as the run. Keep PROPERTY outside the state monitor.
-        cp = os.pathsep.join([str(classes), str(target)])
+        cp = os.pathsep.join([str(tools / "classes"), str(tools / "tla2tools.jar")])
         proc = subprocess.run(
             ["java", f"-Djava.io.tmpdir={tools}", "-cp", cp, "ConfigList"],
             input="".join(str(p.resolve()) + "\n" for p in configs),
@@ -85,14 +75,13 @@ def install(work, jar):
         for line in proc.stdout.splitlines():
             if line.startswith("CFG\t"):
                 _, path, invs, props = line.split("\t")
-                inventory[Path(path).name] = {
+                found[Path(path).name] = {
                     "invariants": list(filter(None, invs.split(","))),
                     "properties": list(filter(None, props.split(","))),
                 }
         for path in configs:
-            inventory.setdefault(path.name, {"error": "TLC configuration was not parsed"})
-    (work / "obligations.json").write_text(json.dumps(inventory, indent=2) + "\n")
-    return hashlib.sha256(target.read_bytes()).hexdigest()
+            found.setdefault(path.name, {"error": "TLC configuration was not parsed"})
+    (work / "obligations.json").write_text(json.dumps(found, indent=2) + "\n")
 
 
 def finalize(work, text):
@@ -101,12 +90,12 @@ def finalize(work, text):
     report(logs, summary)
     calls = summary["calls"]
     groups = summary["groups"]
-    inventory = json.loads((work / "obligations.json").read_text())
+    supplied = json.loads((work / "obligations.json").read_text())
     required = {
-        name for entry in inventory.values() for role in ("invariants", "properties") for name in entry.get(role, [])
+        name for entry in supplied.values() for role in ("invariants", "properties") for name in entry.get(role, [])
     }
     review = []
-    if any(entry.get("error") for entry in inventory.values()):
+    if any(entry.get("error") for entry in supplied.values()):
         review.append("Unparsed supplied configuration")
     if (text.strip().splitlines() or [""])[0].strip("#* `\t") != "CHECKED":
         review.append("Reviewer did not report CHECKED")

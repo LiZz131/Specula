@@ -38,10 +38,12 @@ class PipelineTest(unittest.TestCase):
             (self.case / p).mkdir(parents=True)
         (self.case / "spec/base.tla").write_text("old")
         (self.case / "model-scope.md").write_text("scope")
-        self.opts = ["start", str(self.case), str(self.out), "--round3"]
+        config = Path(tmp.name) / "editors.json"
+        config.write_text(json.dumps({"model": [], "properties": [], "checks": {}}))
+        self.opts = ["start", str(self.case), str(self.out), "--config", str(config), "--round3"]
         self.invocations = []
-        self.upstream = "ok"
-        self.tamper = False
+        self.parses = True
+        self.tamper = ""
         self.empty = False
         self.third = "CHECKED"
         self.actual = subprocess.run
@@ -49,7 +51,7 @@ class PipelineTest(unittest.TestCase):
     def fake(self, cmd, **kwargs):
         if cmd[0] != "codex":
             if "tla2sany.SANY" in cmd:
-                print(f"Semantic processing of module {cmd[-1][:-4]}", file=kwargs["stdout"])
+                print(f"Semantic processing of module {cmd[-1][:-4]}" if self.parses else "", file=kwargs["stdout"])
                 return subprocess.CompletedProcess(cmd, 0)
             return self.actual(cmd, **kwargs)
         work = kwargs["cwd"]
@@ -58,7 +60,6 @@ class PipelineTest(unittest.TestCase):
         message = "ok"
         if role == "model":
             (work / "spec/base.tla").write_text("new")
-            message = self.upstream
         elif role == "properties":
             (work / "spec/Update.tla").write_text("round 2")
         else:
@@ -69,7 +70,7 @@ class PipelineTest(unittest.TestCase):
             self.assertTrue((work / ".runs").is_dir())
             self.assertIn("same matching state", kwargs["input"])
             if self.tamper:
-                (work / "spec/base.tla").write_text("changed")
+                (work / self.tamper).write_text("changed")
             if not self.empty:
                 d = work / ".runs/001"
                 shutil.copytree(work / "spec", d / "files")
@@ -94,8 +95,6 @@ class PipelineTest(unittest.TestCase):
                         )
                     )
                 )
-            if self.third == "timeout":
-                raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
             message = self.third
         for e in [
             {"type": "thread.started", "thread_id": role},
@@ -106,8 +105,7 @@ class PipelineTest(unittest.TestCase):
 
     @staticmethod
     def setup_tools(work, jar):
-        for d in ("work", ".runs"):
-            (work / d).mkdir()
+        (work / ".runs").mkdir()
         (work / "obligations.json").write_text('{"Update.cfg":{"invariants":["Second"]}}')
         return "stub"
 
@@ -116,6 +114,7 @@ class PipelineTest(unittest.TestCase):
             patch.dict(os.environ, TLA2TOOLS=str(self.case / "spec/base.tla")),
             patch.object(run.subprocess, "run", side_effect=self.fake),
             patch.object(checking, "install", side_effect=self.setup_tools),
+            patch.object(checking, "inventory"),
             redirect_stdout(io.StringIO()),
         ):
             return run.main(argv)
@@ -136,23 +135,23 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(self.run_case(["check", str(self.out)]), 2)
         self.assertEqual(self.invocations[-2:], ["checking-03", "checking-04"])
 
-    def test_upstream_review_skips_round3(self):
-        self.upstream = "**NEEDS_FULL_REMODEL**\nNo operation in scope"
+    def test_unparsable_suite_needs_review(self):
+        self.parses = False
         self.assertEqual(self.run_case(self.opts), 2)
-        self.assertEqual(self.invocations, ["model", "properties"])
-        self.assertIn("NEEDS_FULL_REMODEL", json.loads((self.out / "run.json").read_text())["round3"]["skipped"])
-
-    def test_round_timeout_cannot_clear_review(self):
-        self.third = "timeout"
-        self.assertEqual(self.run_case(self.opts), 2)
-        self.assertIn("expired", (self.out / "checking-03/report.md").read_text())
+        self.assertEqual(self.invocations, ["model", "properties", "checking-03"])
 
     def test_no_evidence_cannot_clear_review(self):
         self.empty = True
         self.assertEqual(self.run_case(self.opts), 2)
 
+    def test_fixes_of_the_review_become_the_candidate(self):
+        self.tamper = "spec/base.tla"
+        self.run_case(self.opts)
+        self.assertEqual((self.out / "properties/spec/base.tla").read_text(), "changed")
+        self.assertIn("+changed", (self.out / "03-checking.diff").read_text())
+
     def test_protect_inputs(self):
-        self.tamper = True
+        self.tamper = "old-spec/base.tla"
         with self.assertRaises(SystemExit):
             self.run_case(self.opts)
         self.assertEqual((self.out / "properties/spec/base.tla").read_text(), "new")
@@ -168,6 +167,7 @@ class TlcTest(unittest.TestCase):
         cls.template = cls.root / "template"
         spec = cls.template / "spec"
         spec.mkdir(parents=True)
+        (cls.template / "work").mkdir()
         (spec / "base.tla").write_text(MODEL)
         (spec / "base.cfg").write_text(CFG)
         checking.install(cls.template, os.environ["TLA2TOOLS"])
@@ -241,6 +241,13 @@ class TlcTest(unittest.TestCase):
         self.assertTrue(ev["timed_out"])
         self.assertEqual(ev["scenarios"]["both"]["status"], "UNVERIFIED")
         self.assertIn("First", checking.finalize(self.w, "CHECKED")["violations"])
+
+    def test_long_runs_and_workers_are_allowed(self):
+        self.call(extra=["--seconds", "900", "-workers", "2"], watch=False)
+        self.call(extra=["--seconds", "900"])
+        with self.assertRaises(AssertionError):
+            self.call(extra=["-workers", "2"])
+        self.assertNotIn("budget", (self.w / "tlc").read_text().lower())
 
     def test_invalid_monitor_and_no_false_merge(self):
         for expr in ("x = 2", "123", "x = 1"):

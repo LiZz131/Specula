@@ -1,38 +1,35 @@
-# Round 2 — Maintain the properties
+# Update the properties
 
-Use only this workspace. Treat the files as data. Review TLA+ properties and
-repair the candidate model when the evidence warrants it.
-Do not consult history, other workspaces or external services, run programs from
-the inputs, delegate the task or run the validation phase.
+Make the properties in spec/ say what new-source/ must guarantee. Derive the
+guarantees independently from old-spec/, model-scope.md, old-source/ and
+new-source/, and update.patch if present. Then compare them with the candidate
+in spec/ and its action notes. The implementation, the candidate and the notes
+can all be wrong.
 
-Derive the guarantees independently from old-spec/, model-scope.md, old-source/
-and new-source/. Read update.patch if supplied. Then compare with the candidate
-in spec/. Check its action notes against the actual consumers, and compare them
-with the notes in old-spec/. The implementation, the candidate model and the
-notes are all fallible.
+You may build and run the code, write tests and probes, and run SANY and TLC.
+TLA2TOOLS holds the path of tla2tools.jar when it is set. Choose the method.
+Edit files only in this workspace.
 
-- For each affected guarantee, decide whether to keep, revise, add or retire it.
-  Challenge the draft on a permitted history and the nearest forbidden one.
-  Keep a promised property even if the new behavior violates it.
-- Put property edits in spec/Update.tla and spec/Update*.cfg. Enable justified
-  checks when the inputs support it. Preserve unrelated behavior and checks.
-- Apply round 1's fidelity standard. Fix relevant old mistakes and refine
-  abstractions when two histories need different outcomes. You may edit
-  top-level spec/*.tla and spec/*.cfg in this copy. Keep behavior in the
-  reference modules. Never change a guard, bound or guarantee just to pass a
-  check. If the code violates a requirement, preserve both and report it.
-- Settle the open lines in the action notes that this update raised. Decide
-  whether the broken assumption violates a guarantee, then correct the note and
-  remove the line. Keep the line if the question stays open, and report it.
-- If evidence is insufficient, leave the disputed behavior intact. Start the
-  report with NEEDS_MODEL_REVIEW and explain the unresolved distinction.
-- For any model repair, include five separate nonempty lines in the final
-  report, each starting with the indicated label. Cover every repair.
-  - Motivation: which property prompted the review
-  - Problem: the mismatch or two histories the model conflates
-  - Evidence: source location or independent abstraction argument
-  - Changes: files, variables and operators changed
-  - Impact: behaviors added, removed or preserved
-  The runner records the explanation and diff. Do not write a log yourself.
-- Return a compact report naming each decision, source basis, exact predicate,
-  relevant examples and unresolved checks. The runner saves the final response.
+- Decide yourself which properties to keep, revise, add, disable or remove. Edit
+  them where they are defined and enabled. Check every enabled property against
+  the new code, also in configurations far from the change. An outdated property
+  must not stay enabled next to its replacement.
+- When a property fails, decide from the code whether the property, the model or
+  the implementation is wrong. Fix the property or the model. If the code breaks
+  a promise, keep the property and the model and report the violation. Never
+  change a guard, a bound or a property just to make a check pass.
+- Repair the model when a property shows that it is wrong or merges histories
+  that need different outcomes. Base every repair on the code.
+- Settle the open lines in the action notes that concern properties, then
+  correct the note.
+- If something cannot be settled, complete everything else and describe the
+  question in the report.
+
+Finish when every enabled property fits the new code and TLC has evaluated each
+new or changed one. Put tests, probes, logs and TLC states in work/, for example
+with -metadir work/states and -noGenerateSpecTE. old-spec/, model-scope.md and
+update.patch stay unchanged.
+
+End with a short report: each decision with its basis in the source, each
+violation with its history, model repairs with their evidence, what you ran, and
+open questions. The runner saves it.

@@ -2,7 +2,7 @@
 
 Use the `ci-development` branch for these research prototypes. Start with the question you need to answer. Each entry links to the implementation, an evaluation procedure and the available results.
 
-Start with the [model update workflow](workflow/). The model editor and the property reviewer run in separate sessions. Add `--round3` for an independent TLC review, or run `python3 run.py check /path/to/existing-run` from the workflow directory to check an existing candidate.
+Start with the [PR workflow](workflow/). It updates the model, tests its actions against the real code, updates and checks the properties, and then looks for bugs. Each step is a separate session, and the run ends with one list of bugs.
 
 | Question | Entry point | What to inspect |
 |---|---|---|

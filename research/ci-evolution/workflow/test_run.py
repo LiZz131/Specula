@@ -1,4 +1,4 @@
-"""Offline checks for the two-session protocol."""
+"""Offline checks for the workflow runner."""
 
 import io
 import json
@@ -12,12 +12,6 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import run
-
-REPAIR = """Motivation: Count grants for the current attempt
-Problem: Equal counts can include stale votes
-Evidence: vote.rs, accept_reply compares the attempt ID
-Changes: Track the attempt in base.tla and MC.tla
-Impact: Distinguishes stale grants without disabling their arrival"""
 
 
 class WorkflowTest(unittest.TestCase):
@@ -35,11 +29,18 @@ class WorkflowTest(unittest.TestCase):
         (self.case / "spec/base.tla").write_text("old")
         (self.case / "model-scope.md").write_text("scope")
         (self.case / "answer.md").write_text("held out")
-        self.start = ["start", str(self.case), str(self.out)]
+        skills = json.loads((run.HERE / "separate-properties.json").read_text())
+        names = {r: [str((run.HERE / x).resolve()) for x in skills[r]] for r in ("model", "actions", "properties")}
+        self.config = self.root / "without-tlc.json"
+        self.config.write_text(json.dumps({**names, "checks": {}}))
+        self.editors = self.root / "editors.json"
+        self.editors.write_text(json.dumps({"model": names["model"], "properties": names["properties"], "checks": {}}))
+        self.start = ["start", str(self.case), str(self.out), "--config", str(self.editors)]
         self.calls = []
         self.report = "ready"
         self.revision = None
         self.session = None
+        self.tested = "updated"
         self.real_run = subprocess.run
         env = patch.dict(os.environ, TLA2TOOLS="")
         env.start()
@@ -58,10 +59,15 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual((work / "old-spec/base.tla").read_text(), "old")
         if role == "model":
             (work / "spec/base.tla").write_text("updated")
+        elif role.startswith("actions-"):
+            self.assertFalse((work / "model.md").exists())
+            self.assertEqual((work / "spec/base.tla").read_text(), "updated")
+            (work / "new-source/probe_test.go").write_text("probe")
+            (work / "spec/base.tla").write_text("tested")
         else:
             self.assertFalse((work / "model.md").exists())
             if "resume" not in cmd:
-                self.assertEqual((work / "spec/base.tla").read_text(), "updated")
+                self.assertEqual((work / "spec/base.tla").read_text(), self.tested)
             (work / "spec/Update.tla").write_text("predicate")
             if self.revision:
                 (work / "spec/base.tla").write_text(self.revision)
@@ -74,6 +80,16 @@ class WorkflowTest(unittest.TestCase):
         for event in events:
             print(json.dumps(event), file=kwargs["stdout"])
 
+    def test_action_testing_hands_on_the_repaired_model(self):
+        self.tested = "tested"
+        self.assertEqual(run.main([*self.start, "--config", str(self.config)]), 0)
+        self.assertEqual([role for role, _ in self.calls], ["model", "actions-02", "properties"])
+        self.assertIn("spec-code-faithfulness", (self.out / "actions.prompt.md").read_text())
+        self.assertIn("+tested", (self.out / "02-actions.diff").read_text())
+        self.assertEqual((self.out / "model/spec/base.tla").read_text(), "updated")
+        self.assertEqual((self.out / "properties/spec/base.tla").read_text(), "tested")
+        self.assertFalse((self.out / "properties/new-source/probe_test.go").exists())
+
     def test_handoff_and_repair(self):
         self.assertEqual(run.main(self.start), 0)
         self.assertEqual([role for role, _ in self.calls], ["model", "properties"])
@@ -81,7 +97,7 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn("tla-update-scope", (self.out / "model.prompt.md").read_text())
         self.assertIn("name: action-notes", (self.out / "model.prompt.md").read_text())
         self.assertIn("name: property-update", (self.out / "properties.prompt.md").read_text())
-        self.assertFalse((self.out / "model-repairs.md").exists())
+        self.assertIn("+updated", (self.out / "01-model.diff").read_text())
         self.assertEqual(run.main(["repair", str(self.out), "properties", "check timing"]), 0)
         self.assertEqual(run.main(["repair", str(self.out), "model", "refine state"]), 0)
         self.assertEqual([cmd[-2] for _, cmd in self.calls[2:]], ["properties-id", "model-id", "properties-id"])
@@ -99,8 +115,7 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual((self.out / "checks-02/probe.log").read_text().strip(), str(self.out / "properties/spec"))
         self.assertEqual(json.loads((self.out / "run.json").read_text())["checks"], {"probe": "failed"})
 
-    def test_property_repair_is_local_and_recorded_per_turn(self):
-        self.report = REPAIR
+    def test_property_step_may_change_any_module(self):
         self.revision = "refined"
         self.assertEqual(run.main(self.start), 0)
         self.assertEqual((self.out / "model/spec/base.tla").read_text(), "updated")
@@ -113,36 +128,93 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(run.main(["repair", str(self.out), "properties", "check recovery"]), 0)
         self.assertEqual((self.out / "02-properties.diff").read_text(), first)
         self.assertIn("-refined", (self.out / "03-properties.diff").read_text())
-        record = (self.out / "model-repairs.md").read_text()
-        self.assertIn(REPAIR, record)
-        self.assertIn("02-properties.diff", record)
-        self.assertIn("03-properties.diff", record)
 
-    def test_settling_a_note_is_not_a_model_repair(self):
-        self.revision = "\\* assumption: settled\nupdated"
-        original = self.invoke
+    def test_builds_and_tlc_states_stay_in_their_step(self):
+        def busy(cmd, **kwargs):
+            self.invoke(cmd, **kwargs)
+            work = kwargs["cwd"]
+            (work / "new-source/target").mkdir()
+            (work / "new-source/target/link").symlink_to("..")
+            (work / "spec/states").mkdir()
+            (work / "spec/base_TTrace_1.tla").write_text("trace")
+            (work / "notes.txt").write_text("scratch")
 
-        def notes_only(cmd, **kwargs):
-            original(cmd, **kwargs)
-            if kwargs["cwd"].name == "properties":
-                (kwargs["cwd"] / "spec/MC.tla").unlink()
+        self.tested = "tested"
+        with patch.object(run.subprocess, "run", side_effect=busy):
+            self.assertEqual(run.main([*self.start, "--config", str(self.config)]), 0)
+        self.assertNotIn("TTrace", (self.out / "02-actions.diff").read_text())
+        self.assertNotIn("TTrace", (self.out / "03-properties.diff").read_text())
 
-        with patch.object(run.subprocess, "run", side_effect=notes_only):
-            self.assertEqual(run.main(self.start), 0)
-        self.assertIn("+\\* assumption: settled", (self.out / "02-properties.diff").read_text())
-        self.assertFalse((self.out / "model-repairs.md").exists())
+    def test_prompts_let_every_step_run_the_code_and_tlc(self):
+        for role in ("model", "actions", "properties", "update", "bugs"):
+            text = " ".join((run.HERE / f"{role}.md").read_text().split())
+            self.assertIn("You may build and run the code", text)
+            self.assertIn("SANY and TLC", text)
 
-    def test_missing_evidence_requires_review_until_supplied(self):
-        self.revision = "refined"
-        self.report = REPAIR.replace("Evidence:", "Unverified:")
-        self.assertEqual(run.main(self.start), 2)
-        self.assertIn("Missing fields — Evidence", (self.out / "model-repairs.md").read_text())
-        self.assertIn("+refined", (self.out / "02-properties.diff").read_text())
-        self.revision = None
-        self.assertEqual(run.main(["repair", str(self.out), "properties", "review"]), 2)
-        self.report = REPAIR
-        self.assertEqual(run.main(["repair", str(self.out), "properties", "provide evidence"]), 0)
-        self.assertEqual(json.loads((self.out / "run.json").read_text())["pending_repairs"], [])
+    def test_no_bans_that_only_an_experiment_needs(self):
+        self.assertEqual(run.main(self.start), 0)
+        self.assertTrue(all("--disable" not in cmd for _, cmd in self.calls))
+        for role in (
+            "model",
+            "actions",
+            "properties",
+            "checking",
+            "update",
+            "review",
+            "properties-and-checking",
+            "bugs",
+        ):
+            self.assertNotRegex(
+                (run.HERE / f"{role}.md").read_text(), "(?i)consult history|later\\s+versions|other agents|external"
+            )
+
+    def run_all(self, config, *extra):
+        jar = self.root / "tla2tools.jar"
+        jar.write_text("")
+        with (
+            patch.dict(os.environ, TLA2TOOLS=str(jar)),
+            patch.object(run.checking, "install", return_value="stub"),
+            patch.object(run.checking, "inventory"),
+            patch.object(run.checking, "finalize", return_value={"review": []}),
+            patch.object(run, "validate"),
+        ):
+            return run.main([*(extra or self.start[:3]), *(["--config", str(run.HERE / config)] if config else [])])
+
+    def test_default_hunts_bugs_last_and_collects_all_reports(self):
+        self.tested = "tested"
+        self.report = "NO BUGS"
+        self.assertEqual(self.run_all("default.json"), 0)
+        self.assertEqual([role for role, _ in self.calls], ["model", "actions-02", "checking-03", "bugs-04"])
+        known = (self.out / "bugs-04/known.md").read_text()
+        self.assertEqual([x for x in known.splitlines() if x[:1] == "#"], ["# model", "# actions", "# checking"])
+        self.assertIn("The list", (self.out / "bugs.prompt.md").read_text())
+        merged = (self.out / "checking.prompt.md").read_text()
+        self.assertIn("Update the properties and check the model", merged)
+        self.assertIn("name: property-update", merged)
+        self.report = "BUGS\n\n1. A retry applies an entry twice."
+        self.assertEqual(self.run_all(None, "check", str(self.out)), 2)
+        self.assertEqual([role for role, _ in self.calls][4:], ["checking-05", "bugs-06"])
+        self.assertEqual((self.out / "bugs.md").read_text().strip(), self.report)
+        self.assertNotIn("# bugs", (self.out / "bugs-06/known.md").read_text())
+
+    def test_other_configs(self):
+        self.tested = "tested"
+        for name, steps in (
+            ("three-steps.json", ["model", "actions-02", "checking-03"]),
+            ("separate-properties.json", ["model", "actions-02", "properties", "checking-04"]),
+        ):
+            self.calls, self.out = [], self.root / name
+            self.assertEqual(self.run_all(name, "start", str(self.case), str(self.out)), 0)
+            self.assertEqual([role for role, _ in self.calls], steps)
+        prompt = (self.root / "three-steps.json/model.prompt.md").read_text()
+        self.assertIn("Update the model and its properties", prompt)
+        self.assertIn("Question them with fresh eyes", (self.root / "three-steps.json/checking.prompt.md").read_text())
+
+    def test_tlc_review_needs_the_jar(self):
+        with patch("sys.stderr", io.StringIO()) as err, self.assertRaises(SystemExit):
+            run.main(self.start[:3])
+        self.assertIn("TLA2TOOLS", err.getvalue())
+        self.assertFalse(self.out.exists())
 
     def test_reject_scope_edit(self):
         def bad(cmd, **kwargs):
@@ -152,7 +224,7 @@ class WorkflowTest(unittest.TestCase):
 
         with (
             patch.object(run.subprocess, "run", side_effect=bad),
-            self.assertRaisesRegex(SystemExit, "outside its role"),
+            self.assertRaisesRegex(SystemExit, "changed its inputs"),
         ):
             run.main(self.start)
         self.assertEqual(json.loads((self.out / "run.json").read_text())["status"], "failed")
@@ -161,11 +233,6 @@ class WorkflowTest(unittest.TestCase):
         self.session = "same"
         with self.assertRaisesRegex(SystemExit, "Unexpected session"):
             run.main(self.start)
-
-    def test_request_review_without_autonomous_retries(self):
-        self.report = "NEEDS_MODEL_REVIEW\nMissing distinction"
-        self.assertEqual(run.main(self.start), 2)
-        self.assertEqual(len(self.calls), 2)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
 #!/usr/bin/env -S python3 -B
-"""Single-worker CLI used in the independent PR check workspace."""
+"""TLC launcher used in the independent PR check workspace."""
 
 import fcntl
 import json
@@ -20,7 +20,6 @@ from observer import analyze, config, vmflags, wrapper
 ROOT = Path(__file__).resolve().parent
 LOGS = ROOT / ".runs"
 TOOLS = ROOT / "tools"
-BUDGET = 180.0
 LIMIT = 30.0
 VIOLATION = re.compile(rb"Error: (?:Invariant|Action property|Property|Temporal property) ([\w]+) (?:is|was) violated")
 NAME = re.compile("[a-zA-Z][a-zA-Z_0-9]*")
@@ -69,7 +68,7 @@ def option(args, name, default):
     return value
 
 
-def prepare(args, d, rows):
+def prepare(args, d, rows, observe):
     """Run only the captured inputs. A watch adds a state observer to a copy."""
     if not args:
         raise ValueError("Missing TLC module")
@@ -98,11 +97,14 @@ def prepare(args, d, rows):
     elif "-deadlock" not in args:
         args.append("-deadlock")
     workers = option(args, "-workers", "1")
-    if workers != "1" or "-metadir" in args or "-workers" in args:
-        raise ValueError("Use one worker and the launcher's state directory")
+    if not workers.isdigit() or int(workers) < 1 or "-metadir" in args or "-workers" in args:
+        raise ValueError("Use a number of workers and the launcher's state directory")
+    if observe and workers != "1":
+        raise ValueError("Runs with --watch or --audit need one worker")
     if "-simulate" in args and "-seed" not in args:
         args.extend(["-seed", "23"])
     args.extend(["-config", config_name, module + ".tla"])
+    return int(workers)
 
 
 def execute(cmd, d, seconds):
@@ -153,7 +155,7 @@ def execute(cmd, d, seconds):
     )
 
 
-def brief(number, result, ev, remaining):
+def brief(number, result, ev):
     status = (
         "TIMEOUT"
         if result["timeout"]
@@ -163,7 +165,7 @@ def brief(number, result, ev, remaining):
         if result["violations"] or result["rc"] in (12, 13)
         else "FINISHED"
     )
-    lines = [f"TLC {number} {status} {result['seconds']:.2f}s ({remaining:.1f}s left). .runs/{number}/tlc.log"]
+    lines = [f"TLC {number} {status} {result['seconds']:.2f}s. .runs/{number}/tlc.log"]
     if result["violations"]:
         lines.append("Violated " + ", ".join(result["violations"]) + (" (trace.json)" if result["has_trace"] else ""))
     if result["error"]:
@@ -196,9 +198,6 @@ def main(args):
             print(report(LOGS))
             return 0
         calls = [p for p in LOGS.iterdir() if p.name.isdigit()]
-        remaining = BUDGET - sum(read(p / "result.json").get("seconds", 0) for p in calls)
-        if remaining <= 0:
-            raise ValueError("TLC time budget exhausted. Use ./tlc --report")
         d = LOGS / f"{1 + max((int(p.name) for p in calls), default=0):03d}"
         d.mkdir()
         original = args.copy()
@@ -207,17 +206,18 @@ def main(args):
             limit = float(option(args, "--seconds", LIMIT))
             if not math.isfinite(limit) or limit <= 0:
                 raise ValueError("Use a positive call time limit")
-            limit = min(remaining, limit)
             rows = watches(option(args, "--watch", None)) if "--watch" in args else {}
             observe = bool(rows) or "--audit" in args
             if "--audit" in args:
                 args.remove("--audit")
-            prepare(args, d, rows)
-            cmd = ["java", "-XX:ActiveProcessorCount=2", "-XX:+UseParallelGC", "-Xmx2g", f"-Djava.io.tmpdir={d}"]
+            workers = prepare(args, d, rows, observe)
+            cpus = f"-XX:ActiveProcessorCount={max(2, workers)}"
+            cmd = ["java", cpus, "-XX:+UseParallelGC", *os.getenv("TLC_JAVA_OPTS", "").split(), f"-Djava.io.tmpdir={d}"]
             if observe:
                 cmd += vmflags(TOOLS, d, rows)
             cp = os.pathsep.join(str(p) for p in sorted(TOOLS.glob("*.jar")) if p.name != "check-observer.jar")
-            cmd += ["-cp", cp, "tlc2.TLC", "-workers", "1", "-noGenerateSpecTE", "-metadir", str(d / "states")]
+            cmd += ["-cp", cp, "tlc2.TLC", "-workers", str(workers)]
+            cmd += ["-noGenerateSpecTE", "-metadir", str(d / "states")]
             if "-dumpTrace" not in args and "-continue" not in args:
                 cmd += ["-dumpTrace", "json", str(d / "trace.json")]
             save(
@@ -231,7 +231,7 @@ def main(args):
                 ev = analyze(d, rows, result["rc"], result["timeout"])
                 ev["requests"] = rows
                 save(d / "coverage.json", ev)
-            print(brief(d.name, result, ev, max(0, remaining - result["seconds"])))
+            print(brief(d.name, result, ev))
             return 124 if result["timeout"] else (result["rc"] or (2 if ev.get("invalid") else 0))
         except (ValueError, OSError) as exc:
             if not (d / "result.json").exists():
