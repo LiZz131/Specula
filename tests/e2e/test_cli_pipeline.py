@@ -1067,6 +1067,48 @@ echo '{"installed": []}'
         self.assertFalse((run / "footest" / "source").exists())
         self.assertEqual((source / "file.txt").read_text(), "unchanged\n")
 
+    def test_keep_original_rejects_submodules_in_a_dry_run_too(self) -> None:
+        for flags in (["--dry-run"], []):
+            with self.subTest(flags=flags):
+                root = self.specroot()
+                work = self.workdir()
+                source = work / "source"
+                source.mkdir()
+                (source / ".gitmodules").write_text('[submodule "lib"]\n\tpath = lib\n\turl = ../lib\n')
+
+                proc = self.run_cli(
+                    root,
+                    ["run", *flags, "--keep-original", f"--artifact={source}", "footest"],
+                    cwd=work,
+                )
+
+                self.assertEqual(proc.returncode, 1, proc.stdout)
+                self.assertIn(f"ERROR: --keep-original does not support submodules: {source}/.gitmodules", proc.stdout)
+                self.assertNotIn("Traceback", proc.stdout + proc.stderr)
+
+    def test_dry_run_of_a_resumed_run_does_not_need_the_original_source(self) -> None:
+        root = self.specroot()
+        work = self.workdir()
+        source = work / "source"
+        source.mkdir()
+        (source / "file.txt").write_text("unchanged\n")
+        first = self.run_cli(
+            root,
+            ["run", "--run-id=private", "--keep-original", f"--artifact={source}", *ALL_PHASE_SKIPS, "footest"],
+            cwd=work,
+        )
+        self.assertEqual(first.returncode, 0, first.stdout)
+        shutil.rmtree(source)
+
+        for flags in (["--dry-run"], []):
+            with self.subTest(flags=flags):
+                proc = self.run_cli(
+                    root,
+                    ["run", *flags, "--run-id=private", "--fresh-context", *ALL_PHASE_SKIPS, "footest"],
+                    cwd=work,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout)
+
     def test_keep_original_noop_pipeline_creates_private_source_and_empty_diff(self) -> None:
         root = self.specroot()
         work = self.workdir()
