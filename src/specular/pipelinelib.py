@@ -55,6 +55,7 @@ from specular import (
     resumelib,
     rules,
     runtime,
+    specs_export,
 )
 from specular import quota as _quota
 from specular.adapters.utils.resume import SESSION_CHANGED_RC
@@ -108,6 +109,7 @@ from specular.snapshotlib import (
     SOURCE_MAP,
     SnapshotError,
     capture_changes,
+    check_source,
     clean_git_environment,
     load_sources,
     prepare_sources,
@@ -1351,6 +1353,7 @@ class Pipeline:
             # is also how runs from before these features behave.
             **({"rules": True} if rules.enabled() else {}),
             **({"notes": True} if notes.enabled() else {}),
+            **({"specs_dir": specs_export.setting()} if specs_export.setting() else {}),
             # Single-session-only switches (the strict output contract, the
             # delegation guidance) have no effect on phased runs, so only
             # single-session runs record them.
@@ -1391,6 +1394,22 @@ class Pipeline:
                     "keeps the same instructions"
                 )
 
+    def _restore_specs_dir(self, raw: dict[str, Any], *, allow_overrides: bool) -> None:
+        """Keep copying specs to the folder this run was created with, or keep not copying them."""
+        stored, current = raw.get("specs_dir", ""), specs_export.setting()
+        if not isinstance(stored, str):
+            raise resumelib.ResumeError("invalid stored specs folder")
+        if current == stored or (allow_overrides and current):
+            return  # --fresh-context may choose another folder
+        if stored:
+            os.environ[specs_export.SPECS_DIR_ENV] = stored  # inherited by every child process
+        else:
+            os.environ.pop(specs_export.SPECS_DIR_ENV)
+        self.resume_notices.append(
+            f"{specs_export.SPECS_DIR_ENV}: this run was created with {stored or 'no folder'}; "
+            f"keeping that instead of the current {current or 'unset value'}"
+        )
+
     def _restore_orchestration(self, raw: dict[str, Any]) -> None:
         # Runs created before single-session orchestration have no field: phased.
         stored = raw.get("orchestration", "phased")
@@ -1418,6 +1437,7 @@ class Pipeline:
         self.checker = stored_checker
         self._restore_orchestration(raw)
         self._restore_prompt_toggles(raw, allow_overrides=allow_overrides)
+        self._restore_specs_dir(raw, allow_overrides=allow_overrides)
         stored_ci_init = raw.get("ci_init", False)
         if not isinstance(stored_ci_init, bool):
             raise resumelib.ResumeError("invalid stored CI initialization mode")
@@ -2836,10 +2856,20 @@ class Pipeline:
         if set(self._snapshot_sources) != set(names):
             raise SnapshotError("private source targets do not match this invocation")
         validate_snapshot_destinations(self.run_dir, tuple(self._snapshot_sources))
-        if self.dry_run:
-            log("[DRY RUN] would create a full private source copy")
-            return
-        snapshots = prepare_sources(self.run_dir, self._snapshot_sources)
+        try:
+            if self.dry_run:
+                if self._snapshot_paths:
+                    # A resumed run reads only its private copy, so the original may have changed or be gone.
+                    log("[DRY RUN] would reuse the full private source copy")
+                    return
+                for source in self._snapshot_sources.values():
+                    check_source(self.run_dir.resolve(), source.resolve())
+                log("[DRY RUN] would create a full private source copy")
+                return
+            snapshots = prepare_sources(self.run_dir, self._snapshot_sources)
+        except SnapshotError as exc:
+            log(f"ERROR: {exc}")
+            raise SystemExit(1) from None
         self._snapshot_paths = [snapshots[name].source for name in names]
         existing = [path for path in os.environ.get("SPECULAR_SANDBOX_EXTRA_WRITE", "").split(os.pathsep) if path]
         os.environ["SPECULAR_SANDBOX_EXTRA_WRITE"] = os.pathsep.join(

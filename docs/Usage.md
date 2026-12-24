@@ -405,7 +405,9 @@ Open `runs/latest/index.md` to select a target. Its `.specular-output/` director
 
 Bug numbers match across reports for the same target and run. Select a method in **Reproduction** to open the corresponding test when available. The details retain the observed trial counts. “Reproduced” means the method was not recorded. “Newly identified” reflects the prior reports Specular could find. A bug fixed upstream can still affect the tested revision.
 
-Severity says how bad a bug is. Likelihood says how easily a user can hit it. `High` means normal use can hit it. `Medium` needs something more, such as an optional feature or a narrow race. `Low` needs an unusual combination, such as a rare setup, or several events that must also hit a narrow race. Likelihood is a judgment from the evidence, not a measured probability. Only reproduced bugs have one, and incremental CI reports show severity only.
+Severity says how bad a bug is. Likelihood says how easily a user can hit it. `High` means normal use can hit it. `Medium` needs something more, such as an optional feature or a narrow race. `Low` needs an unusual combination, such as a rare setup, or several events that must also hit a narrow race. Likelihood is a judgment from the evidence, not a measured probability. Only reproduced bugs have a likelihood rating.
+
+Incremental CI shows likelihood when available. If CI reuses a previous confirmation, it keeps the recorded likelihood and trigger conditions. An unrated bug stays unrated until it is reassessed. Likelihood does not change the CI verdict.
 
 With `--skip-classification`, Specular produces no new ratings. A change to the confirmation results invalidates previous ratings. See `pipeline-summary.md` in the run directory for stage status.
 
@@ -413,9 +415,47 @@ With `--skip-classification`, Specular produces no new ratings. A change to the 
 
 `--no-isolate` selects the legacy layout, which writes to `.specular-output/` in the current directory, or `<name>/.specular-output/` for several targets. It cannot be combined with `--keep-original`.
 
+### Specs in Your Repository
+
+Set `SPECULAR_SPECS_DIR` to review and commit the specs next to the code. Spec generation and validation, including repairs, then also copy each target's `.tla` and `.cfg` files into its source repository. By default nothing is copied.
+
+```bash
+SPECULAR_SPECS_DIR=.specular/specs specular run mysys --artifact=/path/to/repo
+```
+
+```text
+<artifact>/.specular/specs/<name>/
+├── base.tla
+├── base.cfg
+├── MC.tla
+├── MC.cfg
+├── Trace.tla
+├── Trace.cfg
+└── ...          # Other modules and configs, such as MC_hunt_*.cfg
+```
+
+A relative path starts at the source repository (the `--artifact` directory) and must stay inside it; an absolute path is used as is. Each target gets its own `<name>/` below it. A resumed run keeps the setting it was created with.
+
+Every copy overwrites files with the same name, including specs you wrote or edited yourself, so choose a folder without your own specs and commit changes you want to keep. It does not delete files that Specular no longer generates. Agents in a later run on the same checkout can read the copied specs; delete them first if you want an analysis that starts from the code alone.
+
+Each `.tla` file ends with the Specular version and the commit that was checked out when it was copied; uncommitted changes are not recorded, and the commit is `unknown` without Git. The run directory keeps its own copy, which is the one that later steps read.
+
+With `--keep-original`, which CI runs with `--ci-dir` always use, a relative folder is in the private source copy, so the specs appear in `changes.patch` and your checkout does not change. An absolute folder is written directly, even if it is in your checkout. Incremental CI runs do not write this copy.
+
 ## TLC Resources
 
-TLC can use substantial memory and temporary disk space. The bundled `scripts/tlc/run_model_check.sh` stores states under `TMPDIR` (or `/tmp`); set `TLC_STATE_DIR` to a larger or faster file system when needed.
+TLC can use substantial memory and temporary disk space. During model checking and trace validation, it writes its state files, which can take many GB, to the system temporary directory (usually `/tmp`), and Specular deletes them when TLC ends. To use a larger or faster disk, set `TMPDIR` to an existing directory on it before you start Specular:
+
+```bash
+TMPDIR=/data/tmp specular run ...
+```
+
+| Variable | What it moves |
+|---|---|
+| `TMPDIR` | TLC state files and other temporary files |
+| `TLC_STATE_DIR` | Only TLC state files; it takes precedence over `TMPDIR` |
+
+If an agent runs TLC directly with `java`, neither variable applies, and the state files stay where the agent ran it.
 
 All TLC processes of a run share one memory budget: by default, 80% of the memory available when the first TLC starts. A TLC launch that would exceed the remaining budget is rejected before Java starts. To divide a machine among several runs, set the budget explicitly:
 

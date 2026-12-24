@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Set `SPECULAR_SPECS_DIR=.specular/specs` to also [copy each target's TLA+ specs and configs into its source repository](docs/Usage.md#specs-in-your-repository), with the Specular version and source commit at the end of each `.tla` file. This is off by default.
 - Use `specular run --checker=manyan` to model check with [Manyan](docs/Usage.md#manyan). Specular installs it as a dependency.
 - Use `specular run --checker=apalache-mc` for [bounded symbolic checks with Apalache](docs/Usage.md#apalache).
 - Use `specular run --checker=warpspec` for experimental [WarpSpec](docs/Usage.md#warpspec) model checking and simulation. TLC remains the default.
@@ -35,12 +36,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - With Pi and OpenCode, when a model call fails partway and is retried, Specular no longer takes a verdict from the failed attempt.
 - Specular rates each finding once using its impact. Confirmed bugs and their final ratings now appear together in `confirmed-bugs.md`.
 - `specular batch` now counts a task as failed when it cannot be started, for example when its log file cannot be opened, and exits with 1. Before, the task stayed `running` and the batch exited with 0.
+- `--keep-original --dry-run` now stops with an error when the source cannot be copied, for example because it has submodules. Before, the dry run passed and the real run stopped with a traceback.
 - A step now fails when its agent leaves a file the next step needs empty, such as `modeling-brief.md` or `spec/base.tla`. Before, the step passed and the next step started from an empty file.
 - `specular run` and the phase commands now stop with an error when two targets have the same name, including names that differ only in letter case. Before, both targets wrote to the same output folder and the run still passed.
 - Bug confirmation now tells agents to delete data directories that are clearly no longer needed, left by services their reproduction tests started. Before, large ones could stay on disk.
 - `specular run`, `specular batch` and the phase commands now stop with an error when a target name is not a single folder name, such as `../name` or `/tmp/name`. Before, Specular wrote that target's outputs outside its run folder.
 - When one finding ID extends another with an underscore, such as `MC-1` and `MC-1_2`, each finding now keeps only its own reproduction tests. Before, confirming `MC-1` again could delete the test that proves `MC-1_2`, and a change to `MC-1_2`'s test could throw away `MC-1`'s result.
 - After `--legacy-confirm` replaces an earlier parallel confirmation, a repair round that starts afterwards now keeps the newer results. Before, it took each finding's older verdict instead, and could fail because a repair request no longer matched it.
+- Trace validation no longer leaves TLC state files in `/tmp/tlc_validation`. It now puts them in `TLC_STATE_DIR` or `TMPDIR` and deletes them when TLC ends. Before, `run_trace_validation` ignored both variables, and `run_trace_validation_parallel` ignored `TLC_STATE_DIR`.
+- Stopping a TLC run started with `run_model_check.sh` or `start_background.sh` now kills TLC 5 seconds later if it ignores the stop signal, for example because Java hangs. Before, the wrapper waited on it forever and TLC kept its memory reservation.
+- When TLC does not stop at its time limit, for example because Java hangs, Specular now kills it 5 seconds later. Before, it kept running and held its memory reservation.
 
 ## [1.7.1] - 2026-12-19
 
