@@ -417,7 +417,7 @@ With `--skip-classification`, Specular produces no new ratings. A change to the 
 
 ### Specs in Your Repository
 
-Set `SPECULAR_SPECS_DIR` to review and commit the specs next to the code. Spec generation and validation, including repairs, then also copy each target's `.tla` and `.cfg` files into its source repository. By default nothing is copied.
+Set `SPECULAR_SPECS_DIR` to review and commit the specs next to the code. Specular copies each target's `.tla` and `.cfg` files into its source repository after spec generation, validation, and accepted repairs. By default nothing is copied.
 
 ```bash
 SPECULAR_SPECS_DIR=.specular/specs specular run mysys --artifact=/path/to/repo
@@ -436,7 +436,7 @@ SPECULAR_SPECS_DIR=.specular/specs specular run mysys --artifact=/path/to/repo
 
 A relative path starts at the source repository (the `--artifact` directory) and must stay inside it; an absolute path is used as is. Each target gets its own `<name>/` below it. A resumed run keeps the setting it was created with.
 
-Every copy overwrites files with the same name, including specs you wrote or edited yourself, so choose a folder without your own specs and commit changes you want to keep. It does not delete files that Specular no longer generates. Agents in a later run on the same checkout can read the copied specs; delete them first if you want an analysis that starts from the code alone.
+Every copy overwrites files with the same name, including specs you wrote or edited yourself, so choose a folder without your own specs and commit changes you want to keep. A resumed run copies again only if its specs changed or a copied file is missing. If the destination is inside your `--byom` input folder or contains the supplied model file, Specular warns when the run starts and does not copy the specs. It does not delete files that Specular no longer generates. Agents in a later run on the same checkout can read the copied specs; delete them first if you want an analysis that starts from the code alone.
 
 Each `.tla` file ends with the Specular version and the commit that was checked out when it was copied; uncommitted changes are not recorded, and the commit is `unknown` without Git. The run directory keeps its own copy, which is the one that later steps read.
 
