@@ -29,6 +29,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - Each reproduced bug now has a likelihood (`High`, `Medium` or `Low`) next to its severity, with the conditions it needs. `summary.md` sorts bugs by severity, then likelihood. Severity still depends only on impact.
 
+- Bug confirmation rejects a finding as misuse or an intended failure only when the project's documentation, maintainers or code rule the use out and the system fails visibly, without lost data, a wrong result or a hang.
+
+- `summary.md` now lists each ruled-out finding with its title and the reason.
+
 ### Fixed
 
 - `confirmed-bugs.md` now holds only each agent's final answer. With every agent except Codex, it also showed the agent's work log, such as `running …` and `reading …` lines. The full log is still in the run's `.log` files.
