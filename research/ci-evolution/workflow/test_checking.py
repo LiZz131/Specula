@@ -46,14 +46,13 @@ class PipelineTest(unittest.TestCase):
         self.tamper = ""
         self.empty = False
         self.third = "CHECKED"
-        self.actual = subprocess.run
 
     def fake(self, cmd, **kwargs):
         if cmd[0] != "codex":
             if "tla2sany.SANY" in cmd:
                 print(f"Semantic processing of module {cmd[-1][:-4]}" if self.parses else "", file=kwargs["stdout"])
                 return subprocess.CompletedProcess(cmd, 0)
-            return self.actual(cmd, **kwargs)
+            self.fail(f"Unexpected command: {cmd}")
         work = kwargs["cwd"]
         role = work.name
         self.invocations.append(role)
@@ -111,7 +110,7 @@ class PipelineTest(unittest.TestCase):
 
     def run_case(self, argv):
         with (
-            patch.dict(os.environ, TLA2TOOLS=str(self.case / "spec/base.tla")),
+            patch.dict(os.environ, TLA2TOOLS=str(self.case / "spec/base.tla"), CODEX_HOME=str(self.out.parent)),
             patch.object(run.subprocess, "run", side_effect=self.fake),
             patch.object(checking, "install", side_effect=self.setup_tools),
             patch.object(checking, "inventory"),

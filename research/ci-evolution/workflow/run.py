@@ -10,6 +10,7 @@ import subprocess
 from pathlib import Path
 
 import checking
+import cost
 
 HERE = Path(__file__).resolve().parent
 ROLES = ("model", "properties")
@@ -142,6 +143,7 @@ def edit(run, state, role, feedback="", workspace=None):
     turn = f"{len(state['turns']) + 1:02}-{role}"
     state["turns"].append(turn)
     state["status"] = f"running {turn}"
+    state["cost"] = cost.total(state)
     save(run, state)
     prompt = (run / f"{role}.prompt.md").read_text()
     if prior:
@@ -150,7 +152,8 @@ def edit(run, state, role, feedback="", workspace=None):
     original = snapshot(work)
     if state.get("agent"):
         try:
-            sid, report, log = adapter_turn(run, state, role if workspace is None else turn, turn, work, prompt)
+            with cost.record(run, state, turn, prior):
+                sid, report, log = adapter_turn(run, state, role if workspace is None else turn, turn, work, prompt)
             completed = True
         finally:
             record_changes(run, turn, original, snapshot(work))
@@ -174,7 +177,7 @@ def edit(run, state, role, feedback="", workspace=None):
             command += ["resume", prior]
         log = run / f"{turn}.jsonl"
         try:
-            with log.open("x") as stream:
+            with cost.record(run, state, turn, prior), log.open("x") as stream:
                 subprocess.run(
                     [*command, "-"],
                     input=prompt,
@@ -183,6 +186,10 @@ def edit(run, state, role, feedback="", workspace=None):
                     stdout=stream,
                     check=True,
                 )
+        except subprocess.CalledProcessError as error:
+            if reason := failure(log):
+                raise ValueError(f"{turn} failed: {reason}") from error
+            raise
         finally:
             record_changes(run, turn, original, snapshot(work))
         sid, report, completed = None, "", False
@@ -213,6 +220,14 @@ def edit(run, state, role, feedback="", workspace=None):
     save(run, state)
 
 
+def failure(log):
+    """The reason that Codex gave for a failed turn."""
+    for event in cost.events(log):
+        if event.get("type") == "turn.failed":
+            return (event.get("error") or {}).get("message")
+    return None
+
+
 def adapter_turn(run, state, resume_name, turn, work, prompt):
     """Run one turn through Specular's adapter for the agent. Its files stay in the run directory.
 
@@ -228,9 +243,9 @@ def adapter_turn(run, state, resume_name, turn, work, prompt):
         f"--log={log}",
         f"--resume-state={resume}",
         f"--effort={state['effort']}",
+        # Pass this even when it is empty: without the flag, the adapter reads CLAUDE_MODEL.
+        f"--model={state['model'] or ''}",
     ]
-    if state["model"]:
-        command.append(f"--model={state['model']}")
     if state.get("claude_alias"):
         command.append(f"--claude-alias={state['claude_alias']}")
     # Keep the run lock that Specular CI passes down; its adapters check it.
@@ -350,7 +365,11 @@ def main(argv=None):
     args = parser.parse_args(argv)
     run = args.run.resolve()
     if args.action == "start":
-        if not args.agent and (args.effort or args.claude_alias):
+        if args.agent:
+            # Settle these once, as the adapter would. Later turns, also of check and repair, take them from run.json.
+            args.model = args.model or os.getenv("CLAUDE_MODEL")
+            args.claude_alias = args.claude_alias or os.getenv("CLAUDE_ALIAS") or "claude"
+        elif args.effort or args.claude_alias:
             parser.error("--effort and --claude-alias require --agent")
         try:
             state = prepare(args.case.resolve(), run, args.config.resolve(), args.model, args.round3)
@@ -406,6 +425,7 @@ def main(argv=None):
         raise SystemExit(f"{error} (see {run})") from error
     finally:
         save(run, state)
+        print(cost.describe(cost.total(state)))
     if not state["checks"] and not state.get("round3_enabled"):
         print("No validation checks configured")
     for reason in state.get("round3", {}).get("review", []):

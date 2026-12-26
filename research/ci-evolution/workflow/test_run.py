@@ -25,7 +25,7 @@ class WorkflowTest(unittest.TestCase):
         self.addCleanup(output.__exit__, None, None, None)
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
+        self.root = Path(temp.name).resolve()
         self.case = self.root / "case"
         self.out = self.root / "run"
         for name in ("old-source", "new-source", "spec"):
@@ -46,7 +46,7 @@ class WorkflowTest(unittest.TestCase):
         self.session = None
         self.tested = "updated"
         self.real_run = subprocess.run
-        env = patch.dict(os.environ, TLA2TOOLS="")
+        env = patch.dict(os.environ, TLA2TOOLS="", CODEX_HOME=str(self.root / "codex"), HOME=str(self.root))
         env.start()
         self.addCleanup(env.stop)
         cli = patch.object(run.subprocess, "run", side_effect=self.invoke)
@@ -55,6 +55,7 @@ class WorkflowTest(unittest.TestCase):
 
     def invoke(self, cmd, **kwargs):
         if cmd[0] != "codex":
+            self.assertEqual(cmd[0], sys.executable, "Only a configured check may really run")
             return self.real_run(cmd, **kwargs)
         work = kwargs["cwd"]
         role = work.name
@@ -235,6 +236,16 @@ class WorkflowTest(unittest.TestCase):
         ):
             return run.main([*(extra or self.start[:3]), *(["--config", str(run.HERE / config)] if config else [])])
 
+    def test_empty_skill_lists_do_not_request_origin_counts(self):
+        config = self.root / "no-skills.json"
+        config.write_text(json.dumps({"model": [], "checking": [], "bugs": [], "checks": {}}))
+        with patch.dict(os.environ, TLA2TOOLS=str(self.case / "spec/base.tla")):
+            run.prepare(self.case, self.out, config, None)
+        for role in ("checking", "bugs"):
+            prompt = (self.out / f"{role}.prompt.md").read_text()
+            self.assertNotIn("four origins", prompt)
+            self.assertNotIn("NEWLY_EXPOSED", prompt)
+
     def test_default_hunts_bugs_last_and_collects_all_reports(self):
         self.tested = "tested"
         self.report = "NO BUGS"
@@ -242,11 +253,21 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual([role for role, _ in self.calls], ["model", "actions-02", "checking-03", "bugs-04"])
         known = (self.out / "bugs-04/known.md").read_text()
         self.assertEqual([x for x in known.splitlines() if x[:1] == "#"], ["# model", "# actions", "# checking"])
-        self.assertIn("The list", (self.out / "bugs.prompt.md").read_text())
+        bugs = (self.out / "bugs.prompt.md").read_text()
+        self.assertIn("The list", bugs)
+        self.assertEqual(bugs.count("name: bug-origin"), 1)
+        self.assertIn("counts for all four origins", bugs)
+        self.assertNotIn("preliminary", bugs.lower())
+        for label in ("INTRODUCED", "NEWLY_EXPOSED", "PRE_EXISTING", "UNKNOWN"):
+            self.assertIn(f"`{label}`", bugs)
         merged = (self.out / "checking.prompt.md").read_text()
         self.assertIn("Update the properties and check the model", merged)
         self.assertIn("name: property-update", merged)
-        self.report = "BUGS\n\n1. A retry applies an entry twice."
+        self.assertNotIn("NEWLY_EXPOSED", merged)
+        self.report = (
+            "BUGS\n\nINTRODUCED: 0 | NEWLY_EXPOSED: 0 | PRE_EXISTING: 1 | UNKNOWN: 0\n\n"
+            "1. PRE_EXISTING: A retry applies an entry twice in both revisions."
+        )
         self.assertEqual(self.run_all(None, "check", str(self.out)), 2)
         self.assertEqual([role for role, _ in self.calls][4:], ["checking-05", "bugs-06"])
         self.assertEqual((self.out / "bugs.md").read_text().strip(), self.report)
@@ -261,6 +282,7 @@ class WorkflowTest(unittest.TestCase):
             self.calls, self.out = [], self.root / name
             self.assertEqual(self.run_all(name, "start", str(self.case), str(self.out)), 0)
             self.assertEqual([role for role, _ in self.calls], steps)
+            self.assertNotIn("NEWLY_EXPOSED", (self.out / "checking.prompt.md").read_text(), name)
         prompt = (self.root / "three-steps.json/model.prompt.md").read_text()
         self.assertIn("Update the model and its properties", prompt)
         self.assertIn("Question them with fresh eyes", (self.root / "three-steps.json/checking.prompt.md").read_text())
@@ -292,7 +314,7 @@ class WorkflowTest(unittest.TestCase):
     def adapt(self, cmd, **kwargs):
         """A stand-in for the Claude Code adapter that edits the workspace like the Codex stand-in."""
         if not cmd[0].endswith("/claude-code.sh"):
-            return self.real_run(cmd, **kwargs)
+            return self.invoke(cmd, **kwargs)
         flags = dict(arg[2:].split("=", 1) for arg in cmd[1:])
         self.adapter_calls.append(flags)
         self.invoke(["codex"], cwd=kwargs["cwd"], stdout=io.StringIO())
@@ -322,10 +344,33 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(state["sessions"]["model"], "model-id")
         self.assertEqual(state["agent"], "claude-code")
 
+    def test_adapter_turns_keep_the_llm_and_account_of_the_start(self):
+        work = {"CLAUDE_MODEL": "sonnet", "CLAUDE_ALIAS": "work"}
+        other = {"CLAUDE_MODEL": "haiku", "CLAUDE_ALIAS": "other"}
+        flags = ["--model", "opus", "--claude-alias", "wf"]
+        for variable in work:
+            os.environ.pop(variable, None)
+        for name, extra, first, later, expected in (
+            ("unset", [], work, {}, ("sonnet", "work")),
+            ("changed", [], work, other, ("sonnet", "work")),
+            ("added", [], {}, other, ("", "claude")),
+            ("flags", flags, work, other, ("opus", "wf")),
+        ):
+            with self.subTest(name=name), patch.object(run.subprocess, "run", side_effect=self.adapt):
+                self.adapter_calls, out = [], str(self.root / name)
+                with patch.dict(os.environ, first):
+                    start = ["start", str(self.case), out, *self.start[3:], "--agent", "claude-code", *extra]
+                    self.assertEqual(run.main(start), 0)
+                with patch.dict(os.environ, later):
+                    self.assertEqual(run.main(["repair", out, "model", "refine state"]), 0)
+                    self.assertEqual(self.run_all(None, "check", out), 0)
+                used = [(call.get("model"), call.get("claude-alias")) for call in self.adapter_calls]
+                self.assertEqual(used, [expected] * 5)
+
     def test_adapter_failure_fails_the_run(self):
         def fail(cmd, **kwargs):
             if not cmd[0].endswith("/claude-code.sh"):
-                return self.real_run(cmd, **kwargs)
+                return self.invoke(cmd, **kwargs)
             raise subprocess.CalledProcessError(75, cmd)
 
         with patch.object(run.subprocess, "run", side_effect=fail), self.assertRaises(SystemExit):
@@ -344,8 +389,9 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(json.loads((self.out / "run.json").read_text())["status"], "failed")
 
     def test_codex_runs_without_agent(self):
-        self.assertEqual(run.main(self.start), 0)
-        self.assertTrue(all(cmd[0] == "codex" for _, cmd in self.calls))
+        with patch.dict(os.environ, CLAUDE_MODEL="sonnet", CLAUDE_ALIAS="work"):
+            self.assertEqual(run.main(self.start), 0)
+        self.assertTrue(all(cmd[0] == "codex" and "--model" not in cmd for _, cmd in self.calls))
         self.assertNotIn("agent", json.loads((self.out / "run.json").read_text()))
 
 
