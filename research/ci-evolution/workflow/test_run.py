@@ -55,6 +55,7 @@ class WorkflowTest(unittest.TestCase):
 
     def invoke(self, cmd, **kwargs):
         if cmd[0] != "codex":
+            self.assertEqual(cmd[0], sys.executable, "Only a configured check may really run")
             return self.real_run(cmd, **kwargs)
         work = kwargs["cwd"]
         role = work.name
