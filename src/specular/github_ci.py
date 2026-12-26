@@ -480,7 +480,7 @@ class GitHubCI:
                 continue
         return fallback
 
-    def _configuration_file(self, event: Event, tip: str) -> ci_config.Config:
+    def _trigger_settings(self, event: Event, tip: str) -> ci_config.Config:
         # Read from the target branch, never from the checked-out PR head, so a
         # PR cannot change how its own check is triggered.
         try:
@@ -488,6 +488,18 @@ class GitHubCI:
         except CIError:
             raise CIError(f"no {ci_config.FILE} on {event.branch}") from None
         return ci_config.parse(text)
+
+    def _has_newer_commit(self, branch: str, head: str) -> bool:
+        # Only a descendant counts: a stale ref of a deleted branch, or a
+        # force-push to unrelated history, leaves the event to be checked.
+        tip = self._branch_tip(branch, head)
+        if tip == head:
+            return False
+        try:
+            git(self.source, "merge-base", "--is-ancestor", head, tip)
+        except CIError:
+            return False
+        return True
 
     def _not_run(self, event: Event, reason: str) -> int:
         print(f"Not run: {reason}")
@@ -497,13 +509,13 @@ class GitHubCI:
     def process(self, event: Event, *, force: bool = False, revision: str | None = None) -> int:
         with self.prepared(event):
             current = self.store.current()
-            config = self._configuration_file(event, self._branch_tip(event.branch, current["source_commit"]))
+            trigger = self._trigger_settings(event, self._branch_tip(event.branch, current["source_commit"]))
             if event.kind == "pr":
                 if event.draft:
                     return self._not_run(event, "draft")
                 # The runner fetches the PR branch when the job starts, so an
                 # event that waited behind a newer push sees the newer commit.
-                if event.head_ref and self._branch_tip(event.head_ref, event.target) != event.target:
+                if event.head_ref and self._has_newer_commit(event.head_ref, event.target):
                     return self._not_run(event, "a newer commit is on the PR")
             if event.kind in {"pr", "candidate"}:
                 if event.kind == "pr":
@@ -524,8 +536,8 @@ class GitHubCI:
                             git(self.source, "merge", "--abort")
                         raise
                     target = git(self.source, "rev-parse", "HEAD")
-                    changed = git(self.source, "diff", "--name-only", "-z", base, target).split("\0")
-                    if ci_config.only_ignored(filter(None, changed), config.ignore_paths):
+                    changed = git(self.source, "diff", "--name-only", "--no-renames", "-z", base, target).split("\0")
+                    if ci_config.only_ignored(filter(None, changed), trigger.ignore_paths):
                         return self._not_run(event, "only ignored paths changed")
                 else:
                     target = event.target

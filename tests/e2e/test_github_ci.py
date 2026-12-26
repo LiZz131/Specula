@@ -929,3 +929,26 @@ class GitHubEvents(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("| not run: a newer commit is on the PR |", self.summary(reports))
         self.assertEqual(self.calls(), 0)
+
+    def test_pr_moving_a_file_into_ignored_paths_is_checked(self) -> None:
+        self.write_config("trigger:\n  mode: auto\n  ignore_paths: ['docs/**']\n")
+        self.fixture.git("checkout", "-qb", "feature")
+        (self.source / "docs").mkdir()
+        self.fixture.git("mv", "logic.txt", "docs/logic.txt")
+        self.fixture.commit("Move the logic into docs")
+        self.fixture.git("checkout", "-q", "trunk")
+        result, reports = self.open_pr()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("candidate checked", self.summary(reports))
+        self.assertEqual(self.calls(), 1)
+
+    def test_event_after_a_force_push_to_other_history_is_checked(self) -> None:
+        self.prepare_pr()
+        older = self.fixture.git("rev-parse", "feature")
+        self.fixture.git("checkout", "-q", "feature")
+        self.fixture.git("commit", "-q", "--amend", "-m", "Rewritten PR change")
+        self.fixture.git("checkout", "-q", "trunk")
+        result, reports = self.open_pr(head=older)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("candidate checked", self.summary(reports))
+        self.assertEqual(self.calls(), 1)

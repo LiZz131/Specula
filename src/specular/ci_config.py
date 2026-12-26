@@ -22,7 +22,7 @@ def _error(message: str) -> ValueError:
     return ValueError(f"{FILE}: {message}")
 
 
-def _keys(value: dict[Any, Any], prefix: str, allowed: set[str], required: set[str]) -> None:
+def _check_keys(value: dict[Any, Any], prefix: str, allowed: set[str], required: set[str]) -> None:
     for key in value:
         if key not in allowed:
             raise _error(f"unknown key {prefix}{key}")
@@ -37,11 +37,11 @@ def parse(text: str) -> Config:
         raise _error(f"not valid YAML: {error}") from None
     if not isinstance(data, dict):
         raise _error("must be a mapping")
-    _keys(data, "", {"trigger"}, {"trigger"})
+    _check_keys(data, "", {"trigger"}, {"trigger"})
     trigger = data["trigger"]
     if not isinstance(trigger, dict):
         raise _error("trigger must be a mapping")
-    _keys(trigger, "trigger.", {"mode", "ignore_paths"}, {"mode"})
+    _check_keys(trigger, "trigger.", {"mode", "ignore_paths"}, {"mode"})
     if trigger["mode"] == "manual":
         raise _error("trigger.mode manual is not supported yet")
     if trigger["mode"] != "auto":
