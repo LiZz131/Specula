@@ -233,7 +233,8 @@ def adapter_turn(run, state, resume_name, turn, work, prompt):
         command.append(f"--model={state['model']}")
     if state.get("claude_alias"):
         command.append(f"--claude-alias={state['claude_alias']}")
-    subprocess.run(command, cwd=work, stdin=subprocess.DEVNULL, check=True)
+    # Keep the run lock that Specular CI passes down; its adapters check it.
+    subprocess.run(command, cwd=work, stdin=subprocess.DEVNULL, check=True, close_fds=False)
     answer = run / f"{turn}.last-message.txt"
     report = answer.read_text().strip() if answer.is_file() else ""
     sid = json.loads(resume.read_text()).get("session_id") if resume.is_file() else None
