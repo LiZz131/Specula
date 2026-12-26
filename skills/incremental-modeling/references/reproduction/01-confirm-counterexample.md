@@ -1,12 +1,12 @@
 # Reproduction Entry: Confirm Incremental Findings
 
-This is a thin entry point. Read and follow the installed Specula **bug-confirmation** skill completely for investigation, reproduction, verdicts, evidence, and repair requests. Do not duplicate its escalation ladder or output formats here.
+This is a thin entry point. Read and follow the installed Specular **bug-confirmation** skill completely for investigation, reproduction, verdicts, evidence, and repair requests. Do not duplicate its escalation ladder or output formats here.
 
 ## Preconditions
 
 - Collect code-review Scenarios in the current `modeling-brief.md`, as in one-shot runs. Record actual MC counterexamples in `spec/bug-report.md` and the standard `spec/findings.json` format; use an empty findings list when MC found no violation. A Scenario with no counterexample remains code-review-sourced.
 - Each MC finding names its violated property, saved TLC output/trace, current source revision, reference Actions, and update Scenario. A focused-only violation must also be admitted by full current reference behavior, or have a valid open/discharge argument.
-- Match persistent findings before expensive confirmation. Reuse applicable historical conclusions without repeating reproduction. Preserve the main bug-confirmation workflow's code-review × already-reported pre-filter.
+- Match persistent findings before expensive confirmation. Reuse applicable historical conclusions without repeating reproduction. Preserve the main bug-confirmation workflow's code-review × known pre-filter.
 
 ## Incremental Context
 
@@ -15,7 +15,8 @@ Before delegating, attach only the evidence the main skill needs:
 - the changed source sites and source-reference-Update mappings;
 - the affected and interacting Actions in the counterexample;
 - relevant prior finding/reproduction/repair lineage from the old run;
-- whether the update introduced a new mechanism, moved an old mechanism, removed a mask, or merely made an existing path reachable.
+- whether the update introduced a new mechanism, moved an old mechanism, removed a mask, or merely made an existing path reachable;
+- what users pay under the new revision that the old one did not impose (latency, availability, progress, data), and the old promise in code, tests, comments, or documentation that this breaks.
 
 Confirm and reproduce against the new implementation revision. When the same test and environment are compatible with the old revision, run it as a control to distinguish introduced, newly exposed, and pre-existing behavior. The old-version control strengthens attribution but does not replace reproduction on the new version.
 

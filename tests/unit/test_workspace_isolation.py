@@ -3,10 +3,10 @@
 There is no bash to diff against — these tests ARE the definition of the
 isolation semantics:
 
-  - `SPECULA_RUN_DIR` set  -> every output lands under <run>/<name>/.specula-output
+  - `SPECULAR_RUN_DIR` set  -> every output lands under <run>/<name>/.specular-output
     (uniform batch-style layout; the single-target cd disappears), canonical
     inputs (artifact checkout, .prompt-extra.md) fall back to case-studies/<name>.
-  - `SPECULA_RUN_DIR` unset -> byte-identical legacy behavior ($PWD-derived
+  - `SPECULAR_RUN_DIR` unset -> byte-identical legacy behavior ($PWD-derived
     layout, single/batch fork) — pinned here at function level, with the
     end-to-end chain in tests/e2e.
 
@@ -31,10 +31,10 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-PKG = Path(__file__).resolve().parents[2] / "src" / "specula"
+PKG = Path(__file__).resolve().parents[2] / "src" / "specular"
 
-from specula import phaselib, resumelib
-from specula import pipelinelib as pl
+from specular import phaselib, resumelib
+from specular import pipelinelib as pl
 
 RUN_ID_RE = re.compile(r"^\d{8}-\d{6}-[0-9a-f]{4}$")
 
@@ -44,16 +44,16 @@ class EnvIsolatedCase(unittest.TestCase):
 
     def setUp(self) -> None:
         names = (
-            "SPECULA_RUN_DIR",
+            "SPECULAR_RUN_DIR",
             resumelib.INVOCATION_ENV,
             resumelib.MANUAL_ENV,
             resumelib.FRESH_ENV,
             resumelib.RUN_LOCK_FD_ENV,
-            "SPECULA_TLC_SCOPE",
-            "SPECULA_TLC_MEMORY_LIMIT",
-            "SPECULA_TLC_WORKER_LIMIT",
-            "SPECULA_SOURCE_SNAPSHOT",
-            "SPECULA_SANDBOX_EXTRA_WRITE",
+            "SPECULAR_TLC_SCOPE",
+            "SPECULAR_TLC_MEMORY_LIMIT",
+            "SPECULAR_TLC_WORKER_LIMIT",
+            "SPECULAR_SOURCE_SNAPSHOT",
+            "SPECULAR_SANDBOX_EXTRA_WRITE",
         )
         original = {name: os.environ.get(name) for name in names}
 
@@ -69,7 +69,7 @@ class EnvIsolatedCase(unittest.TestCase):
             os.environ.pop(name, None)
 
     def set_run_dir(self, path: Path) -> None:
-        os.environ["SPECULA_RUN_DIR"] = str(path)
+        os.environ["SPECULAR_RUN_DIR"] = str(path)
 
     def tmp(self) -> Path:
         d = tempfile.TemporaryDirectory()
@@ -77,13 +77,13 @@ class EnvIsolatedCase(unittest.TestCase):
         return Path(d.name)
 
     def patch_root(self, module: Any, root: Path) -> None:
-        old = module.SPECULA_ROOT
+        old = module.SPECULAR_ROOT
 
         def restore() -> None:
-            module.SPECULA_ROOT = old
+            module.SPECULAR_ROOT = old
 
         self.addCleanup(restore)
-        module.SPECULA_ROOT = root
+        module.SPECULAR_ROOT = root
 
 
 class TestRunId(EnvIsolatedCase):
@@ -151,20 +151,20 @@ class TestRunId(EnvIsolatedCase):
 class TestWorkspacePaths(EnvIsolatedCase):
     def test_legacy_single_target(self) -> None:
         ws = phaselib.Workspace(["foo"], cwd=Path("/launch/dir"))
-        self.assertEqual(ws.work_dir("foo"), Path("/launch/dir/.specula-output"))
+        self.assertEqual(ws.work_dir("foo"), Path("/launch/dir/.specular-output"))
 
     def test_legacy_batch(self) -> None:
         ws = phaselib.Workspace(["foo", "bar"], cwd=Path("/launch/dir"))
-        self.assertEqual(ws.work_dir("bar"), Path("/launch/dir/bar/.specula-output"))
+        self.assertEqual(ws.work_dir("bar"), Path("/launch/dir/bar/.specular-output"))
 
     def test_isolated_uniform_layout(self) -> None:
-        """Single and batch no longer fork: always <run>/<name>/.specula-output."""
+        """Single and batch no longer fork: always <run>/<name>/.specular-output."""
         run = self.tmp()
         self.set_run_dir(run)
         for targets in (["foo"], ["foo", "bar"]):
             with self.subTest(targets=targets):
                 ws = phaselib.Workspace(targets, cwd=Path("/launch/dir"))
-                self.assertEqual(ws.work_dir("foo"), run / "foo" / ".specula-output")
+                self.assertEqual(ws.work_dir("foo"), run / "foo" / ".specular-output")
 
     def test_case_dir_is_canonical(self) -> None:
         root = self.tmp()
@@ -181,20 +181,20 @@ class TestPipelineWorkDirMirror(EnvIsolatedCase):
         cwd = str(phaselib._logical_cwd())
         p = pl.Pipeline()
         p.parse_args(["foo|o/r|Go|ref"])
-        self.assertEqual(p.get_work_dir("foo"), f"{cwd}/.specula-output")
+        self.assertEqual(p.get_work_dir("foo"), f"{cwd}/.specular-output")
         p2 = pl.Pipeline()
         p2.parse_args(["foo|o/r|Go|ref", "bar|o/r|Go|ref"])
-        self.assertEqual(p2.get_work_dir("bar"), f"{cwd}/bar/.specula-output")
+        self.assertEqual(p2.get_work_dir("bar"), f"{cwd}/bar/.specular-output")
 
     def test_isolated_uniform_layout(self) -> None:
-        run = self.tmp()
-        self.set_run_dir(run)
         for targets in (["foo|o/r|Go|ref"], ["foo|o/r|Go|ref", "bar|o/r|Go|ref"]):
             with self.subTest(targets=targets):
+                run = self.tmp()
+                self.set_run_dir(run)
                 p = pl.Pipeline()
                 p.parse_args(list(targets))
                 self.assertIsNone(p.resolve_run_dir())
-                self.assertEqual(p.get_work_dir("foo"), f"{run}/foo/.specula-output")
+                self.assertEqual(p.get_work_dir("foo"), f"{run}/foo/.specular-output")
 
 
 class TestFindRepoDir(EnvIsolatedCase):
@@ -222,7 +222,7 @@ class TestFindRepoDir(EnvIsolatedCase):
     def test_snapshot_mode_never_falls_back_to_original(self) -> None:
         run = self.tmp()
         self.set_run_dir(run)
-        os.environ["SPECULA_SOURCE_SNAPSHOT"] = "1"
+        os.environ["SPECULAR_SOURCE_SNAPSHOT"] = "1"
 
         ws = phaselib.Workspace(["foo"], artifact="/original/repo")
 
@@ -267,7 +267,7 @@ class TestPromptExtra(EnvIsolatedCase):
         self.patch_root(phaselib, root)
         (root / "case-studies" / "foo").mkdir(parents=True)
         (root / "case-studies" / "foo" / ".prompt-extra.md").write_text("canonical\n")
-        wd = run / "foo" / ".specula-output"
+        wd = run / "foo" / ".specular-output"
         wd.mkdir(parents=True)
         (wd / ".prompt-extra.md").write_text("run-local\n")
         self.set_run_dir(run)
@@ -302,8 +302,8 @@ class TestPromptExtra(EnvIsolatedCase):
 
 class TestRunMetaAndAttach(EnvIsolatedCase):
     _TUNING_ENV = (
-        "SPECULA_MODEL",
-        "SPECULA_EFFORT",
+        "SPECULAR_MODEL",
+        "SPECULAR_EFFORT",
         "CLAUDE_MODEL",
         "CLAUDE_EFFORT",
         "CODEX_MODEL",
@@ -313,6 +313,12 @@ class TestRunMetaAndAttach(EnvIsolatedCase):
         "OPENCODE_EFFORT",
         "PI_MODEL",
         "PI_EFFORT",
+        "AGY_MODEL",
+        "AGY_EFFORT",
+        "CURSOR_MODEL",
+        "CURSOR_EFFORT",
+        "KIRO_MODEL",
+        "KIRO_EFFORT",
     )
 
     def setUp(self) -> None:
@@ -345,7 +351,7 @@ class TestRunMetaAndAttach(EnvIsolatedCase):
         target: str = "foo",
     ) -> None:
         assert pipeline.run_dir is not None
-        work = pipeline.run_dir / target / ".specula-output"
+        work = pipeline.run_dir / target / ".specular-output"
         resumelib.prepare_turn(
             ("phase", phase, target),
             phase=phase,
@@ -375,13 +381,13 @@ class TestRunMetaAndAttach(EnvIsolatedCase):
         self.assertEqual(meta["agent"], "claude-code")
         self.assertIsNone(meta["model"])
         self.assertEqual(meta["effort"], "max")
-        self.assertEqual(meta["policy_retries"], 20)
+        self.assertEqual(meta["policy_retries"], 40)
         self.assertEqual(meta["transient_resumes"], 20)
         self.assertIsNone(meta["artifact_git_sha"])  # no artifact given
         self.assertIn("created", meta)
         # env exported for the phase subprocesses
-        self.assertEqual(os.environ["SPECULA_RUN_DIR"], str(p.run_dir))
-        self.assertEqual(os.environ["SPECULA_TLC_SCOPE"], str(p.run_dir.resolve()))
+        self.assertEqual(os.environ["SPECULAR_RUN_DIR"], str(p.run_dir))
+        self.assertEqual(os.environ["SPECULAR_TLC_SCOPE"], str(p.run_dir.resolve()))
 
     def test_new_run_writes_resume_configuration(self) -> None:
         root = self.tmp()
@@ -433,7 +439,7 @@ class TestRunMetaAndAttach(EnvIsolatedCase):
         self.assertEqual(resumed.guidance_text, "second\n")
         resumed.stage_guidance(["foo"])
 
-        work = first.run_dir / "foo" / ".specula-output"
+        work = first.run_dir / "foo" / ".specular-output"
         self.assertEqual((work / ".prompt-extra.md").read_text(), "second\n")
         self.assertEqual((work / ".prompt-extra.initial.md").read_text(), "second\n")
 
@@ -516,6 +522,60 @@ class TestRunMetaAndAttach(EnvIsolatedCase):
 
         self.assertEqual(resumed._manual_launch_cwd, launch_cwd.resolve())
 
+    def test_attach_may_change_the_silence_timeout_and_later_attaches_keep_it(self) -> None:
+        root = self.tmp()
+        first = self._pipeline(["--run-id=silence", "--silence-timeout=0", "foo|o/r|Go|ref"], root)
+        self._seed_active_turn(first)
+        assert first.run_dir is not None
+        self.assertEqual(resumelib.load_configuration(first.run_dir)["silence_timeout"], 0)
+
+        restored = pl.Pipeline()
+        self.assertIsNone(restored.parse_args(["--run-id=silence"]))
+        self.assertIsNone(restored.resolve_run_dir())
+        self.assertEqual(restored.silence_timeout, 0)
+
+        changed = pl.Pipeline()
+        self.assertIsNone(changed.parse_args(["--run-id=silence", "--silence-timeout=30"]))
+        self.assertIsNone(changed.resolve_run_dir())
+        self.assertEqual(changed.silence_timeout, 30)
+
+        later = pl.Pipeline()
+        self.assertIsNone(later.parse_args(["--run-id=silence"]))
+        self.assertIsNone(later.resolve_run_dir())
+        self.assertEqual(later.silence_timeout, 30)
+
+    def test_attach_keeps_the_phase_time_limits_or_replaces_all_of_them(self) -> None:
+        root = self.tmp()
+        first = self._pipeline(
+            ["--run-id=limits", "--phase-time-limit=harness=120,validate=600", "foo|o/r|Go|ref"], root
+        )
+        self._seed_active_turn(first)
+
+        def attach(*options: str) -> tuple[int | None, dict[str, int]]:
+            p = pl.Pipeline()
+            self.assertIsNone(p.parse_args(["--run-id=limits", *options]))
+            return p.resolve_run_dir(), p.phase_time_limits
+
+        self.assertEqual(attach(), (None, {"harness": 120, "validate": 600}))
+        self.assertEqual(attach("--phase-time-limit=harness=200"), (None, {"harness": 200}))
+        self.assertEqual(attach(), (None, {"harness": 200}))
+        # A wrong name is refused before --fresh-context drops the unfinished conversation.
+        self.assertEqual(attach("--fresh-context", "--phase-time-limit=main=5")[0], 1)
+        self.assertEqual(attach(), (None, {"harness": 200}))
+        # So it is on a run without a saved configuration to restore.
+        assert first.run_dir is not None
+        resumelib.config_path(first.run_dir).unlink()
+        self.assertEqual(attach("--fresh-context", "--phase-time-limit=main=5")[0], 1)
+
+    def test_attach_through_the_environment_accepts_the_phases_of_the_saved_run(self) -> None:
+        root = self.tmp()
+        first = self._pipeline(["--run-id=ambient", "--orchestration=single-session", "foo|o/r|Go|ref"], root)
+        for value, code in (("main=60", None), ("harness=60", 1)):
+            with self.subTest(value=value), mock.patch.dict(os.environ, {"SPECULAR_RUN_DIR": str(first.run_dir)}):
+                p = pl.Pipeline()
+                self.assertIsNone(p.parse_args([f"--phase-time-limit={value}", "foo|o/r|Go|ref"]))
+                self.assertEqual(p.resolve_run_dir(), code)
+
     def test_fresh_context_restores_omitted_run_config_and_allows_override(self) -> None:
         root = self.tmp()
         first = self._pipeline(
@@ -530,6 +590,10 @@ class TestRunMetaAndAttach(EnvIsolatedCase):
             root,
         )
         self._seed_active_turn(first)
+        assert first.run_dir is not None
+        retained = first.run_dir / "foo/.specular-output/modeling-brief.md"
+        retained.parent.mkdir(parents=True, exist_ok=True)
+        retained.write_text("retained analysis\n")
 
         resumed = pl.Pipeline()
         self.assertIsNone(resumed.parse_args(["--run-id=fresh-config", "--fresh-context", "--model=gpt-new"]))
@@ -541,6 +605,8 @@ class TestRunMetaAndAttach(EnvIsolatedCase):
         self.assertEqual(resumed.effort, "high")
         self.assertEqual(resumed.claude_alias, "work")
         self.assertEqual(resumed.targets, ["foo|o/r|Go|ref"])
+        self.assertEqual(resumelib.load_configuration(resumed.run_dir)["default"]["model"], "gpt-new")
+        self.assertEqual(retained.read_text(), "retained analysis\n")
         self.assertEqual(resumelib.active_entries(resumed.run_dir), [])
         self.assertEqual(os.environ[resumelib.FRESH_ENV], "1")
         self.assertNotIn(resumelib.MANUAL_ENV, os.environ)
@@ -550,7 +616,7 @@ class TestRunMetaAndAttach(EnvIsolatedCase):
         first = self._pipeline(["--run-id=fresh-summary", "foo|o/r|Go|ref"], root)
         self._seed_active_turn(first)
         assert first.run_dir is not None
-        summary = first.run_dir / "foo" / ".specula-output" / "summary.md"
+        summary = first.run_dir / "foo" / ".specular-output" / "summary.md"
         summary.parent.mkdir(parents=True, exist_ok=True)
         summary.write_text("OLD COMPLETE FINDINGS\n")
         real_initialize = resumelib.initialize_run
@@ -640,6 +706,18 @@ class TestRunMetaAndAttach(EnvIsolatedCase):
                 self.assertEqual(resumed.max_parallel, "3")
                 self.assertEqual(resumed.max_turns, "9")
 
+    def test_attach_keeps_reconfirm_all_and_accepts_adding_it(self) -> None:
+        for created_with, attached_with in ((["--reconfirm-all"], []), ([], ["--reconfirm-all"])):
+            with self.subTest(created_with=created_with):
+                root = self.tmp()
+                first = self._pipeline(["--run-id=reconfirm", *created_with, "foo|o/r|Go|ref"], root)
+                self._seed_active_turn(first, phase="bug_confirmation")
+
+                resumed = pl.Pipeline()
+                self.assertIsNone(resumed.parse_args(["--run-id=reconfirm", *attached_with]))
+                self.assertIsNone(resumed.resolve_run_dir())
+                self.assertTrue(resumed.reconfirm_all)
+
     def test_attach_rejects_changed_targets_and_confirmation_mode(self) -> None:
         root = self.tmp()
         first = self._pipeline(["--run-id=shape", "foo|o/r|Go|ref"], root)
@@ -705,7 +783,7 @@ class TestRunMetaAndAttach(EnvIsolatedCase):
         root = self.tmp()
         first = self._pipeline(["--ci-init", "--run-id=post-confirm", "foo|o/r|Go|ref"], root)
         assert first.run_dir is not None
-        work = first.run_dir / "foo/.specula-output"
+        work = first.run_dir / "foo/.specular-output"
         work.mkdir(parents=True)
         (work / "confirmed-bugs.md").write_text("# Complete confirmation\n")
 
@@ -811,7 +889,30 @@ class TestRunMetaAndAttach(EnvIsolatedCase):
             self.assertEqual(contender.resolve_run_dir(acquire_lock=True), 1)
 
         self.assertIn("wait for it to finish or terminate it manually", err.getvalue())
+        assert running.run_dir is not None
+        self.assertIn("Unfinished code_analysis for foo", err.getvalue())
+        self.assertIn(str(running.run_dir / "foo/.specular-output/agent.log"), err.getvalue())
+        self.assertIn(str(running.run_dir / "pipeline.log"), err.getvalue())
         self.assertEqual(resumelib.active_entries(running.run_dir), before)
+
+    def test_lock_conflict_still_reported_without_process_or_checkpoint_details(self) -> None:
+        root = self.tmp()
+        running = self._pipeline(["--run-id=locked", "foo|o/r|Go|ref"], root)
+        running._acquire_run_lock()
+        self.addCleanup(running._release_run_lock)
+        assert running.run_dir is not None
+        (resumelib.active_dir(running.run_dir) / "broken.json").write_text("{")
+        contender = pl.Pipeline()
+        self.assertIsNone(contender.parse_args(["--run-id=locked"]))
+        err = io.StringIO()
+        with (
+            mock.patch.object(resumelib, "_run_lock_holders", side_effect=PermissionError),
+            contextlib.redirect_stderr(err),
+        ):
+            self.assertEqual(contender.resolve_run_dir(acquire_lock=True), 1)
+        self.assertIn("live phase or agent", err.getvalue())
+        self.assertIn(str(running.run_dir / "pipeline.log"), err.getvalue())
+        self.assertNotIn("Lock holder PID", err.getvalue())
 
     def test_live_inherited_run_lock_blocks_attach_after_dispatcher_closes(self) -> None:
         root = self.tmp()
@@ -843,11 +944,16 @@ class TestRunMetaAndAttach(EnvIsolatedCase):
         contender = pl.Pipeline()
         self.assertIsNone(contender.parse_args(["--run-id=orphaned"]))
         err = io.StringIO()
-        with contextlib.redirect_stderr(err):
+        # An unrelated open of run.lock must not be reported as a holder.
+        lock = resumelib.resume_dir(running.run_dir) / "run.lock"
+        with lock.open("rb"), contextlib.redirect_stderr(err):
             self.assertEqual(contender.resolve_run_dir(acquire_lock=True), 1)
 
         self.assertIn("live phase or agent", err.getvalue())
         self.assertIn("terminate it manually", err.getvalue())
+        if sys.platform in ("linux", "darwin"):
+            self.assertIn(f"Lock holder PID {child.pid} (process age ", err.getvalue())
+            self.assertNotIn(f"Lock holder PID {os.getpid()} ", err.getvalue())
         self.assertEqual(resumelib.active_entries(running.run_dir), before)
 
         child.terminate()
@@ -902,9 +1008,9 @@ class TestRunMetaAndAttach(EnvIsolatedCase):
         assert first.run_dir is not None
         private = first.run_dir / "foo" / "source"
         (private / "agent.txt").write_text("keep\n")
-        os.environ.pop("SPECULA_RUN_DIR", None)
-        os.environ.pop("SPECULA_TLC_SCOPE", None)
-        os.environ.pop("SPECULA_SOURCE_SNAPSHOT", None)
+        os.environ.pop("SPECULAR_RUN_DIR", None)
+        os.environ.pop("SPECULAR_TLC_SCOPE", None)
+        os.environ.pop("SPECULAR_SOURCE_SNAPSHOT", None)
 
         resumed = self._pipeline(["--run-id=private", "--fresh-context", "foo|o/r|Go|ref"], root)
         resumed.prepare_source_snapshots(["foo"])
@@ -925,9 +1031,9 @@ class TestRunMetaAndAttach(EnvIsolatedCase):
         self._seed_active_turn(first)
         (original / "source.txt").unlink()
         original.rmdir()
-        os.environ.pop("SPECULA_RUN_DIR", None)
-        os.environ.pop("SPECULA_TLC_SCOPE", None)
-        os.environ.pop("SPECULA_SOURCE_SNAPSHOT", None)
+        os.environ.pop("SPECULAR_RUN_DIR", None)
+        os.environ.pop("SPECULAR_TLC_SCOPE", None)
+        os.environ.pop("SPECULAR_SOURCE_SNAPSHOT", None)
 
         self.patch_root(pl, root)
         resumed = pl.Pipeline()
@@ -941,8 +1047,8 @@ class TestRunMetaAndAttach(EnvIsolatedCase):
 
     def test_meta_records_cli_tuning_over_environment(self) -> None:
         root = self.tmp()
-        os.environ["SPECULA_MODEL"] = "env-model"
-        os.environ["SPECULA_EFFORT"] = "low"
+        os.environ["SPECULAR_MODEL"] = "env-model"
+        os.environ["SPECULAR_EFFORT"] = "low"
         os.environ["CODEX_MODEL"] = "adapter-model"
         os.environ["CODEX_EFFORT"] = "medium"
         p = self._pipeline(
@@ -954,10 +1060,10 @@ class TestRunMetaAndAttach(EnvIsolatedCase):
         self.assertEqual(meta["model"], "gpt-5.5")
         self.assertEqual(meta["effort"], "high")
 
-    def test_meta_records_specula_environment_tuning(self) -> None:
+    def test_meta_records_specular_environment_tuning(self) -> None:
         root = self.tmp()
-        os.environ["SPECULA_MODEL"] = "env-model"
-        os.environ["SPECULA_EFFORT"] = "low"
+        os.environ["SPECULAR_MODEL"] = "env-model"
+        os.environ["SPECULAR_EFFORT"] = "low"
         os.environ["CODEX_MODEL"] = "adapter-model"
         os.environ["CODEX_EFFORT"] = "medium"
         p = self._pipeline(["--agent=codex", "foo|o/r|Go|ref"], root)
@@ -972,8 +1078,8 @@ class TestRunMetaAndAttach(EnvIsolatedCase):
             (
                 "codex",
                 {
-                    "SPECULA_MODEL": "",
-                    "SPECULA_EFFORT": "",
+                    "SPECULAR_MODEL": "",
+                    "SPECULAR_EFFORT": "",
                     "CODEX_MODEL": "gpt-env",
                     "CODEX_EFFORT": "high",
                 },
@@ -983,13 +1089,16 @@ class TestRunMetaAndAttach(EnvIsolatedCase):
             ("copilot-cli", {"COPILOT_MODEL": "copilot-env"}, "copilot-env", None),
             ("opencode", {"OPENCODE_MODEL": "zai/glm-5.2", "OPENCODE_EFFORT": "high"}, "zai/glm-5.2", "high"),
             ("pi", {"PI_MODEL": "openai/gpt-5.5", "PI_EFFORT": "xhigh"}, "openai/gpt-5.5", "xhigh"),
+            ("agy", {"AGY_MODEL": "gemini-4-neon-high", "AGY_EFFORT": "high"}, "gemini-4-neon-high", "high"),
+            ("cursor-cli", {"CURSOR_MODEL": "grok-4.7-low", "CURSOR_EFFORT": "low"}, "grok-4.7-low", "low"),
+            ("kiro-cli", {"KIRO_MODEL": "claude-sonnet-5.5", "KIRO_EFFORT": "high"}, "claude-sonnet-5.5", "high"),
         )
         for agent, environment, expected_model, expected_effort in cases:
             with self.subTest(agent=agent):
                 for name in self._TUNING_ENV:
                     os.environ.pop(name, None)
                 os.environ.update(environment)
-                os.environ.pop("SPECULA_RUN_DIR", None)
+                os.environ.pop("SPECULAR_RUN_DIR", None)
                 p = self._pipeline([f"--agent={agent}", "foo|o/r|Go|ref"], self.tmp())
                 assert p.run_dir is not None
                 meta = json.loads((p.run_dir / "run.json").read_text())
@@ -999,7 +1108,7 @@ class TestRunMetaAndAttach(EnvIsolatedCase):
     def test_meta_records_unknown_defaults_as_null(self) -> None:
         for agent in ("codex", "copilot-cli"):
             with self.subTest(agent=agent):
-                os.environ.pop("SPECULA_RUN_DIR", None)
+                os.environ.pop("SPECULAR_RUN_DIR", None)
                 p = self._pipeline([f"--agent={agent}", "foo|o/r|Go|ref"], self.tmp())
                 assert p.run_dir is not None
                 meta = json.loads((p.run_dir / "run.json").read_text())
@@ -1008,8 +1117,8 @@ class TestRunMetaAndAttach(EnvIsolatedCase):
 
     def test_meta_records_explicit_resets_as_null(self) -> None:
         root = self.tmp()
-        os.environ["SPECULA_MODEL"] = "env-model"
-        os.environ["SPECULA_EFFORT"] = "low"
+        os.environ["SPECULAR_MODEL"] = "env-model"
+        os.environ["SPECULAR_EFFORT"] = "low"
         os.environ["CLAUDE_MODEL"] = "opus"
         os.environ["CLAUDE_EFFORT"] = "high"
         argv = ["--agent=claude-code", "--model=", "--effort=", "foo|o/r|Go|ref"]
@@ -1020,12 +1129,14 @@ class TestRunMetaAndAttach(EnvIsolatedCase):
         self.assertIsNone(meta["effort"])
         self.assertEqual(meta["argv"], argv)
 
-    def test_meta_records_claude_default_effort_as_unknown(self) -> None:
-        root = self.tmp()
-        p = self._pipeline(["--agent=claude-code", "--effort=default", "foo|o/r|Go|ref"], root)
-        assert p.run_dir is not None
-        meta = json.loads((p.run_dir / "run.json").read_text())
-        self.assertIsNone(meta["effort"])
+    def test_meta_records_default_effort_as_unknown(self) -> None:
+        for agent in ("claude-code", "codex", "opencode"):
+            with self.subTest(agent=agent), mock.patch.dict(os.environ):
+                root = self.tmp()
+                p = self._pipeline([f"--agent={agent}", "--effort=default", "foo|o/r|Go|ref"], root)
+                assert p.run_dir is not None
+                meta = json.loads((p.run_dir / "run.json").read_text())
+                self.assertIsNone(meta["effort"])
 
     def test_meta_records_artifact_sha(self) -> None:
         root = self.tmp()
@@ -1050,12 +1161,12 @@ class TestRunMetaAndAttach(EnvIsolatedCase):
     def test_attach_reuses_without_clobbering(self) -> None:
         root = self.tmp()
         run = root / "runs" / "myrun"
-        (run / "foo" / ".specula-output").mkdir(parents=True)
-        (run / "foo" / ".specula-output" / "keep.txt").write_text("keep")
+        (run / "foo" / ".specular-output").mkdir(parents=True)
+        (run / "foo" / ".specular-output" / "keep.txt").write_text("keep")
         (run / "run.json").write_text('{"run_id": "myrun", "original": true}\n')
         p = self._pipeline(["--run-id=myrun", "--fresh-context", "foo|o/r|Go|ref"], root)
         self.assertEqual(p.run_dir, run)
-        self.assertEqual((run / "foo" / ".specula-output" / "keep.txt").read_text(), "keep")
+        self.assertEqual((run / "foo" / ".specular-output" / "keep.txt").read_text(), "keep")
         # attach never rewrites the original record
         self.assertTrue(json.loads((run / "run.json").read_text())["original"])
 
@@ -1066,8 +1177,8 @@ class TestRunMetaAndAttach(EnvIsolatedCase):
             root,
         )
         self.assertEqual(first.tlc_memory_limit, "64G")
-        os.environ.pop("SPECULA_RUN_DIR", None)
-        os.environ.pop("SPECULA_TLC_SCOPE", None)
+        os.environ.pop("SPECULAR_RUN_DIR", None)
+        os.environ.pop("SPECULAR_TLC_SCOPE", None)
 
         resumed = self._pipeline(["--run-id=myrun", "--fresh-context", "foo|o/r|Go|ref"], root)
         self.assertEqual(resumed.tlc_memory_limit, "64G")
@@ -1093,8 +1204,8 @@ class TestRunMetaAndAttach(EnvIsolatedCase):
         policy = json.loads((run / "tlc-resources.json").read_text())
         self.assertEqual(policy["memory_limit"], "48G")
         self.assertEqual(policy["worker_limit"], "10")
-        os.environ.pop("SPECULA_RUN_DIR", None)
-        os.environ.pop("SPECULA_TLC_SCOPE", None)
+        os.environ.pop("SPECULAR_RUN_DIR", None)
+        os.environ.pop("SPECULAR_TLC_SCOPE", None)
 
         resumed = self._pipeline(["--run-id=legacy", "--fresh-context", "foo|o/r|Go|ref"], root)
         self.assertEqual(resumed.tlc_memory_limit, "48G")
@@ -1125,8 +1236,8 @@ class TestRunMetaAndAttach(EnvIsolatedCase):
             ["--run-id=myrun", "--tlc-memory-limit=64G", "--tlc-worker-limit=12", "foo|o/r|Go|ref"],
             root,
         )
-        os.environ.pop("SPECULA_RUN_DIR", None)
-        os.environ.pop("SPECULA_TLC_SCOPE", None)
+        os.environ.pop("SPECULAR_RUN_DIR", None)
+        os.environ.pop("SPECULAR_TLC_SCOPE", None)
         resumed = pl.Pipeline()
         self.assertIsNone(
             resumed.parse_args(
@@ -1145,8 +1256,8 @@ class TestRunMetaAndAttach(EnvIsolatedCase):
         self.assertIn("limit cannot change when resuming", err.getvalue())
 
     def test_ambient_env_attach(self) -> None:
-        """SPECULA_RUN_DIR already set (scheduler / outer script): honored
-        as-is, nothing created under SPECULA_ROOT/runs."""
+        """SPECULAR_RUN_DIR already set (scheduler / outer script): honored
+        as-is, nothing created under SPECULAR_ROOT/runs."""
         root = self.tmp()
         ext = self.tmp() / "external-run"
         self.set_run_dir(ext)
@@ -1156,6 +1267,264 @@ class TestRunMetaAndAttach(EnvIsolatedCase):
         self.assertTrue(ext.is_dir())
         self.assertFalse((root / "runs").exists())
 
+    def test_ambient_rejects_changed_settings_and_preserves_original_resume(self) -> None:
+        root = self.tmp()
+        first = self._pipeline(
+            [
+                "--run-id=ambient-protected",
+                "--agent=codex",
+                "--model=gpt-5.5",
+                "--effort=high",
+                "--claude-alias=work",
+                "foo|o/r|Go|ref",
+            ],
+            root,
+        )
+        self._seed_active_turn(first)
+        assert first.run_dir is not None
+        native_state = first.run_dir / "foo/.specular-output/agent.resume.json"
+        native_state.parent.mkdir(parents=True, exist_ok=True)
+        native_state.write_text("original-provider-session\n")
+        protected = {path: path.read_bytes() for path in first.run_dir.rglob("*") if path.is_file()}
+
+        for override in (
+            "--model=gpt-other",
+            "--agent=claude-code",
+            "--model=",
+            "--effort=medium",
+            "--claude-alias=other",
+            "--policy-retries=3",
+            "--legacy-confirm",
+            "other|o/r|Go|ref",
+        ):
+            with self.subTest(override=override):
+                self.set_run_dir(first.run_dir)
+                contender = pl.Pipeline()
+                self.assertIsNone(contender.parse_args([override]))
+                err = io.StringIO()
+                try:
+                    with contextlib.redirect_stderr(err):
+                        self.assertEqual(contender.resolve_run_dir(acquire_lock=True), 1)
+                    self.assertIn("--fresh-context", err.getvalue())
+                    self.assertIsNone(contender._run_lock_fd)
+                    for path, contents in protected.items():
+                        self.assertEqual(path.read_bytes(), contents, str(path))
+                finally:
+                    contender._release_run_lock()
+
+        resumed = pl.Pipeline()
+        self.assertIsNone(resumed.parse_args(["--run-id=ambient-protected", "--model=gpt-5.5"]))
+        self.assertIsNone(resumed.resolve_run_dir(acquire_lock=True))
+        self.addCleanup(resumed._release_run_lock)
+        self._seed_active_turn(resumed)
+        self.assertEqual(resumelib.active_entries(first.run_dir)[0]["attempt"], 2)
+        self.assertEqual(native_state.read_text(), "original-provider-session\n")
+
+    def test_ambient_restores_omitted_settings_without_manual_resume(self) -> None:
+        root = self.tmp()
+        first = self._pipeline(
+            [
+                "--run-id=ambient-restore",
+                "--agent=codex",
+                "--model=gpt-5.5",
+                "--effort=high",
+                "--claude-alias=work",
+                "foo|o/r|Go|ref",
+            ],
+            root,
+        )
+        self._seed_active_turn(first)
+        assert first.run_dir is not None
+        config = resumelib.config_path(first.run_dir)
+        before = config.read_bytes()
+        active = resumelib.active_entries(first.run_dir)
+        os.environ["SPECULAR_MODEL"] = "different-environment-model"
+        os.environ["SPECULAR_EFFORT"] = "low"
+
+        attached = self._pipeline([], root)
+
+        self.assertEqual(attached.agent, "codex")
+        self.assertEqual(attached.model, "gpt-5.5")
+        self.assertEqual(attached.effort, "high")
+        self.assertEqual(attached.claude_alias, "work")
+        self.assertEqual(attached.targets, ["foo|o/r|Go|ref"])
+        self.assertEqual(config.read_bytes(), before)
+        self.assertEqual(resumelib.active_entries(first.run_dir), active)
+        self.assertFalse(attached._attached_existing_run)
+        self.assertIsNone(attached._manual_resume_phase)
+        self.assertNotIn(resumelib.MANUAL_ENV, os.environ)
+
+    def test_ambient_same_settings_preserve_configuration_without_active_turn(self) -> None:
+        root = self.tmp()
+        args = ["--agent=codex", "--model=gpt-5.5", "foo|o/r|Go|ref"]
+        first = self._pipeline(["--run-id=ambient-same", *args], root)
+        assert first.run_dir is not None
+        config = resumelib.config_path(first.run_dir)
+        before = config.read_bytes()
+
+        with mock.patch.object(resumelib, "save_configuration") as save:
+            attached = self._pipeline(args, root)
+
+        self.assertEqual(attached.run_dir, first.run_dir)
+        self.assertEqual(config.read_bytes(), before)
+        save.assert_not_called()
+        self.assertNotIn(resumelib.MANUAL_ENV, os.environ)
+
+    def test_ambient_restores_saved_routes_without_original_agent_config(self) -> None:
+        root = self.tmp()
+        agents = self.tmp() / "agents.json"
+        agents.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "default_profile": "worker",
+                    "profiles": {
+                        "worker": {"agent": "codex", "model": "worker-model"},
+                        "reviewer": {"agent": "claude-code", "model": "review-model"},
+                    },
+                    "phases": {"review": "reviewer"},
+                }
+            )
+        )
+        first = self._pipeline([f"--agent-config={agents}", "foo|o/r|Go|ref"], root)
+        assert first.run_dir is not None
+        expected = first._resumable_routes()
+        agents.unlink()
+
+        attached = self._pipeline([], root)
+
+        self.assertEqual(attached._resumable_routes(), expected)
+        self.assertEqual(attached._agent_selection("review", fallback="validate").model, "review-model")
+
+    def test_ambient_restores_single_session_settings(self) -> None:
+        with mock.patch.dict(os.environ):
+            root = self.tmp()
+            first = self._pipeline(
+                ["--orchestration=single-session", "--agent=codex", "--model=main-model", "foo|o/r|Go|ref"],
+                root,
+            )
+            assert first.run_dir is not None
+            config = resumelib.config_path(first.run_dir)
+            before = config.read_bytes()
+
+            attached = self._pipeline([], root)
+
+            self.assertEqual(attached.orchestration, "single-session")
+            self.assertEqual(attached.model, "main-model")
+            self.assertEqual(config.read_bytes(), before)
+            self.assertNotIn(resumelib.MANUAL_ENV, os.environ)
+
+    def test_ambient_live_run_rejects_attachment_without_changing_settings(self) -> None:
+        root = self.tmp()
+        first = self._pipeline(["--agent=codex", "--model=running-model", "foo|o/r|Go|ref"], root)
+        first._acquire_run_lock()
+        self.addCleanup(first._release_run_lock)
+        assert first.run_dir is not None
+        config = resumelib.config_path(first.run_dir)
+        before = config.read_bytes()
+        contender = pl.Pipeline()
+        self.assertIsNone(contender.parse_args(["--model=other-model", "foo|o/r|Go|ref"]))
+        err = io.StringIO()
+
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(contender.resolve_run_dir(acquire_lock=True), 1)
+
+        self.assertIn("live phase or agent", err.getvalue())
+        self.assertIsNone(contender._run_lock_fd)
+        self.assertEqual(config.read_bytes(), before)
+
+    def test_ambient_rejects_incomplete_saved_configuration_without_replacing_it(self) -> None:
+        for mode in ("missing-config", "marker-only", "invalid-json", "broken-symlink"):
+            with self.subTest(mode=mode):
+                root = self.tmp()
+                first = self._pipeline(["--run-id=incomplete", "foo|o/r|Go|ref"], root)
+                assert first.run_dir is not None
+                config = resumelib.config_path(first.run_dir)
+                metadata = first.run_dir / "run.json"
+                before_meta = metadata.read_bytes()
+                if mode == "missing-config":
+                    config.unlink()
+                elif mode == "marker-only":
+                    config.write_text('{"version": 1}\n')
+                elif mode == "invalid-json":
+                    config.write_text("{incomplete\n")
+                else:
+                    config.unlink()
+                    config.symlink_to(root / "missing-config.json")
+                before = config.read_bytes() if config.is_file() else None
+                self.set_run_dir(first.run_dir)
+                attached = pl.Pipeline()
+                self.addCleanup(attached._release_run_lock)
+                self.assertIsNone(attached.parse_args(["foo|o/r|Go|ref"]))
+
+                with contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(attached.resolve_run_dir(acquire_lock=True), 1)
+
+                self.assertIsNone(attached._run_lock_fd)
+                self.assertEqual(metadata.read_bytes(), before_meta)
+                if before is not None:
+                    self.assertEqual(config.read_bytes(), before)
+                else:
+                    self.assertFalse(config.exists())
+                    self.assertEqual(config.is_symlink(), mode == "broken-symlink")
+
+    def test_ambient_precreated_empty_directory_can_start_a_new_run(self) -> None:
+        root = self.tmp()
+        run = self.tmp() / "precreated"
+        run.mkdir()
+        self.set_run_dir(run)
+        pipeline = self._pipeline(["--agent=codex", "--model=new-model", "foo|o/r|Go|ref"], root)
+
+        self.assertEqual(pipeline.run_dir, run)
+        self.assertEqual(resumelib.load_configuration(run)["default"]["model"], "new-model")
+
+    def test_ambient_validation_never_spawns_processes_or_rewrites_state(self) -> None:
+        root = self.tmp()
+        first = self._pipeline(["--agent=codex", "--model=original-model", "foo|o/r|Go|ref"], root)
+        assert first.run_dir is not None
+        before = {path: path.read_bytes() for path in first.run_dir.rglob("*") if path.is_file()}
+
+        with (
+            mock.patch.object(subprocess, "Popen", side_effect=AssertionError("unexpected subprocess")),
+            mock.patch.object(resumelib, "_atomic_write", side_effect=AssertionError("unexpected state write")),
+        ):
+            for model, expected in (("original-model", None), ("changed-model", 1)):
+                with self.subTest(model=model):
+                    attached = pl.Pipeline()
+                    self.assertIsNone(attached.parse_args([f"--model={model}"]))
+                    try:
+                        with contextlib.redirect_stderr(io.StringIO()):
+                            self.assertEqual(attached.resolve_run_dir(acquire_lock=True), expected)
+                    finally:
+                        attached._release_run_lock()
+
+        for path, contents in before.items():
+            self.assertEqual(path.read_bytes(), contents, str(path))
+
+    def test_ambient_model_protection_and_fresh_context_for_each_adapter(self) -> None:
+        for agent in ("codex", "claude-code", "copilot-cli", "opencode", "pi"):
+            with self.subTest(agent=agent):
+                root = self.tmp()
+                first = self._pipeline(
+                    ["--run-id=adapter", f"--agent={agent}", "--model=original-model", "foo|o/r|Go|ref"], root
+                )
+                assert first.run_dir is not None
+                config = resumelib.config_path(first.run_dir)
+                before = config.read_bytes()
+                changed = pl.Pipeline()
+                self.assertIsNone(changed.parse_args(["--model=changed-model"]))
+                with contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(changed.resolve_run_dir(), 1)
+                self.assertEqual(config.read_bytes(), before)
+
+                attached = self._pipeline([], root)
+                self.assertEqual(attached.agent, agent)
+                self.assertEqual(attached.model, "original-model")
+
+                fresh = self._pipeline(["--run-id=adapter", "--fresh-context", "--model=changed-model"], root)
+                self.assertEqual(fresh.agent, agent)
+                self.assertEqual(resumelib.load_configuration(first.run_dir)["default"]["model"], "changed-model")
+
     def test_default_mints_isolated_run(self) -> None:
         # the flip (step 7d): no flags, no ambient env -> a fresh isolated run
         root = self.tmp()
@@ -1163,22 +1532,22 @@ class TestRunMetaAndAttach(EnvIsolatedCase):
         assert p.run_dir is not None
         self.assertEqual(p.run_dir.parent, root / "runs")
         self.assertRegex(p.run_id, RUN_ID_RE)
-        self.assertEqual(os.environ["SPECULA_RUN_DIR"], str(p.run_dir))
+        self.assertEqual(os.environ["SPECULAR_RUN_DIR"], str(p.run_dir))
 
     def test_no_isolate_gives_legacy_mode(self) -> None:
         root = self.tmp()
         p = self._pipeline(["--no-isolate", "foo|o/r|Go|ref"], root)
         self.assertIsNone(p.run_dir)
         self.assertFalse((root / "runs").exists())
-        self.assertNotIn("SPECULA_RUN_DIR", os.environ)
-        self.assertTrue(Path(os.environ["SPECULA_TLC_SCOPE"]).is_absolute())
+        self.assertNotIn("SPECULAR_RUN_DIR", os.environ)
+        self.assertTrue(Path(os.environ["SPECULAR_TLC_SCOPE"]).is_absolute())
 
     def test_no_isolate_uses_one_unique_tlc_scope_per_invocation(self) -> None:
         root = self.tmp()
         self._pipeline(["--no-isolate", "foo|o/r|Go|ref", "bar|o/r|Go|ref"], root)
-        first_scope = os.environ["SPECULA_TLC_SCOPE"]
+        first_scope = os.environ["SPECULAR_TLC_SCOPE"]
         self._pipeline(["--no-isolate", "foo|o/r|Go|ref", "bar|o/r|Go|ref"], root)
-        second_scope = os.environ["SPECULA_TLC_SCOPE"]
+        second_scope = os.environ["SPECULAR_TLC_SCOPE"]
         self.assertNotEqual(first_scope, second_scope)
 
     def test_no_isolate_overrides_ambient_env(self) -> None:
@@ -1187,7 +1556,7 @@ class TestRunMetaAndAttach(EnvIsolatedCase):
         self.set_run_dir(self.tmp() / "external-run")
         p = self._pipeline(["--no-isolate", "foo|o/r|Go|ref"], root)
         self.assertIsNone(p.run_dir)
-        self.assertNotIn("SPECULA_RUN_DIR", os.environ)
+        self.assertNotIn("SPECULAR_RUN_DIR", os.environ)
 
     def test_explicit_isolate_mints_despite_ambient_env(self) -> None:
         # pre-flip behavior preserved: --isolate always minted a fresh run
@@ -1217,20 +1586,20 @@ class TestRunMetaAndAttach(EnvIsolatedCase):
         latest = root / "runs" / "latest"
         self.assertTrue(latest.is_symlink())
         self.assertEqual(os.readlink(latest), "run-a")
-        os.environ.pop("SPECULA_RUN_DIR", None)  # fresh resolve for the second run
+        os.environ.pop("SPECULAR_RUN_DIR", None)  # fresh resolve for the second run
         self._pipeline(["--run-id=run-b", "foo|o/r|Go|ref"], root)
         self.assertEqual(os.readlink(latest), "run-b")
 
 
 class TestEnvThreading(EnvIsolatedCase):
     def test_phase_subprocess_sees_run_dir(self) -> None:
-        """resolve_run_dir exports SPECULA_RUN_DIR; _run_launcher's bash child
+        """resolve_run_dir exports SPECULAR_RUN_DIR; _run_launcher's bash child
         must inherit it — that inheritance is the whole transport mechanism."""
         root = self.tmp()
         fake_scripts = self.tmp()
         marker = fake_scripts / "marker.txt"
         (fake_scripts / "launch_code_analysis.sh").write_text(
-            f'#!/usr/bin/env bash\nprintf \'%s\' "${{SPECULA_RUN_DIR:-UNSET}}" > "{marker}"\n'
+            f'#!/usr/bin/env bash\nprintf \'%s\' "${{SPECULAR_RUN_DIR:-UNSET}}" > "{marker}"\n'
         )
         self.patch_root(pl, root)
         self.addCleanup(setattr, pl, "LAUNCH_DIR", pl.LAUNCH_DIR)
@@ -1246,11 +1615,11 @@ class TestEnvThreading(EnvIsolatedCase):
 class TestParallelIsolation(EnvIsolatedCase):
     """The step's acceptance property: two pipelines, same target, running
     concurrently — zero file overlap, each summary reflects only its own data,
-    and the shared launch cwd stays clean (no .specula-output pollution).
+    and the shared launch cwd stays clean (no .specular-output pollution).
 
     Runs the real pipelinelib entry (tee plumbing included) as subprocesses in
     env-attach mode so the run roots live in tmp; --isolate's dir creation
-    under SPECULA_ROOT/runs is covered in-process by TestRunMetaAndAttach."""
+    under SPECULAR_ROOT/runs is covered in-process by TestRunMetaAndAttach."""
 
     SKIPS = [
         "--skip-analysis",
@@ -1264,7 +1633,7 @@ class TestParallelIsolation(EnvIsolatedCase):
     RR = "---\nid: {rid}\nbug_id: B-1\ntarget: base.tla\nstatus: {status}\nround: 1\n---\n\n## History\n- created\n"
 
     def _seed_rr(self, run: Path, name: str, statuses: list[str], subdir: str | None = None) -> None:
-        d = run / name / ".specula-output" / "spec" / "repair-requests"
+        d = run / name / ".specular-output" / "spec" / "repair-requests"
         if subdir:
             d = d / subdir
         d.mkdir(parents=True)
@@ -1289,7 +1658,7 @@ class TestParallelIsolation(EnvIsolatedCase):
                 subprocess.Popen(
                     [sys.executable, str(PKG / "pipelinelib.py"), *self.SKIPS, target],
                     cwd=launch_cwd,
-                    env={**env, "SPECULA_RUN_DIR": str(run)},
+                    env={**env, "SPECULAR_RUN_DIR": str(run)},
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     text=True,
@@ -1308,7 +1677,7 @@ class TestParallelIsolation(EnvIsolatedCase):
             self.assertIn(f"Run:          {run.name}", out)
         # zero overlap: all files live under their own run root by construction;
         # the shared launch cwd gained nothing (legacy would have written
-        # .specula-output/pipeline.log there)
+        # .specular-output/pipeline.log there)
         self.assertEqual(list(launch_cwd.iterdir()), [])
 
 
@@ -1333,7 +1702,7 @@ class TestMonitorLine(EnvIsolatedCase):
         for cls, logname in self.PHASES:
             with self.subTest(phase=cls.__name__):
                 line = cls().monitor_line(ws)
-                self.assertEqual(line, f"  Monitor: tail -f {run}/*/.specula-output/{logname}")
+                self.assertEqual(line, f"  Monitor: tail -f {run}/*/.specular-output/{logname}")
                 assert line is not None  # for mypy: proven by the assertEqual
                 # the launch cwd the isolated run does not write to never leaks in
                 self.assertNotIn("/launch/dir", line)
@@ -1343,10 +1712,10 @@ class TestMonitorLine(EnvIsolatedCase):
         all)."""
         ws = phaselib.Workspace(["foo"], cwd=Path("/launch/dir"))
         expected = {
-            phaselib.SpecGenerationPhase: "  Monitor: tail -f */.specula-output/spec-gen.log",
-            phaselib.HarnessGenerationPhase: "  Monitor: tail -f */.specula-output/harness-gen.log",
+            phaselib.SpecGenerationPhase: "  Monitor: tail -f */.specular-output/spec-gen.log",
+            phaselib.HarnessGenerationPhase: "  Monitor: tail -f */.specular-output/harness-gen.log",
             phaselib.BugClassificationPhase: "  Monitor: tail -f */bug-classification.log",
-            phaselib.SpecValidationPhase: "  Monitor: tail -f /launch/dir/*/.specula-output/spec-validation.log",
+            phaselib.SpecValidationPhase: "  Monitor: tail -f /launch/dir/*/.specular-output/spec-validation.log",
             phaselib.BugConfirmationPhase: "  Monitor: tail -f */bug-confirmation.log",
         }
         for cls, line in expected.items():
@@ -1359,9 +1728,83 @@ class TestMonitorLine(EnvIsolatedCase):
                 if isolated:
                     self.set_run_dir(self.tmp())
                 else:
-                    os.environ.pop("SPECULA_RUN_DIR", None)
+                    os.environ.pop("SPECULAR_RUN_DIR", None)
                 ws = phaselib.Workspace(["foo"])
                 self.assertIsNone(phaselib.CodeAnalysisPhase().monitor_line(ws))
+
+
+# lsof and ps output recorded on macOS: PID 227 holds the lock on fd 3 and also
+# opened the file without it on fd 4; PID 229 inherited the lock.
+LSOF = "p227\nf3\nG0x4003;0x3\nD0x100000e\ni98813063\nf4\nG0x1;0x2\nD0x100000e\ni98813063\np229\nf3\nG0x4003;0x1\nD0x100000e\ni98813063\n"
+PS = "  227 00:19\n  229 07-15:29:08\n"
+LOCK = os.stat_result((0o100600, 98813063, 0x100000E, 1, 501, 20, 0, 0, 0, 0))
+
+
+class TestMacosRunLockHolders(unittest.TestCase):
+    def holders(
+        self, lsof: str | BaseException = LSOF, ps: str | BaseException = PS
+    ) -> tuple[list[str], list[list[str]]]:
+        calls: list[list[str]] = []
+
+        def run(argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+            calls.append(argv)
+            output = lsof if Path(argv[0]).name == "lsof" else ps
+            if isinstance(output, BaseException):
+                raise output
+            return subprocess.CompletedProcess(argv, 0, output, "")
+
+        with mock.patch.object(subprocess, "run", side_effect=run):
+            return resumelib._macos_run_lock_holders(LOCK, Path("/runs/r/.resume/run.lock")), calls
+
+    def test_lists_each_process_holding_the_lock_once(self) -> None:
+        holders, calls = self.holders()
+        self.assertEqual(
+            holders,
+            ["Lock holder PID 227 (process age 0:00:19)", "Lock holder PID 229 (process age 7 days, 15:29:08)"],
+        )
+        self.assertEqual(calls[0][-2:], ["--", "/runs/r/.resume/run.lock"])
+        self.assertEqual(calls[1][-2:], ["-p", "227,229"])
+
+    def test_skips_opens_without_the_lock_and_other_files(self) -> None:
+        lsof = (
+            "p300\nf5\nG0x1;0x2\nD0x100000e\ni98813063\n"
+            "p301\nf3\nG0x4003;0x1\nD0x100000e\ni11\n"
+            "p302\nf3\nG0x4003;0x1\nD0x200000e\ni98813063\n"
+            "p303\nf3\nD0x100000e\ni98813063\n"
+            "pabc\nf3\nG0x4003;0x1\nD0x100000e\ni98813063\n"
+        )
+        holders, calls = self.holders(lsof=lsof)
+        self.assertEqual(holders, [])
+        self.assertEqual(len(calls), 1)
+
+    def test_lists_nothing_when_lsof_fails(self) -> None:
+        for failure in (
+            FileNotFoundError("lsof"),
+            subprocess.TimeoutExpired("lsof", 2),
+            "lsof: WARNING: can't stat() file system\n",
+        ):
+            with self.subTest(failure=failure):
+                self.assertEqual(self.holders(lsof=failure)[0], [])
+
+    def test_lists_pids_without_age_when_ps_fails(self) -> None:
+        for failure in (OSError("ps"), subprocess.TimeoutExpired("ps", 2), "", "  227 bad\n"):
+            with self.subTest(failure=failure):
+                self.assertEqual(self.holders(ps=failure)[0], ["Lock holder PID 227", "Lock holder PID 229"])
+
+    def test_elapsed_seconds(self) -> None:
+        for etime, seconds in (("00:19", 19), ("59:59", 3599), ("1:02:03", 3723), ("07-15:29:08", 660548)):
+            with self.subTest(etime=etime):
+                self.assertEqual(resumelib._elapsed_seconds(etime), seconds)
+
+    def test_run_lock_details_reads_the_run_lock_on_macos(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(sys, "platform", "darwin"):
+            run_dir = Path(tmp)
+            holders, calls = self.holders()
+            with mock.patch.object(resumelib, "_macos_run_lock_holders", return_value=holders) as macos:
+                details = resumelib.run_lock_details(run_dir, LOCK)
+        macos.assert_called_once_with(LOCK, resumelib.resume_dir(run_dir) / "run.lock")
+        self.assertIn("\n  Lock holder PID 229 (process age 7 days, 15:29:08)", details)
+        self.assertIn(f"\n  Pipeline log {run_dir / 'pipeline.log'}", details)
 
 
 if __name__ == "__main__":

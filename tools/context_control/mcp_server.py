@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Expose the CI context request without taking ownership of the native session."""
 
+import os
 import sys
 from pathlib import Path
 
@@ -8,14 +9,20 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
 from mcp.server.fastmcp import FastMCP
 
-from specula.context_control import CONFIRMATION_DESCRIPTION, TOOL_DESCRIPTION, request_compaction, request_confirmation
+from specular.context_control import (
+    COMPACTION_AGENTS,
+    CONFIRMATION_DESCRIPTION,
+    TOOL_DESCRIPTION,
+    TOOL_NAME,
+    request_compaction,
+    request_confirmation,
+)
 
-server = FastMCP("specula_context")
+server = FastMCP("specular_context")
 
 
-@server.tool(description=TOOL_DESCRIPTION)
-def request_context_compaction(handoff_path: str) -> dict[str, str]:
-    return request_compaction(handoff_path)
+if os.environ.get("SPECULAR_CONTEXT_AGENT") in COMPACTION_AGENTS:
+    server.add_tool(request_compaction, name=TOOL_NAME, description=TOOL_DESCRIPTION)
 
 
 @server.tool(description=CONFIRMATION_DESCRIPTION)

@@ -7,6 +7,7 @@ It provides concise feedback suitable for AI agents.
 import asyncio
 import os
 import re
+import tempfile
 from typing import Any
 
 from ..utils.errors import ExecutionError
@@ -62,12 +63,13 @@ class TraceValidationHandler(BaseHandler):
         # Get JAR paths
         tla_jar, community_jar = self._get_jar_paths(arguments)
 
-        # Build command
-        cmd = self._build_command(arguments, tla_jar, community_jar)
-
-        # Run TLC
-        logger.info(f"Running TLC: {' '.join(cmd)}")
-        output = await self._run_tlc(cmd, arguments)
+        # Run TLC with its own state directory, removed when it ends
+        with tempfile.TemporaryDirectory(
+            prefix="tlc_validation_", dir=os.environ.get("TLC_STATE_DIR") or None, ignore_cleanup_errors=True
+        ) as metadir:
+            cmd = self._build_command(arguments, tla_jar, community_jar, os.path.abspath(metadir))
+            logger.info(f"Running TLC: {' '.join(cmd)}")
+            output = await self._run_tlc(cmd, arguments)
 
         # Parse output
         include_last_state = arguments.get("include_last_state", False)
@@ -79,9 +81,9 @@ class TraceValidationHandler(BaseHandler):
         community_jar = args.get("community_jar")
 
         if tla_jar is None or community_jar is None:
-            specula_root = os.environ.get("SPECULA_ROOT")
-            if specula_root:
-                default_lib = os.path.join(specula_root, "lib")
+            specular_root = os.environ.get("SPECULAR_ROOT")
+            if specular_root:
+                default_lib = os.path.join(specular_root, "lib")
             else:
                 # Calculate relative to this file
                 this_file = os.path.abspath(__file__)
@@ -90,18 +92,17 @@ class TraceValidationHandler(BaseHandler):
                 src_dir = os.path.dirname(tla_mcp_dir)
                 tool_dir = os.path.dirname(src_dir)
                 tools_dir = os.path.dirname(tool_dir)
-                specula_root = os.path.dirname(tools_dir)
-                default_lib = os.path.join(specula_root, "lib")
+                specular_root = os.path.dirname(tools_dir)
+                default_lib = os.path.join(specular_root, "lib")
 
             tla_jar = tla_jar or os.path.join(default_lib, "tla2tools.jar")
             community_jar = community_jar or os.path.join(default_lib, "CommunityModules-deps.jar")
 
         return tla_jar, community_jar
 
-    def _build_command(self, args: dict[str, Any], tla_jar: str, community_jar: str) -> list:
+    def _build_command(self, args: dict[str, Any], tla_jar: str, community_jar: str, metadir: str) -> list:
         """Build TLC command."""
         classpath = f"{tla_jar}:{community_jar}"
-        metadir = args.get("metadir", "/tmp/tlc_validation")
         return [
             "java",
             "-XX:+UseParallelGC",
@@ -146,9 +147,24 @@ class TraceValidationHandler(BaseHandler):
         """Parse TLC output and return structured result."""
         # Check for success
         if "Model checking completed. No error has been found." in output:
-            # Extract states generated
-            states_match = re.search(r"(\d+) states generated", output)
-            states = int(states_match.group(1)) if states_match else 0
+            # The last count is the final total; earlier ones are progress lines.
+            state_counts = re.findall(r"(\d+) states generated", output)
+            states = int(state_counts[-1]) if state_counts else 0
+
+            # With no initial state TLC has no behavior to check, so every property holds.
+            no_initial_state = re.search(r"Finished computing initial states: 0 distinct states? generated", output)
+            if no_initial_state or (state_counts and states == 0):
+                return {
+                    "status": "trace_mismatch",
+                    "failed_trace_line": 0,
+                    "last_state_number": 0,
+                    "states_generated": 0,
+                    "message": "TLC found no initial state, so no trace event was checked",
+                    "suggestion": (
+                        "TLC found no initial state, so no trace event was checked. Compare TraceInit, and the "
+                        "constants and assumptions the trace spec reads from the trace, with the start of the trace."
+                    ),
+                }
 
             return {"status": "success", "states_generated": states, "message": "Trace validation passed"}
 

@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import json
-import os
 import tempfile
 import unittest
 from pathlib import Path
 from typing import cast
 from unittest import mock
 
-from specula.resource_summary import (
+from specular import finding_reports, summary_view
+from specular.resource_summary import (
     FINDINGS_SUMMARY_FILENAME,
     INVOCATION_DIRNAME,
     PHASES,
@@ -20,6 +20,7 @@ from specula.resource_summary import (
     ResourceSummaryTracker,
     RunDetails,
     _confirmation_finding_statuses,
+    findings_fragment_issue,
     invalidate_summary,
 )
 
@@ -80,7 +81,7 @@ class ResourceSummaryCase(unittest.TestCase):
         self.work_dir = self.target_dir("demo")
 
     def target_dir(self, name: str) -> Path:
-        return self.root / name / ".specula-output"
+        return self.root / name / ".specular-output"
 
     def tracker(
         self,
@@ -134,6 +135,71 @@ class ResourceSummaryCase(unittest.TestCase):
         return (work_dir / SUMMARY_FILENAME).read_text()
 
 
+class TestPolicyRecoverySummary(ResourceSummaryCase):
+    def test_policy_recovery_events_accumulate_into_the_summary(self) -> None:
+        tracker = self.tracker()
+        tracker.initialize(resume=False)
+        for invocation_id, events in (
+            ("4" * 32, ["interruption"] * 9 + ["compaction"] * 2 + ["fresh_conversation"]),
+            ("5" * 32, ["interruption", "fresh_conversation"]),
+        ):
+            recorder = self.recorder("phase3", invocation_id)
+            recorder.start_target("demo", self.work_dir)
+            for event in events:
+                recorder.note_policy(self.work_dir, event)
+            recorder.finish_target("demo")
+            tracker.capture_invocation("phase3", ["demo"], invocation_id)
+
+        state = self.state(self.work_dir)
+        self.assertEqual(state["policy_recovery"], {"interruption": 10, "compaction": 2, "fresh_conversation": 2})
+        self.assertIn(
+            "- Provider policy recovery: 10 interruption(s); 2 compaction(s); 2 fresh conversation(s)",
+            self.summary(self.work_dir),
+        )
+
+    def test_runs_without_policy_recovery_keep_their_record_and_summary_shape(self) -> None:
+        tracker = self.tracker()
+        tracker.initialize(resume=False)
+        invocation_id = "6" * 32
+        recorder = self.recorder("phase3", invocation_id)
+        recorder.start_target("demo", self.work_dir)
+        recorder.finish_target("demo")
+        tracker.capture_invocation("phase3", ["demo"], invocation_id)
+
+        record = json.loads(self.record_path(self.work_dir, invocation_id).read_text())
+        self.assertNotIn("policy_recovery", record)
+        self.assertNotIn("policy_recovery", self.state(self.work_dir))
+        self.assertNotIn("Provider policy recovery", self.summary(self.work_dir))
+
+    def test_policy_events_for_unknown_or_finished_targets_are_ignored(self) -> None:
+        recorder = self.recorder("phase3", "7" * 32)
+        recorder.note_policy(self.work_dir, "interruption")
+        recorder.start_target("demo", self.work_dir)
+        recorder.finish_target("demo")
+        recorder.note_policy(self.work_dir, "interruption")
+
+        record = json.loads(self.record_path(self.work_dir, "7" * 32).read_text())
+        self.assertNotIn("policy_recovery", record)
+        with self.assertRaisesRegex(ValueError, "unknown policy recovery event"):
+            recorder.note_policy(self.work_dir, "bogus")
+
+    def test_malformed_policy_counts_invalidate_the_record(self) -> None:
+        tracker = self.tracker()
+        tracker.initialize(resume=False)
+        invocation_id = "8" * 32
+        recorder = self.recorder("phase3", invocation_id)
+        recorder.start_target("demo", self.work_dir)
+        recorder.finish_target("demo")
+        path = self.record_path(self.work_dir, invocation_id)
+        record = json.loads(path.read_text())
+        record["policy_recovery"] = {"interruption": -1}
+        path.write_text(json.dumps(record))
+
+        tracker.capture_invocation("phase3", ["demo"], invocation_id)
+
+        self.assertTrue(self.phase_state(self.state(self.work_dir), "phase3")["usage_incomplete"])
+
+
 class TestTargetLocalAccounting(ResourceSummaryCase):
     def test_serial_targets_receive_only_their_own_runtime(self) -> None:
         first_dir = self.target_dir("first")
@@ -144,7 +210,7 @@ class TestTargetLocalAccounting(ResourceSummaryCase):
         recorder = self.recorder("phase1", invocation_id)
 
         with mock.patch(
-            "specula.resource_summary.time.monotonic",
+            "specular.resource_summary.time.monotonic",
             side_effect=[0.0, 10.0, 10.0, 30.0],
         ):
             recorder.start_target("first", first_dir)
@@ -170,7 +236,7 @@ class TestTargetLocalAccounting(ResourceSummaryCase):
         recorder = self.recorder("phase2_5", invocation_id)
 
         with mock.patch(
-            "specula.resource_summary.time.monotonic",
+            "specular.resource_summary.time.monotonic",
             side_effect=[0.0, 0.0, 5.0],
         ):
             recorder.start_target("first", first_dir)
@@ -196,7 +262,7 @@ class TestTargetLocalAccounting(ResourceSummaryCase):
         invocation_id = "3" * 32
         recorder = self.recorder("phase3", invocation_id)
         with mock.patch(
-            "specula.resource_summary.time.monotonic",
+            "specular.resource_summary.time.monotonic",
             side_effect=[0.0, 3.0, 100.0, 104.0],
         ):
             recorder.start_target("demo", self.work_dir)
@@ -215,7 +281,7 @@ class TestTargetLocalAccounting(ResourceSummaryCase):
         tracker.initialize(resume=False)
         invocation_id = "5" * 32
         recorder = self.recorder("phase4a", invocation_id)
-        with mock.patch("specula.resource_summary.time.monotonic", side_effect=[0.0, 1.0]):
+        with mock.patch("specular.resource_summary.time.monotonic", side_effect=[0.0, 1.0]):
             recorder.start_target("demo", self.work_dir)
             recorder.finish_target("demo")
 
@@ -241,7 +307,7 @@ class TestTargetLocalAccounting(ResourceSummaryCase):
         recorder = self.recorder("phase1", invocation_id)
         self.assertFalse((active_dir / INVOCATION_DIRNAME).exists())
         self.assertFalse((reused_dir / INVOCATION_DIRNAME).exists())
-        with mock.patch("specula.resource_summary.time.monotonic", return_value=0.0):
+        with mock.patch("specular.resource_summary.time.monotonic", return_value=0.0):
             recorder.start_target("active", active_dir)
 
         resumed = self.tracker(targets)
@@ -268,7 +334,7 @@ class TestRecoveryAndSnapshots(ResourceSummaryCase):
         tracker.initialize(resume=False)
         invocation_id = "8" * 32
         recorder = self.recorder("phase1", invocation_id)
-        with mock.patch("specula.resource_summary.time.monotonic", side_effect=[0.0, 9.0]):
+        with mock.patch("specular.resource_summary.time.monotonic", side_effect=[0.0, 9.0]):
             recorder.start_target("demo", self.work_dir)
             recorder.finish_target("demo")
 
@@ -292,7 +358,7 @@ class TestRecoveryAndSnapshots(ResourceSummaryCase):
         stable_before = self.state(stable_dir)
         invocation_id = "9" * 32
         recorder = self.recorder("phase4b", invocation_id)
-        with mock.patch("specula.resource_summary.time.monotonic", return_value=0.0):
+        with mock.patch("specular.resource_summary.time.monotonic", return_value=0.0):
             recorder.start_target("active", active_dir)
 
         resumed = self.tracker(targets)
@@ -332,7 +398,7 @@ class TestRecoveryAndSnapshots(ResourceSummaryCase):
         sidecar = self.work_dir / "agent.usage.json"
         invocation_id = "b" * 32
         recorder = self.recorder("phase1", invocation_id)
-        with mock.patch("specula.resource_summary.time.monotonic", side_effect=[0.0, 2.0]):
+        with mock.patch("specular.resource_summary.time.monotonic", side_effect=[0.0, 2.0]):
             recorder.start_target("demo", self.work_dir)
             recorder.note_agent(self.work_dir, sidecar)
             self.write_json(
@@ -358,7 +424,7 @@ class TestRecoveryAndSnapshots(ResourceSummaryCase):
         invocation_id = "c" * 32
         recorder = self.recorder("phase1", invocation_id)
         missing = self.work_dir / "agent.usage.json"
-        with mock.patch("specula.resource_summary.time.monotonic", side_effect=[0.0, 2.0]):
+        with mock.patch("specular.resource_summary.time.monotonic", side_effect=[0.0, 2.0]):
             recorder.start_target("demo", self.work_dir)
             recorder.note_agent(self.work_dir, missing)
             recorder.finish_target("demo")
@@ -379,7 +445,7 @@ class TestRecoveryAndSnapshots(ResourceSummaryCase):
 
         first_id = "bc" * 16
         first = self.recorder("phase1", first_id)
-        with mock.patch("specula.resource_summary.time.monotonic", side_effect=[0.0, 1.0]):
+        with mock.patch("specular.resource_summary.time.monotonic", side_effect=[0.0, 1.0]):
             first.start_target("demo", self.work_dir)
             first.note_agent(self.work_dir, sidecar)
             self.write_json(
@@ -392,7 +458,7 @@ class TestRecoveryAndSnapshots(ResourceSummaryCase):
 
         second_id = "bd" * 16
         second = self.recorder("phase1", second_id)
-        with mock.patch("specula.resource_summary.time.monotonic", side_effect=[2.0, 3.0]):
+        with mock.patch("specular.resource_summary.time.monotonic", side_effect=[2.0, 3.0]):
             second.start_target("demo", self.work_dir)
             second.note_agent(self.work_dir, sidecar)
             self.assertFalse(sidecar.exists())
@@ -414,7 +480,7 @@ class TestRecoveryAndSnapshots(ResourceSummaryCase):
         )
         invocation_id = "be" * 16
         recorder = self.recorder("phase1", invocation_id)
-        with mock.patch("specula.resource_summary.time.monotonic", side_effect=[0.0, 1.0]):
+        with mock.patch("specular.resource_summary.time.monotonic", side_effect=[0.0, 1.0]):
             recorder.start_target("demo", self.work_dir)
             with (
                 mock.patch.object(Path, "unlink", autospec=True, side_effect=PermissionError("denied")),
@@ -434,7 +500,7 @@ class TestRecoveryAndSnapshots(ResourceSummaryCase):
         tracker.initialize(resume=False)
         invocation_id = "cd" * 16
         recorder = self.recorder("phase1", invocation_id)
-        with mock.patch("specula.resource_summary.time.monotonic", side_effect=[0.0, 2.0]):
+        with mock.patch("specular.resource_summary.time.monotonic", side_effect=[0.0, 2.0]):
             recorder.start_target("demo", self.work_dir)
             with self.assertRaises(ValueError):
                 recorder.note_agent(self.work_dir, self.work_dir / "unexpected.usage.json")
@@ -453,7 +519,7 @@ class TestRecoveryAndSnapshots(ResourceSummaryCase):
         sidecar = self.work_dir / "agent.usage.json"
         invocation_id = "d" * 32
         recorder = self.recorder("phase1", invocation_id)
-        with mock.patch("specula.resource_summary.time.monotonic", side_effect=[0.0, 1.0]):
+        with mock.patch("specular.resource_summary.time.monotonic", side_effect=[0.0, 1.0]):
             recorder.start_target("demo", self.work_dir)
             recorder.note_agent(self.work_dir, sidecar)
             self.write_json(
@@ -508,7 +574,7 @@ class TestUsageParsingAndRendering(ResourceSummaryCase):
         )
         invocation_id = "e" * 32
         recorder = self.recorder("phase1", invocation_id)
-        with mock.patch("specula.resource_summary.time.monotonic", side_effect=[0.0, 12_480.0]):
+        with mock.patch("specular.resource_summary.time.monotonic", side_effect=[0.0, 12_480.0]):
             recorder.start_target("demo", self.work_dir)
             recorder.note_agent(self.work_dir, sidecar)
             self.write_json(self.work_dir, "agent.usage.json", payload)
@@ -551,7 +617,7 @@ class TestUsageParsingAndRendering(ResourceSummaryCase):
         }
         invocation_id = "f" * 32
         recorder = self.recorder("phase1", invocation_id)
-        with mock.patch("specula.resource_summary.time.monotonic", side_effect=[0.0, 1.0]):
+        with mock.patch("specular.resource_summary.time.monotonic", side_effect=[0.0, 1.0]):
             recorder.start_target("demo", self.work_dir)
             recorder.note_agent(self.work_dir, sidecar)
             self.write_json(self.work_dir, "agent.usage.json", payload)
@@ -581,7 +647,7 @@ class TestUsageParsingAndRendering(ResourceSummaryCase):
         }
         invocation_id = "0" * 32
         recorder = self.recorder("phase1", invocation_id)
-        with mock.patch("specula.resource_summary.time.monotonic", side_effect=[0.0, 1.0]):
+        with mock.patch("specular.resource_summary.time.monotonic", side_effect=[0.0, 1.0]):
             recorder.start_target("demo", self.work_dir)
             recorder.note_agent(self.work_dir, sidecar)
             self.write_json(self.work_dir, "agent.usage.json", payload)
@@ -600,7 +666,7 @@ class TestUsageParsingAndRendering(ResourceSummaryCase):
         sidecar = self.work_dir / "agent.usage.json"
         first_id = "1a" * 16
         first = self.recorder("phase1", first_id)
-        with mock.patch("specula.resource_summary.time.monotonic", side_effect=[0.0, 1.0]):
+        with mock.patch("specular.resource_summary.time.monotonic", side_effect=[0.0, 1.0]):
             first.start_target("demo", self.work_dir)
             first.note_agent(self.work_dir, sidecar)
             self.write_json(
@@ -613,7 +679,7 @@ class TestUsageParsingAndRendering(ResourceSummaryCase):
 
         second_id = "2b" * 16
         second = self.recorder("phase1", second_id)
-        with mock.patch("specula.resource_summary.time.monotonic", side_effect=[2.0, 3.0]):
+        with mock.patch("specular.resource_summary.time.monotonic", side_effect=[2.0, 3.0]):
             second.start_target("demo", self.work_dir)
             second.note_agent(self.work_dir, sidecar)
             self.write_json(
@@ -629,6 +695,24 @@ class TestUsageParsingAndRendering(ResourceSummaryCase):
         self.assertEqual(phase["cached_input_tokens"], 120)
         self.assertEqual(phase["cost_usd"], 1.5)
 
+    def test_codex_resume_keeps_tokens_when_price_changes_or_becomes_unknown(self) -> None:
+        tracker = self.tracker()
+        tracker.initialize(resume=False)
+        for i, cost in enumerate((1.0, 3.0, None), 1):
+            invocation = f"{i:032x}"
+            recorder = self.recorder("phase1", invocation)
+            recorder.start_target("demo", self.work_dir)
+            recorder.note_agent(self.work_dir, self.work_dir / "agent.usage.json")
+            payload = _normalized(session="same", tokens=100 * i, cached=20 * i, cost=cost)
+            payload["pricing_version"] = f"rates-{i}"
+            self.write_json(self.work_dir, "agent.usage.json", payload)
+            recorder.finish_target("demo")
+            tracker.capture_invocation("phase1", ["demo"], invocation)
+            if i > 1:
+                summary = self.summary(self.work_dir)
+                self.assertIn(f"{100 * i} total ({20 * i} cached) | N/A", summary)
+                self.assertNotIn("$3.00", summary)
+
     def test_claude_retry_adds_archived_invocation_usage(self) -> None:
         tracker = self.tracker()
         tracker.initialize(resume=False)
@@ -636,7 +720,7 @@ class TestUsageParsingAndRendering(ResourceSummaryCase):
         archived = self.work_dir / "agent.usage.attempt-1.json"
         invocation_id = "2c" * 16
         recorder = self.recorder("phase1", invocation_id)
-        with mock.patch("specula.resource_summary.time.monotonic", side_effect=[0.0, 1.0]):
+        with mock.patch("specular.resource_summary.time.monotonic", side_effect=[0.0, 1.0]):
             recorder.start_target("demo", self.work_dir)
             recorder.note_agent(self.work_dir, sidecar, attempt=1)
             self.write_json(
@@ -677,7 +761,7 @@ class TestUsageParsingAndRendering(ResourceSummaryCase):
         archived = self.work_dir / "agent.usage.attempt-1.json"
         invocation_id = "2d" * 16
         recorder = self.recorder("phase1", invocation_id)
-        with mock.patch("specula.resource_summary.time.monotonic", side_effect=[0.0, 1.0]):
+        with mock.patch("specular.resource_summary.time.monotonic", side_effect=[0.0, 1.0]):
             recorder.start_target("demo", self.work_dir)
             recorder.note_agent(self.work_dir, sidecar, attempt=1)
             self.write_json(
@@ -713,7 +797,7 @@ class TestUsageParsingAndRendering(ResourceSummaryCase):
         archived = self.work_dir / "agent.usage.attempt-1.json"
         invocation_id = "3d" * 16
         recorder = self.recorder("phase1", invocation_id)
-        with mock.patch("specula.resource_summary.time.monotonic", side_effect=[0.0, 1.0]):
+        with mock.patch("specular.resource_summary.time.monotonic", side_effect=[0.0, 1.0]):
             recorder.start_target("demo", self.work_dir)
             recorder.note_agent(self.work_dir, sidecar, attempt=1)
             self.write_json(
@@ -761,18 +845,18 @@ class TestUsageParsingAndRendering(ResourceSummaryCase):
         archived = self.work_dir / "agent.usage.attempt-1.json"
         invocation_id = "31" * 16
         recorder = self.recorder("phase1", invocation_id)
-        with mock.patch("specula.resource_summary.time.monotonic", side_effect=[0.0, 1.0]):
+        with mock.patch("specular.resource_summary.time.monotonic", side_effect=[0.0, 1.0]):
             recorder.start_target("demo", self.work_dir)
             recorder.note_agent(self.work_dir, sidecar, attempt=1)
             self.write_json(
                 self.work_dir,
                 "agent.usage.json",
                 _normalized(
-                    session="opencode-retry",
+                    session="pi-retry",
                     tokens=740,
                     cached=200,
                     cost=0.001784,
-                    agent="opencode",
+                    agent="pi",
                 ),
             )
             sidecar.replace(archived)
@@ -786,11 +870,11 @@ class TestUsageParsingAndRendering(ResourceSummaryCase):
                 self.work_dir,
                 "agent.usage.json",
                 _normalized(
-                    session="opencode-retry",
+                    session="pi-retry",
                     tokens=250,
                     cached=70,
                     cost=0.001430,
-                    agent="opencode",
+                    agent="pi",
                 ),
             )
             recorder.finish_target("demo")
@@ -810,6 +894,45 @@ class TestUsageParsingAndRendering(ResourceSummaryCase):
             ["agent.usage.attempt-1.json", "agent.usage.json"],
         )
 
+    def test_opencode_retry_and_manual_continuation_add_up_each_attempt(self) -> None:
+        # Each OpenCode usage file holds that launch's own usage, so attempts add up.
+        first_usage = _normalized(session="opencode", tokens=740, cached=200, cost=0.001784, agent="opencode")
+        second_usage = _normalized(session="opencode", tokens=250, cached=70, cost=0.001430, agent="opencode")
+        for name, first_id, second_id in (("retried", "36" * 16, "36" * 16), ("continued", "34" * 16, "35" * 16)):
+            with self.subTest(name):
+                work_dir = self.target_dir(name)
+                tracker = self.tracker({name: work_dir})
+                tracker.initialize(resume=False)
+                sidecar = work_dir / "agent.usage.json"
+                archived = work_dir / "agent.usage.attempt-1.json"
+                recorder = self.recorder("phase1", first_id)
+                with mock.patch("specular.resource_summary.time.monotonic", side_effect=[0.0, 1.0, 2.0, 3.0]):
+                    recorder.start_target(name, work_dir)
+                    recorder.note_agent(work_dir, sidecar, attempt=1)
+                    self.write_json(work_dir, "agent.usage.json", first_usage)
+                    if second_id != first_id:
+                        # A later pipeline invocation continues the attempt sequence.
+                        recorder.finish_target(name)
+                        tracker.capture_invocation("phase1", [name], first_id)
+                        recorder = self.recorder("phase1", second_id)
+                        recorder.start_target(name, work_dir)
+                    sidecar.replace(archived)
+                    recorder.note_agent(work_dir, sidecar, attempt=2, archived_usage_path=archived)
+                    self.write_json(work_dir, "agent.usage.json", second_usage)
+                    recorder.finish_target(name)
+                tracker.capture_invocation("phase1", [name], second_id)
+
+                phase = self.phase_state(self.state(work_dir), "phase1")
+                self.assertEqual(phase["total_tokens"], 990)
+                self.assertEqual(phase["cached_input_tokens"], 270)
+                self.assertAlmostEqual(cast(float, phase["cost_usd"]), 0.003214)
+                self.assertFalse(phase["usage_incomplete"])
+                record = json.loads(self.record_path(work_dir, second_id).read_text())
+                self.assertTrue(record["usage_complete"])
+                self.assertEqual(
+                    record.get("continued_usage", []), ["agent.usage.json"] if second_id != first_id else []
+                )
+
     def test_manual_resume_does_not_recount_prior_claude_archive(self) -> None:
         tracker = self.tracker()
         tracker.initialize(resume=False)
@@ -818,7 +941,7 @@ class TestUsageParsingAndRendering(ResourceSummaryCase):
 
         first_id = "2e" * 16
         first = self.recorder("phase1", first_id)
-        with mock.patch("specula.resource_summary.time.monotonic", side_effect=[0.0, 1.0]):
+        with mock.patch("specular.resource_summary.time.monotonic", side_effect=[0.0, 1.0]):
             first.start_target("demo", self.work_dir)
             first.note_agent(self.work_dir, sidecar, attempt=1)
             self.write_json(
@@ -832,7 +955,7 @@ class TestUsageParsingAndRendering(ResourceSummaryCase):
 
         second_id = "2f" * 16
         second = self.recorder("phase1", second_id)
-        with mock.patch("specula.resource_summary.time.monotonic", side_effect=[2.0, 3.0]):
+        with mock.patch("specular.resource_summary.time.monotonic", side_effect=[2.0, 3.0]):
             second.start_target("demo", self.work_dir)
             second.note_agent(
                 self.work_dir,
@@ -862,18 +985,18 @@ class TestUsageParsingAndRendering(ResourceSummaryCase):
 
         first_id = "32" * 16
         first = self.recorder("phase1", first_id)
-        with mock.patch("specula.resource_summary.time.monotonic", side_effect=[0.0, 1.0]):
+        with mock.patch("specular.resource_summary.time.monotonic", side_effect=[0.0, 1.0]):
             first.start_target("demo", self.work_dir)
             first.note_agent(self.work_dir, sidecar)
             self.write_json(
                 self.work_dir,
                 "agent.usage.json",
                 _normalized(
-                    session="opencode-manual",
+                    session="pi-manual",
                     tokens=740,
                     cached=200,
                     cost=0.001784,
-                    agent="opencode",
+                    agent="pi",
                 ),
             )
             first.finish_target("demo")
@@ -882,7 +1005,7 @@ class TestUsageParsingAndRendering(ResourceSummaryCase):
 
         second_id = "33" * 16
         second = self.recorder("phase1", second_id)
-        with mock.patch("specula.resource_summary.time.monotonic", side_effect=[2.0, 3.0]):
+        with mock.patch("specular.resource_summary.time.monotonic", side_effect=[2.0, 3.0]):
             second.start_target("demo", self.work_dir)
             second.note_agent(
                 self.work_dir,
@@ -894,11 +1017,11 @@ class TestUsageParsingAndRendering(ResourceSummaryCase):
                 self.work_dir,
                 "agent.usage.json",
                 _normalized(
-                    session="opencode-manual",
+                    session="pi-manual",
                     tokens=990,
                     cached=270,
                     cost=0.003214,
-                    agent="opencode",
+                    agent="pi",
                 ),
             )
             second.finish_target("demo")
@@ -919,7 +1042,7 @@ class TestUsageParsingAndRendering(ResourceSummaryCase):
         sidecar = self.work_dir / "agent.usage.json"
         invocation_id = "30" * 16
         recorder = self.recorder("phase1", invocation_id)
-        with mock.patch("specula.resource_summary.time.monotonic", side_effect=[0.0, 1.0]):
+        with mock.patch("specular.resource_summary.time.monotonic", side_effect=[0.0, 1.0]):
             recorder.start_target("demo", self.work_dir)
             recorder.note_agent(self.work_dir, sidecar, attempt=1)
             recorder.note_agent(self.work_dir, sidecar, attempt=2)
@@ -939,13 +1062,81 @@ class TestUsageParsingAndRendering(ResourceSummaryCase):
         self.assertFalse(record["usage_complete"])
         self.assertEqual([entry["path"] for entry in record["usage"]], ["agent.usage.json"])
 
-    def test_missing_cost_is_a_dash_while_tokens_remain_visible(self) -> None:
+    def test_forgotten_invocation_is_not_a_missing_archive_for_the_next_one(self) -> None:
+        tracker = self.tracker()
+        tracker.initialize(resume=False)
+        sidecar = self.work_dir / "agent.usage.json"
+        archived = self.work_dir / "agent.usage.attempt-1.json"
+        invocation_id = "34" * 16
+        recorder = self.recorder("phase1", invocation_id)
+        with mock.patch("specular.resource_summary.time.monotonic", side_effect=[0.0, 1.0]):
+            recorder.start_target("demo", self.work_dir)
+            recorder.note_agent(self.work_dir, sidecar, attempt=1)
+            self.write_json(
+                self.work_dir,
+                "agent.usage.json",
+                _claude(session="claude-first", tokens=(400, 100, 200, 40), cost=0.001784),
+            )
+            sidecar.replace(archived)
+            # Attempt 2 stops before its agent starts: no usage, nothing to archive.
+            recorder.note_agent(self.work_dir, sidecar, attempt=2, archived_usage_path=archived)
+            recorder.forget_agent(self.work_dir, sidecar)
+            recorder.note_agent(self.work_dir, sidecar, attempt=3)
+            self.write_json(
+                self.work_dir,
+                "agent.usage.json",
+                _claude(session="claude-fresh", tokens=(100, 50, 70, 30), cost=0.001430),
+            )
+            recorder.finish_target("demo")
+        tracker.capture_invocation("phase1", ["demo"], invocation_id)
+
+        phase = self.phase_state(self.state(self.work_dir), "phase1")
+        self.assertEqual(phase["total_tokens"], 990)
+        self.assertAlmostEqual(cast(float, phase["cost_usd"]), 0.003214)
+        self.assertFalse(phase["usage_incomplete"])
+        record = json.loads(self.record_path(self.work_dir, invocation_id).read_text())
+        self.assertTrue(record["usage_complete"])
+        self.assertNotIn("continued_usage", record)
+        self.assertEqual(
+            [entry["path"] for entry in record["usage"]],
+            ["agent.usage.attempt-1.json", "agent.usage.json"],
+        )
+
+    def test_forgotten_last_invocation_leaves_no_missing_usage(self) -> None:
+        tracker = self.tracker()
+        tracker.initialize(resume=False)
+        sidecar = self.work_dir / "agent.usage.json"
+        archived = self.work_dir / "agent.usage.attempt-1.json"
+        invocation_id = "35" * 16
+        recorder = self.recorder("phase1", invocation_id)
+        with mock.patch("specular.resource_summary.time.monotonic", side_effect=[0.0, 1.0]):
+            recorder.start_target("demo", self.work_dir)
+            recorder.note_agent(self.work_dir, sidecar, attempt=1)
+            self.write_json(
+                self.work_dir,
+                "agent.usage.json",
+                _claude(session="claude-only", tokens=(400, 100, 200, 40), cost=0.001784),
+            )
+            sidecar.replace(archived)
+            recorder.note_agent(self.work_dir, sidecar, attempt=2, archived_usage_path=archived)
+            recorder.forget_agent(self.work_dir, sidecar)
+            recorder.finish_target("demo")
+        tracker.capture_invocation("phase1", ["demo"], invocation_id)
+
+        phase = self.phase_state(self.state(self.work_dir), "phase1")
+        self.assertEqual(phase["total_tokens"], 740)
+        self.assertFalse(phase["usage_incomplete"])
+        record = json.loads(self.record_path(self.work_dir, invocation_id).read_text())
+        self.assertTrue(record["usage_complete"])
+        self.assertEqual([entry["path"] for entry in record["usage"]], ["agent.usage.attempt-1.json"])
+
+    def test_missing_cost_preserves_tokens_without_claiming_a_price(self) -> None:
         tracker = self.tracker()
         tracker.initialize(resume=False)
         sidecar = self.work_dir / "agent.usage.json"
         invocation_id = "3c" * 16
         recorder = self.recorder("phase1", invocation_id)
-        with mock.patch("specula.resource_summary.time.monotonic", side_effect=[0.0, 1.0]):
+        with mock.patch("specular.resource_summary.time.monotonic", side_effect=[0.0, 1.0]):
             recorder.start_target("demo", self.work_dir)
             recorder.note_agent(self.work_dir, sidecar)
             self.write_json(
@@ -957,7 +1148,7 @@ class TestUsageParsingAndRendering(ResourceSummaryCase):
         tracker.capture_invocation("phase1", ["demo"], invocation_id)
 
         self.assertIn(
-            "| Phase 1 | 1s | 420 total (200 cached) | - |",
+            "| Phase 1 | 1s | 420 total (200 cached) | N/A |",
             self.summary(self.work_dir),
         )
 
@@ -967,7 +1158,7 @@ class TestUsageParsingAndRendering(ResourceSummaryCase):
         sidecar = self.work_dir / "agent.usage.json"
         invocation_id = "4c" * 16
         recorder = self.recorder("phase1", invocation_id)
-        with mock.patch("specula.resource_summary.time.monotonic", side_effect=[0.0, 1.0]):
+        with mock.patch("specular.resource_summary.time.monotonic", side_effect=[0.0, 1.0]):
             recorder.start_target("demo", self.work_dir)
             recorder.note_agent(self.work_dir, sidecar)
             self.write_json(
@@ -996,7 +1187,7 @@ class TestUsageParsingAndRendering(ResourceSummaryCase):
         for index, definition in enumerate(PHASES, 1):
             invocation_id = f"{index:x}" * 32
             recorder = self.recorder(definition.key, invocation_id)
-            with mock.patch("specula.resource_summary.time.monotonic", side_effect=[0.0, 10.0]):
+            with mock.patch("specular.resource_summary.time.monotonic", side_effect=[0.0, 10.0]):
                 recorder.start_target("demo", self.work_dir)
                 recorder.finish_target("demo")
             tracker.capture_invocation(definition.key, ["demo"], invocation_id)
@@ -1011,8 +1202,8 @@ class TestUsageParsingAndRendering(ResourceSummaryCase):
         tracker.initialize(resume=False)
 
         text = self.summary(self.work_dir)
-        self.assertIn("# Specula Summary", text)
-        self.assertIn("## Result\n\n- Run status: **Incomplete**", text)
+        self.assertIn("# demo — run incomplete", text)
+        self.assertIn("- Run status: **Incomplete**", text)
         self.assertIn("## Findings\n\nThe findings summary is unavailable", text)
         self.assertIn("## Validation limits", text)
         self.assertIn("| Target | demo |", text)
@@ -1021,13 +1212,29 @@ class TestUsageParsingAndRendering(ResourceSummaryCase):
         self.assertIn("| Agent / model | - / - |", text)
         self.assertIn("| Reasoning effort | - |", text)
         self.assertIn("- Confirmation report: -", text)
-        self.assertIn("- Severity report: -", text)
+        self.assertNotIn("Severity report", text)
         self.assertIn("| Phase | Runtime | Tokens | Estimated cost |", text)
         for label in ("Phase 1", "Phase 2", "Phase 2.5", "Phase 3", "Phase 4a", "Phase 4b"):
             self.assertIn(f"| {label} | - | - | - |", text)
         self.assertIn("| **Total (incomplete)** | - | - | - |", text)
         self.assertIn("- Configured maximum parallelism: 1", text)
         self.assertIn("- Configured TLC limits: 8G memory; 4 workers", text)
+
+    def test_target_limits_found_during_the_run_join_the_run_coverage(self) -> None:
+        other = self.target_dir("other")
+        tracker = self.tracker({"demo": self.work_dir, "other": other}, validation_limits=("Run-wide limit.",))
+        tracker.initialize(resume=False)
+        tracker.add_validation_limits("demo", ["No traces were collected.", "No traces were collected.", " "])
+        tracker.add_validation_limits("demo", ["Run-wide limit."])
+        tracker.add_validation_limits("missing", ["ignored"])
+        tracker.complete_run()
+        self.assertIn(
+            "## What Specular checked\n\n- Run-wide limit.\n- No traces were collected.\n", self.summary(self.work_dir)
+        )
+        self.assertNotIn("No traces were collected.", self.summary(other))
+        self.assertEqual(
+            self.state(self.work_dir)["validation_limits"], ["Run-wide limit.", "No traces were collected."]
+        )
 
     def test_complete_summary_preserves_final_findings_and_orders_sections(self) -> None:
         fragment = (
@@ -1057,23 +1264,32 @@ class TestUsageParsingAndRendering(ResourceSummaryCase):
 
         text = self.summary(self.work_dir)
         self.assertIn("- Run status: **Complete**", text)
-        self.assertIn(fragment, text)
-        self.assertIn("\n## Run coverage\n\n- The validation review was skipped.", text)
-        self.assertNotIn("\n### Run coverage\n", text)
+        # Missing prior-report metadata cannot establish novelty.
+        self.assertIn(
+            "# demo — 1 confirmed bug\n\n**1 with unknown prior-report status**\n\nThe run reproduced one issue and found one mitigated issue.",
+            text,
+        )
+        self.assertIn("| ID | Severity | Finding | Reproduction |", text)
+        self.assertIn("| [Bug 1](confirmed-bugs.md#entry-1) | — | Delayed update | Reproduced |", text)
+        self.assertNotIn("A delayed update can replace current state.", text)
+        self.assertIn("## Validation limits\n\n- The reproduction used a public API with controlled timing.", text)
+        self.assertIn("\n## What Specular checked\n\n", text)
+        self.assertIn("- The validation review was skipped.", text)
+        self.assertNotIn("candidate finding", text)
         self.assertIn("| Target | demo |", text)
         self.assertIn("| Original source commit | abc123 |", text)
         self.assertIn("| Current attempt source commit | def456 |", text)
         self.assertIn("| Agent / model | codex / gpt-5.6-sol |", text)
         self.assertIn("| Reasoning effort | high |", text)
         self.assertIn("- [Confirmation report](confirmed-bugs.md)", text)
-        self.assertIn("- [Severity report](bug-severity.md)", text)
+        self.assertNotIn("bug-severity.md", text)
         headings = [
-            "## Result",
-            "## Findings",
+            "# demo — 1 confirmed bug",
+            "## Bugs with unknown prior-report status",
             "## Validation limits",
-            "## Run coverage",
+            "## What Specular checked",
+            "## Reports",
             "## Run details",
-            "## Detailed reports",
             "## Resource usage",
         ]
         positions = [text.index(heading) for heading in headings]
@@ -1095,7 +1311,7 @@ class TestUsageParsingAndRendering(ResourceSummaryCase):
         marker = "FINDING FROM THE PREVIOUS COMPLETED RUN"
         self.work_dir.mkdir(parents=True)
         (self.work_dir / FINDINGS_SUMMARY_FILENAME).write_text(
-            f"Previous result.\n\n## Findings\n\n{marker}\n\n## Validation limits\n\nNone.\n"
+            f"{marker}.\n\n## Findings\n\n- Other dispositions: 0.\n\n## Validation limits\n\nNone.\n"
         )
         (self.work_dir / "confirmed-bugs.md").write_text(_confirmed_report())
         first = self.tracker()
@@ -1119,7 +1335,7 @@ class TestUsageParsingAndRendering(ResourceSummaryCase):
         for name, work_dir in targets.items():
             work_dir.mkdir(parents=True)
             (work_dir / FINDINGS_SUMMARY_FILENAME).write_text(
-                f"{name} result.\n\n## Findings\n\n{name.upper()} FINDING\n\n## Validation limits\n\nNone.\n"
+                f"{name.upper()} FINDING.\n\n## Findings\n\n- Other dispositions: 0.\n\n## Validation limits\n\nNone.\n"
             )
             (work_dir / "confirmed-bugs.md").write_text(_confirmed_report())
         first = self.tracker(targets)
@@ -1206,10 +1422,10 @@ class TestUsageParsingAndRendering(ResourceSummaryCase):
                 self.assertIn("The findings summary is unavailable", text)
 
     def test_fragment_wording_does_not_hide_an_otherwise_valid_summary(self) -> None:
-        body = "- The severity field stayed unchanged while the Level 3 cache recovered."
+        body = "The severity field stayed unchanged while the Level 3 cache recovered."
         self.work_dir.mkdir(parents=True)
         (self.work_dir / FINDINGS_SUMMARY_FILENAME).write_text(
-            f"One issue was reproduced.\n\n## Findings\n\n{body}\n\n## Validation limits\n\nNone recorded.\n"
+            f"{body}\n\n## Findings\n\n- Other dispositions: 0.\n\n## Validation limits\n\nNone recorded.\n"
         )
         (self.work_dir / "confirmed-bugs.md").write_text(_confirmed_report())
         tracker = self.tracker()
@@ -1242,7 +1458,9 @@ class TestUsageParsingAndRendering(ResourceSummaryCase):
         tracker.complete_run()
 
         summary = self.summary(self.work_dir)
-        self.assertIn(fragment, summary)
+        self.assertIn("# demo — 1 confirmed bug", summary)
+        self.assertIn("One issue remains; one prior issue was fixed.", summary)
+        self.assertIn("| [Bug 1](confirmed-bugs.md#entry-2) | — | Remaining issue | Reproduced |", summary)
         self.assertNotIn("The findings summary is unavailable", summary)
         self.assertNotIn("MC-1", summary)
 
@@ -1261,7 +1479,15 @@ class TestUsageParsingAndRendering(ResourceSummaryCase):
         tracker.initialize(resume=False)
         tracker.complete_run()
 
-        self.assertIn(fragment, self.summary(self.work_dir))
+        text = self.summary(self.work_dir)
+        self.assertIn("the severity field and Level 3 cache are domain terms.", text)
+        # The title is whatever the agent wrote after the ID, punctuation included.
+        self.assertIn("| [Bug 1](confirmed-bugs.md#entry-1) | — | another title | Reproduced |", text)
+        self.assertIn(
+            "| [Finding 1](confirmed-bugs.md#entry-2) | Masked | — | \\[title punctuation changed\\] | ",
+            text,
+        )
+        self.assertIn("- Anything supported by the report.", text)
 
     def test_fragment_identity_or_status_conflicts_are_hidden(self) -> None:
         cases = {
@@ -1326,6 +1552,130 @@ class TestUsageParsingAndRendering(ResourceSummaryCase):
                 self.assertIn("The findings summary is unavailable", text)
                 self.assertNotIn(findings, text)
 
+    def test_summary_combines_severity_records_and_fragment_for_each_bug(self) -> None:
+        self.work_dir.mkdir(parents=True)
+        (self.work_dir / "confirmed-bugs.md").write_text(
+            _confirmed_report(("MC-1", "REPRODUCED"), ("CR-2", "REPRODUCED"), ("CR-3", "FALSE POSITIVE"))
+            + "\n## Entry 1: Stale vote survives restart\n\n- **Finding ID**: MC-1\n- **Source**: MC\n"
+            "- **Novelty**: KNOWN (cite: https://github.com/acme/raft/issues/48; fix-status: unfixed)\n"
+            "\n## Entry 2: Snapshot skips commit\n\n- **Finding ID**: CR-2\n- **Source**: Code Review\n"
+            "- **Novelty**: NEW\n"
+            "\n## Entry 3: Heartbeat looks late\n\n- **Finding ID**: CR-3\n- **Source**: Code Review\n"
+        )
+        (self.work_dir / "bug-severity.md").write_text(
+            "## Per-entry classification\n\n"
+            "| Entry | Finding | Status | Severity | Reasoning |\n"
+            "|---|---|---|---|---|\n"
+            "| 1 | MC-1 | REPRODUCED | Medium | r |\n"
+            "| 2 | CR-2 | REPRODUCED | Critical | r |\n"
+            "| 3 | CR-3 | FALSE POSITIVE | — | r |\n"
+        )
+        record = self.work_dir / "confirmation" / "MC-1"
+        record.mkdir(parents=True)
+        (self.work_dir / "repro").mkdir()
+        (self.work_dir / "repro/test_bugMC-1_vote.sh").write_text("run")
+        (record / "issue.json").write_text(
+            json.dumps(
+                {
+                    "id": "MC-1",
+                    "title": "A restarted follower votes twice",
+                    "source": "model-checking",
+                    "trigger": "The follower restarts before its vote reaches disk.",
+                    "consequence": "Two leaders.",
+                    "sites": ["src/raft/node.go:handleVote"],
+                    "evidence": ["repro/test_bugMC-1_vote.sh", "repro/MC-1.log", "confirmation/MC-1/notes.md"],
+                }
+            )
+        )
+        (self.work_dir / FINDINGS_SUMMARY_FILENAME).write_text(
+            "Two bugs remain.\n\n## Findings\n\n"
+            "- **MC-1 — A node can vote twice in one term** — Status: `REPRODUCED`. "
+            "Caveat: needed controlled timing.\n"
+            "- **CR-2 — Commits can be lost** — Status: `REPRODUCED`.\n\n"
+            "## Validation limits\n\n- Single machine only.\n"
+        )
+        tracker = self.tracker()
+        tracker.initialize(resume=False)
+        tracker.complete_run()
+
+        text = self.summary(self.work_dir)
+        self.assertIn(
+            "# demo — 2 confirmed bugs\n\n**1 newly identified · 1 reported upstream but unfixed**\n\n"
+            "1 Critical · 1 Medium\n\nTwo bugs remain.\n\n## Newly identified bugs\n\n"
+            "| ID | Severity | Finding | Reproduction |\n"
+            "|---|---|---|---|\n"
+            "| [Bug 2](confirmed-bugs.md#entry-2-snapshot-skips-commit) | Critical | Commits can be lost | Reproduced |\n\n"
+            "## Previously reported, unfixed bugs\n\n"
+            "| ID | Severity | Finding | Reproduction | Prior report |\n"
+            "|---|---|---|---|---|\n"
+            "| [Bug 1](confirmed-bugs.md#entry-1-stale-vote-survives-restart) | Medium | A node can vote twice in one term "
+            "| [Reproduced](<repro/test_bugMC-1_vote.sh>) "
+            "| [#48](<https://github.com/acme/raft/issues/48>) · Unfixed |\n",
+            text,
+        )
+        self.assertNotIn("MC-1.log", text)
+        self.assertNotIn("Two leaders", text)
+        self.assertIn(
+            "## Other results\n\n- Ruled out:\n"
+            "  - [Finding 1](confirmed-bugs.md#entry-3-heartbeat-looks-late) — Heartbeat looks late\n",
+            text,
+        )
+        self.assertIn("## Validation limits\n\n- Single machine only.", text)
+        self.assertNotIn("candidate findings reviewed", text)
+
+    def test_dropped_findings_are_separate_and_titles_preserve_qualifiers(self) -> None:
+        self.work_dir.mkdir(parents=True)
+        long_title = "A restarted follower votes twice " + "because the vote record is written late " * 4
+        (self.work_dir / "confirmed-bugs.md").write_text(
+            _confirmed_report(("MC-1", "REPRODUCED"), ("CR-2", "DROPPED"), ("CR-3", "FALSE POSITIVE"))
+            + f"\n## Entry 1: {long_title}\n\n## Entry 2: Known race\n\n## Entry 3: Not a race\n"
+        )
+        record = self.work_dir / "confirmation" / "MC-1"
+        record.mkdir(parents=True)
+        (record / "issue.json").write_text(
+            json.dumps({"id": "MC-1", "sites": [f"src/raft/node{n}.go:handle" for n in range(5)]})
+        )
+        # Even with an older classifier, preserve the complete trigger conditions.
+        (self.work_dir / FINDINGS_SUMMARY_FILENAME).write_text(
+            f"One bug.\n\n## Findings\n\n- **MC-1 — {long_title}** — Status: `REPRODUCED`. Impact: Two leaders.\n"
+            "- Other dispositions: 2.\n\n## Validation limits\n\nNone.\n"
+        )
+        tracker = self.tracker()
+        tracker.initialize(resume=False)
+        tracker.complete_run()
+
+        text = self.summary(self.work_dir)
+        self.assertIn("One bug.\n\n## Bugs with unknown prior-report status", text)
+        self.assertIn(
+            "## Other results\n\n"
+            "- Already reported upstream, so not re-tested — [Finding 1](confirmed-bugs.md#entry-2-known-race)\n"
+            "- Ruled out:\n  - [Finding 2](confirmed-bugs.md#entry-3-not-a-race) — Not a race\n",
+            text,
+        )
+        row = next(line for line in text.splitlines() if line.startswith("| [Bug 1]"))
+        title = row.split(" | ")[2]
+        self.assertEqual(title, long_title.strip())
+        self.assertNotIn("## Validation limits", text)
+
+    def test_stage_skip_lines_are_dropped_for_stages_that_recorded_work(self) -> None:
+        tracker = self.tracker(
+            validation_limits=("Source analysis was skipped.", "Candidate confirmation was skipped.", "Other limit.")
+        )
+        tracker.initialize(resume=False)
+        invocation_id = "5d" * 16
+        recorder = self.recorder("phase1", invocation_id)
+        with mock.patch("specular.resource_summary.time.monotonic", side_effect=[0.0, 5.0]):
+            recorder.start_target("demo", self.work_dir)
+            recorder.finish_target("demo")
+        tracker.capture_invocation("phase1", ["demo"], invocation_id)
+        tracker.complete_run()
+
+        text = self.summary(self.work_dir)
+        self.assertIn("- Stages that ran: code analysis.", text)
+        self.assertNotIn("Source analysis was skipped.", text)
+        self.assertIn("- Candidate confirmation was skipped.", text)
+        self.assertIn("- Other limit.", text)
+
     def test_fragment_accepts_wrapped_structured_status(self) -> None:
         fragment = (
             "One issue was reproduced.\n\n"
@@ -1341,7 +1691,9 @@ class TestUsageParsingAndRendering(ResourceSummaryCase):
         tracker.initialize(resume=False)
         tracker.complete_run()
 
-        self.assertIn(fragment, self.summary(self.work_dir))
+        self.assertIn(
+            "| [Bug 1](confirmed-bugs.md#entry-1) | — | wrapped title | Reproduced |", self.summary(self.work_dir)
+        )
 
     def test_fragment_with_empty_section_is_hidden(self) -> None:
         self.work_dir.mkdir(parents=True)
@@ -1435,6 +1787,176 @@ class TestUsageParsingAndRendering(ResourceSummaryCase):
         self.assertIn("| Current attempt source commit | beta-head |", beta)
 
 
+class TestIncrementalUsage(ResourceSummaryCase):
+    def record(
+        self,
+        phase: str,
+        invocation_id: str,
+        relative: str,
+        *,
+        seconds: float,
+        tokens: int,
+        cost: float,
+        session: str | None = None,
+    ) -> None:
+        recorder = self.recorder(phase, invocation_id)
+        with mock.patch("specular.resource_summary.time.monotonic", side_effect=[0.0, seconds]):
+            recorder.start_target("demo", self.work_dir)
+            recorder.note_agent(self.work_dir, self.work_dir / relative)
+            self.write_json(
+                self.work_dir, relative, _normalized(session=session, tokens=tokens, cached=tokens // 2, cost=cost)
+            )
+            recorder.finish_target("demo")
+
+    def test_every_kind_of_confirmation_turn_is_counted(self) -> None:
+        tracker = self.tracker()
+        tracker.initialize(resume=False)
+        (self.work_dir / "confirmation" / "MC-1").mkdir(parents=True)
+        for number, role in enumerate(("A", "B", "A-repair", "A-issue", "A-verdict", "B-verdict"), start=1):
+            invocation_id = f"{number}" * 32
+            usage = f"confirmation/MC-1/turn01_{role}.usage.json"
+            self.record("phase4a", invocation_id, usage, seconds=2.0, tokens=400, cost=0.04)
+            tracker.capture_invocation("phase4a", ["demo"], invocation_id)
+
+        phase = self.phase_state(self.state(self.work_dir), "phase4a")
+        self.assertEqual(phase["total_tokens"], 2400)
+        self.assertFalse(phase["usage_incomplete"])
+
+    def test_issue_proposal_turn_continues_the_running_total_of_its_worker_session(self) -> None:
+        # Codex reports the whole native session, and the turn that corrects
+        # an issue proposal resumes the session of the worker turn before it.
+        tracker = self.tracker()
+        tracker.initialize(resume=False)
+        (self.work_dir / "confirmation" / "MC-1").mkdir(parents=True)
+        turns = (("A", 1000, 1.0), ("A-verdict", 1050, 1.05), ("A-issue", 1100, 1.1))
+        for number, (role, tokens, cost) in enumerate(turns, start=1):
+            invocation_id = f"{number}" * 32
+            usage = f"confirmation/MC-1/turn01_{role}.usage.json"
+            self.record("phase4a", invocation_id, usage, seconds=2.0, tokens=tokens, cost=cost, session="worker")
+            tracker.capture_invocation("phase4a", ["demo"], invocation_id)
+
+        phase = self.phase_state(self.state(self.work_dir), "phase4a")
+        self.assertEqual(phase["total_tokens"], 1100)
+        self.assertAlmostEqual(cast(float, phase["cost_usd"]), 1.1)
+        self.assertFalse(phase["usage_incomplete"])
+
+    def incremental_run(self) -> ResourceSummaryTracker:
+        tracker = self.tracker()
+        tracker.initialize(resume=False)
+        self.record("incremental", "1" * 32, "incremental.usage.json", seconds=3.0, tokens=200, cost=0.02)
+        tracker.capture_invocation("incremental", ["demo"], "1" * 32)
+        return tracker
+
+    def test_incremental_summary_counts_ci_confirmation(self) -> None:
+        tracker = self.incremental_run()
+        self.record("phase4a", "2" * 32, "bug-confirmation.usage.json", seconds=2.0, tokens=400, cost=0.04)
+        tracker.capture_invocation("phase4a", ["demo"], "2" * 32)
+        tracker.complete_run()
+
+        text = self.summary(self.work_dir)
+        self.assertIn("| Incremental workflow | 3s | 200 total (100 cached) | $0.02 |", text)
+        self.assertIn("| Phase 4a | 2s | 400 total (200 cached) | $0.04 |", text)
+        self.assertIn("| **Total** | 5s | 600 total (300 cached) | $0.06 |", text)
+
+    def test_incremental_summary_without_confirmation_has_no_confirmation_row(self) -> None:
+        tracker = self.incremental_run()
+        tracker.complete_run()
+
+        text = self.summary(self.work_dir)
+        self.assertNotIn("Phase 4a", text)
+        self.assertIn("| **Total** | 3s | 200 total (100 cached) | $0.02 |", text)
+
+    def test_interrupted_ci_confirmation_is_listed_as_unmeasured(self) -> None:
+        tracker = self.incremental_run()
+        with mock.patch("specular.resource_summary.time.monotonic", return_value=0.0):
+            self.recorder("phase4a", "2" * 32).start_target("demo", self.work_dir)
+        tracker.capture_invocation("phase4a", ["demo"], "2" * 32)
+        tracker.complete_run()
+
+        text = self.summary(self.work_dir)
+        self.assertIn("| Phase 4a | - | - | - |", text)
+        self.assertIn("| **Total (incomplete)** | 3s | 200 total (100 cached) | $0.02 |", text)
+
+    def test_usage_reports_unobserved_values_as_null(self) -> None:
+        tracker = self.incremental_run()
+        with mock.patch("specular.resource_summary.time.monotonic", return_value=0.0):
+            self.recorder("phase4a", "2" * 32).start_target("demo", self.work_dir)
+        tracker.capture_invocation("phase4a", ["demo"], "2" * 32)
+
+        usage = tracker.usage("demo")
+        assert usage is not None
+        self.assertEqual(
+            usage.to_object(),
+            {
+                "complete": False,
+                "runtime_seconds": 3.0,
+                "total_tokens": 200,
+                "cached_input_tokens": 100,
+                "cost_usd": 0.02,
+                "phases": {
+                    "incremental": {
+                        "complete": True,
+                        "runtime_seconds": 3.0,
+                        "total_tokens": 200,
+                        "cached_input_tokens": 100,
+                        "cost_usd": 0.02,
+                    },
+                    "phase4a": {
+                        "complete": False,
+                        "runtime_seconds": None,
+                        "total_tokens": None,
+                        "cached_input_tokens": None,
+                        "cost_usd": None,
+                    },
+                },
+            },
+        )
+
+    def test_usage_is_none_until_a_phase_records_usage(self) -> None:
+        tracker = self.tracker()
+        tracker.initialize(resume=False)
+        self.assertTrue((self.work_dir / STATE_FILENAME).is_file())
+        self.assertIsNone(tracker.usage("demo"))
+        self.assertIsNone(tracker.usage("other"))
+
+    def test_interrupted_first_conversation_keeps_its_phase_layout(self) -> None:
+        # A killed Agent leaves an active record: recorded, but nothing measured.
+        for phase, label, rows in (
+            ("incremental", "Incremental workflow", ["incremental"]),
+            ("main", "Main session (Phases 1-3)", ["main", "phase4a", "phase4b"]),
+        ):
+            with self.subTest(phase=phase):
+                self.work_dir = self.target_dir(phase)
+                tracker = self.tracker()
+                tracker.initialize(resume=False)
+                with mock.patch("specular.resource_summary.time.monotonic", return_value=0.0):
+                    self.recorder(phase, "1" * 32).start_target("demo", self.work_dir)
+                tracker.capture_invocation(phase, ["demo"], "1" * 32)
+
+                usage = tracker.usage("demo")
+                assert usage is not None
+                recorded = usage.to_object()
+                self.assertEqual(list(cast(dict[str, object], recorded["phases"])), rows)
+                self.assertEqual(
+                    (recorded["complete"], recorded["runtime_seconds"], recorded["cost_usd"]), (False, None, None)
+                )
+                text = self.summary(self.work_dir)
+                self.assertIn(f"| {label} | - | - | - |", text)
+                self.assertNotIn("| Phase 1 |", text)
+
+    def test_usage_keeps_invocations_whose_state_write_failed(self) -> None:
+        tracker = self.incremental_run()
+        self.record("phase4a", "2" * 32, "bug-confirmation.usage.json", seconds=2.0, tokens=400, cost=0.04)
+        with mock.patch("specular.resource_summary._atomic_write", side_effect=OSError("disk full")):
+            tracker.capture_invocation("phase4a", ["demo"], "2" * 32)
+
+        self.assertFalse(self.phase_state(self.state(self.work_dir), "phase4a")["cost_observed"])
+        usage = tracker.usage("demo")
+        assert usage is not None
+        self.assertEqual((usage.total_tokens, usage.complete), (600, True))
+        self.assertAlmostEqual(cast(float, usage.cost_usd), 0.06)
+
+
 class TestSafety(ResourceSummaryCase):
     def test_summary_invalidation_removes_only_the_entry(self) -> None:
         outside = self.root / "outside.md"
@@ -1456,7 +1978,6 @@ class TestSafety(ResourceSummaryCase):
 
         self.assertTrue(path.is_dir())
 
-    @unittest.skipUnless(hasattr(os, "symlink"), "symlinks unavailable")
     def test_symlinked_findings_fragment_and_report_are_not_exposed(self) -> None:
         outside_findings = self.root / "outside-findings.md"
         outside_findings.write_text("## Findings\n\nOUTSIDE FINDING\n")
@@ -1476,7 +1997,7 @@ class TestSafety(ResourceSummaryCase):
         self.assertIn("The findings summary is unavailable", text)
         self.assertNotIn("[Confirmation report](confirmed-bugs.md)", text)
         self.assertIn("- Confirmation report: -", text)
-        self.assertIn("- [Severity report](bug-severity.md)", text)
+        self.assertNotIn("bug-severity.md", text)
 
     def test_restored_usage_path_cannot_escape_target(self) -> None:
         outside = self.root / "outside-usage.json"
@@ -1519,7 +2040,6 @@ class TestSafety(ResourceSummaryCase):
         self.assertFalse(phase["tokens_observed"])
         self.assertTrue(phase["usage_incomplete"])
 
-    @unittest.skipUnless(hasattr(os, "symlink"), "symlinks unavailable")
     def test_symlinked_usage_sidecar_is_not_followed(self) -> None:
         outside = self.root / "outside.json"
         outside.write_text(json.dumps(_normalized(session="outside", tokens=999, cached=900, cost=9.0)) + "\n")
@@ -1530,7 +2050,7 @@ class TestSafety(ResourceSummaryCase):
         tracker.initialize(resume=False)
         invocation_id = "5e" * 16
         recorder = self.recorder("phase1", invocation_id)
-        with mock.patch("specula.resource_summary.time.monotonic", side_effect=[0.0, 1.0]):
+        with mock.patch("specular.resource_summary.time.monotonic", side_effect=[0.0, 1.0]):
             recorder.start_target("demo", self.work_dir)
             recorder.note_agent(self.work_dir, sidecar)
             recorder.finish_target("demo")
@@ -1544,7 +2064,6 @@ class TestSafety(ResourceSummaryCase):
         self.assertFalse(phase["cost_observed"])
         self.assertTrue(phase["usage_incomplete"])
 
-    @unittest.skipUnless(hasattr(os, "symlink"), "symlinks unavailable")
     def test_symlinked_usage_parent_is_rejected_without_touching_destination(self) -> None:
         outside = self.root / "outside"
         outside.mkdir()
@@ -1556,7 +2075,7 @@ class TestSafety(ResourceSummaryCase):
         invocation_id = "5f" * 16
         recorder = self.recorder("phase4a", invocation_id)
 
-        with mock.patch("specula.resource_summary.time.monotonic", side_effect=[0.0, 1.0]):
+        with mock.patch("specular.resource_summary.time.monotonic", side_effect=[0.0, 1.0]):
             recorder.start_target("demo", self.work_dir)
             with self.assertRaisesRegex(OSError, "unsafe resource usage directory"):
                 recorder.note_agent(self.work_dir, confirmation / "MC-1" / "turn01_A.usage.json")
@@ -1570,7 +2089,6 @@ class TestSafety(ResourceSummaryCase):
 
         self.assertFalse((self.work_dir / INVOCATION_DIRNAME).exists())
 
-    @unittest.skipUnless(hasattr(os, "symlink"), "symlinks unavailable")
     def test_symlinked_work_directory_is_rejected_without_touching_destination(self) -> None:
         outside = self.root / "outside"
         outside.mkdir()
@@ -1582,6 +2100,194 @@ class TestSafety(ResourceSummaryCase):
             recorder.start_target("demo", linked)
 
         self.assertEqual(list(outside.iterdir()), [])
+
+
+class SummaryViewParts(unittest.TestCase):
+    def test_entry_anchor_matches_github_heading_ids(self) -> None:
+        cases = {
+            (1, "F2a — Stale savedCurrentTerm in Vote Reply Handler"): (
+                "entry-1-f2a--stale-savedcurrentterm-in-vote-reply-handler"
+            ),
+            (2, "`send_on_closed()` can't fail"): "entry-2-send_on_closed-cant-fail",
+            (3, "Stop() closed it, panicking  the process"): "entry-3-stop-closed-it-panicking-the-process",
+            (4, "Ünïcode tïtle \\| escaped"): "entry-4-ünïcode-tïtle--escaped",
+            (5, ""): "entry-5",
+        }
+        for (number, title), anchor in cases.items():
+            with self.subTest(title=title):
+                self.assertEqual(finding_reports.entry_anchor(number, title), anchor)
+
+    def test_prior_report_reads_the_last_novelty_claim(self) -> None:
+        cases = {
+            "- **Novelty**: NEW": summary_view.Prior("NEW"),
+            "- **Novelty**: UNKNOWN (tracker unreachable)": summary_view.Prior("UNKNOWN"),
+            "- **Novelty**: KNOWN-fixed (https://github.com/a/b/pull/7)": summary_view.Prior(
+                "KNOWN", "https://github.com/a/b/pull/7", True
+            ),
+            "- **Novelty**: KNOWN (cite: https://x.test/doc and https://github.com/a/b/issues/3; fix-status: unfixed)": (
+                summary_view.Prior("KNOWN", "https://github.com/a/b/issues/3", False)
+            ),
+            "- **Novelty**: NEW\n- **Novelty**: KNOWN (mailing list)": summary_view.Prior("KNOWN"),
+            "- **Novelty**: KNOWN (cite: `https://github.com/a/b/issues/25`; fix-status: fixed)": summary_view.Prior(
+                "KNOWN", "https://github.com/a/b/issues/25", True
+            ),
+            "- **Novelty**: KNOWN-unfixed — see https://x.test/doc, https://github.com/a/b/issues/16.": (
+                summary_view.Prior("KNOWN", "https://github.com/a/b/issues/16", False)
+            ),
+            "- **Novelty**: KNOWN-fixed (**https://github.com/a/b/pull/7**)": summary_view.Prior(
+                "KNOWN", "https://github.com/a/b/pull/7", True
+            ),
+            "- **Novelty**: PARTIALLY KNOWN (cite: https://github.com/a/b/issues/9; known: x; new: y)": (
+                summary_view.Prior("PARTIALLY KNOWN", "https://github.com/a/b/issues/9", known_part="x", new_part="y")
+            ),
+            "- **Novelty**: PARTIALLY KNOWN": summary_view.Prior("UNKNOWN"),
+            "no claim": None,
+        }
+        for block, prior in cases.items():
+            with self.subTest(block=block):
+                self.assertEqual(summary_view.prior_report(block), prior)
+        self.assertEqual(
+            summary_view._prior_label(summary_view.Prior("KNOWN", "https://x.test/r")), "[Reported](<https://x.test/r>)"
+        )
+        self.assertEqual(summary_view._prior_label(summary_view.Prior("KNOWN")), "Reported")
+        self.assertEqual(
+            summary_view._prior_label(summary_view.Prior("PARTIALLY KNOWN", "https://github.com/a/b/issues/9")),
+            "[#9](<https://github.com/a/b/issues/9>) · Partly reported",
+        )
+
+    def test_partially_known_claim_keeps_both_parts_as_written(self) -> None:
+        known = "Path A, where `Overwrite` prunes a delete; the PR is open (unfixed)"
+        new = "Path B, where `Replace.validate()` misses it, has no prior report"
+        cases = {
+            f"(cite: #9; known: {known}; new: {new})": (known, new),
+            f"(cite: #9; known: {known}; new: {new}) — see the log (section 2).": (known, new),
+            f"(cite: #9; new: {new}; known: {known})": (known, new),
+            "(cite: #9; known: x; new: 1) a crash 2) a leak)": ("x", "1) a crash 2) a leak"),
+            f"— cite: #9; known: {known}; new: {new}": (known, new),
+            f"(cite: #9; new: {new})": (None, new),
+            f"(cite: #9; known: {known})": (known, None),
+            "(cite: #9)": (None, None),
+            '("cite: #9")': (None, None),
+            "`(cite: #9; known: a; new: b)`": (None, None),
+            "(cite: #9; known: ; new: )": (None, None),
+            # Other separators, emphasis and extra fields keep each part under its own label.
+            "(cite: #9, known: a, new: b)": ("a", "b"),
+            "(cite: #9; **known:** a; **new**: b)": ("a", "b"),
+            "(cite: #9; known: a; fix-status: unfixed; new: b)": ("a", "b"),
+            "(cite: #9; known: a; new: b; fix-status: unfixed)": ("a", "b"),
+            "(cite: #9; known: a;new: renew: b)": ("a", "renew: b"),
+            "(cite: #9;known:a;new:b)": ("a", "b"),
+            "(cite: #9; known: a. New: b)": ("a.", "b"),
+            "(cite: #9; known: a (see #7); new: b)": ("a (see #7)", "b"),
+            # Labels, parentheses and spaces inside code belong to the text.
+            "(cite: #9; known: `new: x`; new: `{old: 1, new: 2}`)": ("`new: x`", "`{old: 1, new: 2}`"),
+            "(cite: #9; known: `{old: 1, new: 2}` here)": ("`{old: 1, new: 2}` here", None),
+            "(cite: #9; new: `{a: 1, known: 2}` here)": (None, "`{a: 1, known: 2}` here"),
+            "(cite: #9; known: `range(0, 5]` and `foo)`; new: b)": ("`range(0, 5]` and `foo)`", "b"),
+            '(cite: #9; known: `key = " "`; new: `key = "  "`)': ('`key = " "`', '`key = "  "`'),
+            # Unclear or cut off at the line end: show neither part.
+            "(cite: #9; known: a sets new: true; new: b)": (None, None),
+            "(cite: #9; known: a, where\n  b fails; new: c)": (None, None),
+            "(cite: #9; known: crash in commit()\n  during a retry; new: c)": (None, None),
+            "(cite: #9; known: crash in commit()\n\n  - new: c)": (None, None),
+            "(cite: #9; known: 1) crash\n  2) leak; new: c)": (None, None),
+            "(cite: #9; known: a; new: crash in commit()\r\nafter timeout)": (None, None),
+            "— cite: #9; known: crash in\n  commit; new: c": (None, None),
+            "(cite: #9; known: range (0, 5]; new: b)": (None, None),
+            # A label right after a word, or one inside parentheses, may belong to the text.
+            "(cite: #9; known: the flag new: true is ignored)": (None, None),
+            "(cite: #9; new: the option known: false is dropped)": (None, None),
+            "(cite: #9; known: a; new: b (searched; cite: none))": (None, None),
+            # A complete claim is not affected by what follows it.
+            "(cite: #9; known: a(); new: b())\n- **Location**: x.py:1": ("a()", "b()"),
+            "(cite: #9; known: a; new: b)\r\n\r\nText": ("a", "b"),
+            "(cite: #9; known: a; new: b)\nVERDICT: REPRODUCED": ("a", "b"),
+        }
+        for claim, parts in cases.items():
+            with self.subTest(claim=claim):
+                prior = summary_view.prior_report(f"- **Novelty**: PARTIALLY KNOWN {claim}")
+                assert prior
+                self.assertEqual(prior.novelty, "PARTIALLY KNOWN")
+                self.assertEqual((prior.known_part, prior.new_part), parts)
+
+    def test_inline_prose_escapes_text_but_not_code(self) -> None:
+        cases = {
+            "`List<T>` in `a[0]`": "`List<T>` in `a[0]`",
+            "<b>x</b> [y](z) \\": "&lt;b>x&lt;/b> \\[y\\](z) \\\\",
+            "``a`<b>`` <i>": "``a`<b>`` &lt;i>",
+            "``<b>` <i>": "``&lt;b>` &lt;i>",  # unequal backticks are not code
+            "` <b>": "` &lt;b>",
+            '  a   b\nc `k = "  "`  d ': 'a b c `k = "  "` d',
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(summary_view._inline_prose(text), expected)
+
+    def test_fragment_items_the_validator_accepts_keep_their_title_and_caveat(self) -> None:
+        report = (
+            "# R\n\n| Entry | Finding | Status | Counts as final bug? |\n|---|---|---|---|\n"
+            "| 1 | MC-1 | REPRODUCED | yes |\n\n## Entry 1: Long\n"
+        )
+        cases = {
+            "- **MC-1 — Two leaders** — Status: `REPRODUCED`. Caveat: needs controlled timing.": "needs controlled timing",
+            "- **MC-1 — Two leaders** — Status: `REPRODUCED` — Caveat: needs controlled timing.": (
+                "needs controlled timing"
+            ),
+            "- **MC-1 — Two leaders** — Status: `REPRODUCED`": None,
+        }
+        for item, caveat in cases.items():
+            with self.subTest(item=item):
+                fragment = f"Takeaway.\n\n## Findings\n\n{item}\n\n## Validation limits\n\n- None.\n"
+                self.assertIsNone(findings_fragment_issue(fragment, report))
+                self.assertEqual(summary_view._fragment(fragment)[0], {"MC-1": ("Two leaders", caveat)})
+
+    def test_absolute_links_skip_code_and_keep_absolute_targets(self) -> None:
+        root = Path("/out/t")
+        text = (
+            "See [log](<repro/a b.log>), [notes](confirmation/MC-1/notes.md) and [summary.md](summary.md).\n"
+            "Keep [web](https://x.test/a), [here](#entry-1), [abs](</out/t/x.md>) and `[code](repro/c.py)`.\n"
+            "```\n[fenced](repro/f.py)\n```\n"
+        )
+        expected = (
+            "See [log](</out/t/repro/a b.log>), [notes](</out/t/confirmation/MC-1/notes.md>) and "
+            "[summary.md](</out/t/summary.md>).\n"
+            "Keep [web](https://x.test/a), [here](#entry-1), [abs](</out/t/x.md>) and `[code](repro/c.py)`.\n"
+            "```\n[fenced](repro/f.py)\n```\n"
+        )
+        self.assertEqual(summary_view.absolute_links(text, root), expected)
+        self.assertEqual(summary_view.absolute_links(expected, root), expected)
+
+    def test_test_link_names_the_runner_script(self) -> None:
+        def link(*tests: str) -> str:
+            finding = summary_view.Finding(entry=1, id="MC-1", status="REPRODUCED", title="t", tests=tests)
+            return summary_view._test_link(finding)
+
+        self.assertEqual(
+            link("repro/test_bugMC-1_stale_vote_test.go", "repro/test_bugMC-1_stale_vote.sh"),
+            "[stale_vote.sh](<repro/test_bugMC-1_stale_vote.sh>)",
+        )
+        self.assertEqual(link("repro/test_bugMC-1_a|b_test.go"), "[a\\|b_test.go](<repro/test_bugMC-1_a|b_test.go>)")
+        self.assertEqual(link(), summary_view.NONE)
+
+    def test_hidden_defects_keep_their_caveat_beside_them(self) -> None:
+        finding = summary_view.Finding(
+            entry=3,
+            id="CR-4",
+            status="MASKED",
+            title="Timer restarts",
+            heading="Timer restarts",
+            short_title="Elections can take longer",
+            caveat="randomized timeouts limit the delay",
+            severity="High",
+        )
+        lines = summary_view.render(summary_view.FindingsView((finding,), None, ()))
+        self.assertIn(
+            "| [Finding 3](index.md#evidence-by-finding) | Masked | High | Elections can take longer "
+            "| randomized timeouts limit the delay |",
+            lines,
+        )
+        self.assertIn("## Other findings", lines)
+        self.assertNotIn("## Newly identified bugs", lines)
 
 
 if __name__ == "__main__":

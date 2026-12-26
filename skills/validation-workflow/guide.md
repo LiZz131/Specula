@@ -19,15 +19,17 @@ These pull in opposite directions. Fixing trace failures may loosen the spec (in
 | Hunting configs | `MC_hunt_*.cfg` — Scenario-specific configs (for bug hunting) |
 | Trace files | `.ndjson` files from instrumented test runs |
 | Instrumentation spec | `instrumentation-spec.md` — maps spec actions to source code locations |
+| Coverage audit | `harness/trace-coverage.md` — which model actions real executions cover |
 | Run command | Command to launch TLC for model checking |
 
 ## Output
 
 - Verified spec: all traces pass AND no invariant violations
+- `harness/trace-coverage.md` brought up to date with the verified spec
 
 ### Required Artifacts
 
-All artifacts are relative to `.specula-output/`:
+All artifacts are relative to `.specular-output/`:
 
 | Artifact | Path | Description |
 |----------|------|-------------|
@@ -43,14 +45,15 @@ All artifacts are relative to `.specula-output/`:
 1. **Verify all files exist**: base spec, trace spec, MC spec, trace files, instrumentation-spec, hunting configs
 2. **Read `instrumentation-spec.md`**: understand the mapping between spec actions and source code locations — you'll need this when analyzing failures and making fixes
 3. **Read `harness/INSTRUMENTATION.md`**: understand how to adjust instrumentation if trace validation reveals capture timing or field issues
-4. **Check `Trace.cfg` has `PROPERTIES TraceMatched`** (uncommented). If missing, add it — without it validation reports false positives.
-5. **Create `spec/changelog.md`** (or open existing one)
+4. **Read `harness/trace-coverage.md`** and the harness-generation skill's `references/trace-coverage.md`: know which actions real executions cover and how coverage is counted. If the audit is missing, write it before validating
+5. **Check `Trace.cfg` has `PROPERTIES TraceMatched`** (uncommented). If missing, add it — without it validation reports false positives.
+6. **Create `spec/changelog.md`** (or open existing one)
 
 ---
 
 ## Phase 1: Trace Validation Round
 
-**Goal**: Ensure all traces pass validation.
+**Goal**: Ensure all traces pass validation, and that they cover the model as `harness/trace-coverage.md` records.
 
 **Delegate to sub-skill**: Follow the methodology in `../tla-trace-workflow/guide.md`.
 
@@ -60,8 +63,10 @@ All artifacts are relative to `.specula-output/`:
 3. After each fix, re-run `run_trace_validation_parallel` to check for regressions
 4. Record each fix in `changelog.md` (see format below)
 5. Continue until all traces pass
+6. Recount coverage on the current spec and update `harness/trace-coverage.md`. A trace the spec no longer accepts covers nothing. If coverage is below the target, or a Scenario or `MC` ledger row has no trace reaching its trigger path, and no reason is recorded, add the scenario or the fault injection, collect the traces, and validate them
+7. Do not reach "all traces pass" by dropping a trace, loosening a post-state comparison, or declaring an observable field unobservable
 
-**When all traces pass**: proceed to Phase 2.
+**When all traces pass and the audit is current**: proceed to Phase 2.
 
 ---
 
@@ -98,7 +103,7 @@ All artifacts are relative to `.specula-output/`:
 
 **Tracking regressions**: If a trace that passed in a previous round now fails, mark it as `[regression]` in changelog. This is informational — handle it the same way as any other failure.
 
-**Convergence**: Both phases pass in the same round with no spec modifications needed. The spec is now trusted. Proceed to Bug Hunting.
+**Convergence**: Both phases pass in the same round with no spec modifications needed, and `harness/trace-coverage.md` describes this spec. The spec is now trusted. Proceed to Bug Hunting.
 
 ---
 
@@ -112,23 +117,32 @@ All artifacts are relative to `.specula-output/`:
 
 For each hunting config, alternate between BFS and simulation to maximize coverage:
 
-1. **BFS first** (30 min) — exhaustive within reachable diameter. Check the diameter achieved in TLC output.
-2. **If diameter ≤ 25** — the BFS run is too shallow to expose many bugs. Follow up with a **simulation run** (30 min) on the same config to reach deeper states.
-3. **If diameter > 25** — BFS coverage is likely sufficient. Simulation follow-up is optional.
+1. **BFS first** (30 min) — check in TLC output whether it exhausted the state space, and the depth reached.
+2. **If BFS did not exhaust the state space** — follow up with a **simulation run** (30 min) on the same config, with enough depth to reach the target interactions. Only an exhaustive BFS makes the simulation follow-up unnecessary.
 
 **Do NOT shrink config bounds to make BFS go deeper.** Counter bounds (timeout limits, crash limits, etc.) directly control which bug-triggering executions are reachable. Reducing them to fit BFS eliminates the very interleavings where bugs hide. When BFS is too shallow, use simulation for depth — not tighter bounds.
+
+### Liveness Configs
+
+Safety hunting comes first. Run the `MC_hunt_<scenario>_live.cfg` configs after the safety configs, and keep all liveness runs together to no more than about 30% of the bug-hunting time and compute. This is a guideline, not a gate: a liveness run cut off by its budget is recorded as inconclusive, not as a blocker.
+
+Liveness configs run BFS only, without the simulation follow-up, because simulation does not report most liveness violations. BFS has to finish before a liveness run can show that the property holds, so shrink constants unrelated to the property rather than the faults the property is about. A run without violation also needs a reachable premise (see "Check the result" in `spec_generation/references/liveness-pattern.md`). Read violations with the "Liveness Counterexamples" section of `tla-checking-workflow`.
+
+### Defects Seen in Real Traces
+
+A real trace can show the implementation breaking a promise before model checking does (the trace workflow's Code Defect case). Such a defect joins the findings through the model: the spec accepts what the code does, the promise is an invariant enabled in the hunt config for that Scenario, and the violation is reported with a TLC counterexample — from model checking, or from checking the invariant on that trace when model checking does not reach it in its run. It is then a model-checking finding like the others.
 
 ### Steps
 
 1. Collect any `[bug]` entries already recorded in `changelog.md` during Phase 2 (Case C found during convergence) — these will be included in the final report
 2. For each `MC_hunt_*.cfg`:
-   - **Run 1 (BFS)**: Launch TLC model checking (30 min). Record diameter and state count from output.
-   - If violation found → **Case C** (real bug). Analyze counterexample: describe execution path, cross-reference with implementation code, identify root cause and affected code locations.
-   - If no violation and diameter ≤ 25 → **Run 2 (Simulation)**: Launch TLC simulation (30 min, `-S -n 999999999`) on the same config for deeper exploration.
+   - **Run 1 (BFS)**: Launch TLC model checking (30 min). Record whether it exhausted the state space, the depth, and the state count from output.
+   - If violation found → **Case C** (real bug). Analyze counterexample: describe execution path, cross-reference with implementation code, identify root cause and affected code locations. Then keep exploring the same config: rerun with `-C` (TLC `-continue`), or disable that property or filter the known counterexample, keeping the other properties enabled.
+   - If BFS did not exhaust the state space → **Run 2 (Simulation)**: Launch TLC simulation (30 min, `-S -n 999999999`) on the same config with enough depth to reach the target interactions. Skip this for liveness configs.
    - Save all TLC output to `spec/output/`
 3. Produce `spec/bug-report.md` with all findings — **read `references/bug-report-format.md`** for the template
-4. Produce `spec/findings.json` — a structured mirror of the same findings — **read `references/findings-json-format.md`** for the schema. Every `## Bug N` in the report gets exactly one entry; emit `"findings": []` (present, not missing) when no bugs are found.
-5. If no bugs found across all configs: still write the report (state space coverage, diameter achieved per config, + "no violations found")
+4. Produce `spec/findings.json` — **read `references/findings-json-format.md`** for the schema. Set `workflow_complete` to `true` only after finishing the required checks on the current model. If interrupted, set it to `false` and document the outstanding checks in the report. Include one entry per `## Bug N` and emit `"findings": []` when no bugs are found.
+5. If no bugs found across all configs: still write the report (state space coverage, diameter achieved per config, whether each liveness config's BFS finished, + "no violations found")
 
 ---
 
@@ -140,10 +154,13 @@ Maintain a single `spec/changelog.md`. One line per fix, grouped by round.
 ## Round N - Trace Validation
 - [fix] ActionName: brief description of what was wrong and how it was fixed (Trace: filename.ndjson)
 - [regression] ActionName: brief description (Trace: filename.ndjson, was passing in Round M)
+- [fix-harness] ActionName: what the trace misreported and how the capture was corrected (Trace: filename.ndjson)
+- [bug] ActionName: the trace shows the code breaking a promise; invariant added (Trace: filename.ndjson)
 
 ## Round N - Model Checking
 - [fix-inv] InvariantName: brief description of invariant change (Case A)
 - [fix-spec] ActionName: brief description of spec change (Case B)
+- [fix-fairness] LiveSpec: fairness added or strengthened, with the `file:line` guaranteeing the action runs (Case B)
 - [bug] ActionName: brief description of real bug found (Case C)
 
 ## Result
@@ -180,4 +197,4 @@ Converged in N rounds. Bug hunting: M bugs found / no bugs found.
 
 ## Additional References
 
-For additional examples beyond the built-in ones, see the [Specula case-studies repository](https://github.com/specula-org/specula-case-studies) which contains 60+ completed case studies across distributed systems, consensus protocols, and concurrent data structures.
+For additional examples beyond the built-in ones, see the [Specular case-studies repository](https://github.com/specular-org/specular-case-studies) which contains 60+ completed case studies across distributed systems, consensus protocols, and concurrent data structures.

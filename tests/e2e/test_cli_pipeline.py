@@ -1,4 +1,4 @@
-"""End-to-end dry-run test for the `specula` CLI.
+"""End-to-end dry-run test for the `specular` CLI.
 
 Drives the whole chain a user hits — `cli.py` -> `bash launch_pipeline.sh` (the
 exec shim) -> `python3 pipelinelib.py` — with `--dry-run`, and asserts on the
@@ -8,7 +8,7 @@ the canonical case dir is written. No unit test crosses the shim boundary; this
 one does. `--dry-run` prints each phase's command instead of spawning an agent,
 so it needs no `claude` and no network.
 
-Hermetic via a copied specroot: `SPECULA_ROOT` derives from the entry file's
+Hermetic via a copied specroot: `SPECULAR_ROOT` derives from the entry file's
 location (`parents[2]`), so copying the package + launch scripts into a tmp tree
 makes the minted `runs/` land there, never in the real repo.
 
@@ -23,6 +23,7 @@ import contextlib
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -32,10 +33,11 @@ import time
 import unittest
 from pathlib import Path
 
-from specula import phaselib
+from specular import phaselib
 
+EMPTY_SEVERITY = (Path(__file__).parents[1] / "fixtures/empty-severity.md").read_text()
 REAL_ROOT = Path(__file__).resolve().parents[2]
-REAL_PKG = REAL_ROOT / "src" / "specula"
+REAL_PKG = REAL_ROOT / "src" / "specular"
 REAL_LAUNCH = REAL_ROOT / "scripts" / "launch"
 REAL_SCHEDULER = REAL_ROOT / "scripts" / "exp" / "scheduler.sh"
 
@@ -43,18 +45,18 @@ REAL_SCHEDULER = REAL_ROOT / "scripts" / "exp" / "scheduler.sh"
 RUN_ID_RE = re.compile(r"^\d{8}-\d{6}-[0-9a-f]{4}$")
 
 # env that would steer isolation/agent selection; popped so the default-mint
-# path is what runs (an ambient SPECULA_RUN_DIR would reroute the mint).
+# path is what runs (an ambient SPECULAR_RUN_DIR would reroute the mint).
 _VOLATILE = (
-    "SPECULA_RUN_DIR",
-    "SPECULA_PHASE",
-    "SPECULA_WORK_DIR",
-    "SPECULA_PIPELINE_LOG",
-    "SPECULA_SOURCE_SNAPSHOT",
-    "SPECULA_SANDBOX_EXTRA_WRITE",
-    "SPECULA_STOP_GATE",
-    "SPECULA_MODEL",
-    "SPECULA_EFFORT",
-    "SPECULA_BYOM_PATH",
+    "SPECULAR_RUN_DIR",
+    "SPECULAR_PHASE",
+    "SPECULAR_WORK_DIR",
+    "SPECULAR_PIPELINE_LOG",
+    "SPECULAR_SOURCE_SNAPSHOT",
+    "SPECULAR_SANDBOX_EXTRA_WRITE",
+    "SPECULAR_STOP_GATE",
+    "SPECULAR_MODEL",
+    "SPECULAR_EFFORT",
+    "SPECULAR_BYOM_PATH",
     "CLAUDE_CONFIG_DIR",
     "CLAUDE_ALIAS",
     "CLAUDE_EFFORT",
@@ -62,10 +64,12 @@ _VOLATILE = (
     "CODEX_MODEL",
     "CODEX_EFFORT",
     "COPILOT_MODEL",
-    "SPECULA_INVOCATION_ID",
-    "SPECULA_MANUAL_RESUME",
-    "SPECULA_FRESH_CONTEXT",
-    "SPECULA_RUN_LOCK_FD",
+    "SPECULAR_INVOCATION_ID",
+    "SPECULAR_MANUAL_RESUME",
+    "SPECULAR_FRESH_CONTEXT",
+    "SPECULAR_RUN_LOCK_FD",
+    # Fixture reports must not be appended to the real job summary when the tests run on GitHub Actions.
+    "GITHUB_STEP_SUMMARY",
 )
 
 ALL_PHASE_SKIPS = (
@@ -88,13 +92,39 @@ class CliE2E(unittest.TestCase):
         self.addCleanup(d.cleanup)
         root = Path(d.name).resolve() / "specroot"
         (root / "src").mkdir(parents=True)
-        shutil.copytree(REAL_PKG, root / "src" / "specula", ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(REAL_PKG, root / "src" / "specular", ignore=shutil.ignore_patterns("__pycache__"))
+        # The hermetic specroot contains no JVM, Maven build or Python tool
+        # environments. Stub only the component probe, not the run/CI guards.
+        with (root / "src/specular/runtime.py").open("a") as fixture:
+            fixture.write("\nRuntime.inspect = lambda self, *args, **kwargs: {}\n")
+            fixture.write("prerequisites = lambda required: None\n")
+            # These tests replace adapter scripts, not native CLI binaries.
+            fixture.write("check_agents = lambda agents: None\n")
         shutil.copytree(REAL_LAUNCH, root / "scripts" / "launch", ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(REAL_ROOT / "scripts/tlc/backends", root / "scripts/tlc/backends")
         (root / "scripts" / "exp").mkdir(parents=True, exist_ok=True)
         shutil.copy2(REAL_SCHEDULER, root / "scripts" / "exp" / "scheduler.sh")
         for c in case_dirs:
             (root / "case-studies" / c).mkdir(parents=True)
         return root
+
+    @staticmethod
+    def fake_sany(root: Path) -> Path:
+        """Make SANY available to a specroot without a JVM.
+
+        A placeholder ``lib/tla2tools.jar`` and a fake ``java``
+        (``fixtures/fake_sany.py``); returns the directory to put first on PATH.
+        """
+        (root / "lib").mkdir(exist_ok=True)
+        (root / "lib/tla2tools.jar").write_bytes(b"")
+        bindir = root / "fake-bin"
+        bindir.mkdir(exist_ok=True)
+        java = bindir / "java"
+        java.write_text(
+            f'#!/bin/sh\nexec "{sys.executable}" "{Path(__file__).parent / "fixtures/fake_sany.py"}" "$@"\n'
+        )
+        java.chmod(0o755)
+        return bindir
 
     def workdir(self) -> Path:
         d = tempfile.TemporaryDirectory()
@@ -114,14 +144,22 @@ class CliE2E(unittest.TestCase):
         return bindir
 
     def run_cli(
-        self, root: Path, args: list[str], cwd: Path, stub_sleep: bool = False
+        self,
+        root: Path,
+        args: list[str],
+        cwd: Path,
+        stub_sleep: bool = False,
+        *,
+        extra_env: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
         env = {k: v for k, v in os.environ.items() if k not in _VOLATILE}
         env["HOME"] = str(cwd)  # empty HOME -> quota gate finds no creds, proceeds
         if stub_sleep:
             env["PATH"] = f"{self._instant_sleep_bindir()}:" + env.get("PATH", "")
+        if extra_env:
+            env.update(extra_env)
         return subprocess.run(
-            [sys.executable, str(root / "src" / "specula" / "cli.py"), *args],
+            [sys.executable, str(root / "src" / "specular" / "cli.py"), *args],
             cwd=str(cwd),
             env=env,
             capture_output=True,
@@ -151,8 +189,19 @@ class CliE2E(unittest.TestCase):
         self.assertEqual(os.readlink(latest), run.name)
 
         # neither the launch cwd nor the canonical case dir is written
-        self.assertFalse((work / ".specula-output").exists(), "launch cwd polluted")
-        self.assertFalse((root / "case-studies" / "footest" / ".specula-output").exists(), "case dir polluted")
+        self.assertFalse((work / ".specular-output").exists(), "launch cwd polluted")
+        self.assertFalse((root / "case-studies" / "footest" / ".specular-output").exists(), "case dir polluted")
+
+    def test_checker_choice_comes_from_backend_files(self) -> None:
+        root = self.specroot()
+        work = self.workdir()
+        (root / "scripts/tlc/backends/example.sh").write_text("prepare_backend() { prepare_native; }\n")
+        for args in (["run", "--help"], ["run", "--incremental", "--help"]):
+            help_text = self.run_cli(root, args, cwd=work).stdout
+            self.assertIn("example", next(line for line in help_text.splitlines() if "--checker=" in line))
+        proc = self.run_cli(root, ["run", "--checker=example", "--dry-run", "footest"], cwd=work)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(json.loads((self.sole_run_dir(root) / "run.json").read_text())["checker"], "example")
 
     def test_run_dry_run_sequences_phases(self) -> None:
         root = self.specroot()
@@ -162,7 +211,7 @@ class CliE2E(unittest.TestCase):
         out = proc.stdout
         # the full-chain banner + a dry-run phase line (proves the shim reached
         # pipelinelib and printed rather than launched) + the completion line
-        self.assertIn("Specula", out)
+        self.assertIn("Specular", out)
         self.assertIn("[DRY RUN] bash scripts/launch/launch_code_analysis.sh", out)
         self.assertIn("Pipeline completed", out)
 
@@ -183,7 +232,7 @@ class CliE2E(unittest.TestCase):
         self.assertEqual(len(inputs), 1)
         self.assertEqual((inputs[0] / "user-guidance.md").read_text(), user_text)
         effective = (inputs[0] / "effective-guidance.md").read_text()
-        self.assertEqual((run / "footest/.specula-output/.prompt-extra.initial.md").read_text(), effective)
+        self.assertEqual((run / "footest/.specular-output/.prompt-extra.initial.md").read_text(), effective)
         self.assertEqual(guidance.read_text(), user_text)
         self.assertFalse((run / "ci-baseline.json").exists())
         for launcher in (
@@ -196,7 +245,26 @@ class CliE2E(unittest.TestCase):
         ):
             self.assertIn(launcher, proc.stdout)
 
-    def _ci_init_adapter(self, root: Path, *, interrupt_validation: bool = False) -> Path:
+    def _ci_init_adapter(
+        self, root: Path, *, interrupt_validation: bool = False, findings: tuple[tuple[str, str], ...] = ()
+    ) -> Path:
+        reproduced = sum(status == "REPRODUCED" for _, status in findings)
+        severity = (
+            EMPTY_SEVERITY.replace("Total entries: 0", f"Total entries: {len(findings)}")
+            .replace("Reproduced bugs: 0", f"Reproduced bugs: {reproduced}")
+            .replace("Severity-bearing findings: 0", f"Severity-bearing findings: {len(findings) - reproduced}")
+            .replace("High: 0", f"High: {len(findings)}")
+        )
+        summary = f"{len(findings)} fixture findings.\n\n## Findings\n\n"
+        for number, (fid, status) in enumerate(findings, 1):
+            likelihood = "Medium | Needs a delayed reply." if status == "REPRODUCED" else "— | —"
+            severity += (
+                f"| {number} | {fid} | {status} | High | A delayed reply caused a wrong result. | {likelihood} |\n"
+            )
+            summary += f"- **{fid}: Fixture** — Status: {status}. Fixture evidence only.\n"
+        summary += (
+            "- Other dispositions: 0.\n\n## Validation limits\n\nFixture only; no semantic validation was performed.\n"
+        )
         adapter = root / "scripts/launch/adapters/fake.sh"
         adapter.write_text(
             "#!/bin/sh\nset -eu\n"
@@ -206,31 +274,31 @@ class CliE2E(unittest.TestCase):
             "  --log=*) log=${arg#*=} ;;\n"
             "  --resume-state=*) resume=${arg#*=} ;;\n"
             "esac; done\n"
-            'printf "%s\\n" "$SPECULA_PHASE" >> "$0.phases"\n'
-            'cp "$prompt" "$0.$SPECULA_PHASE.prompt"\n'
-            'printf "%s\\n" "${SPECULA_BYOM_PATH-}" > "$0.$SPECULA_PHASE.byom"\n'
-            'case "$SPECULA_PHASE" in\n'
+            'printf "%s\\n" "$SPECULAR_PHASE" >> "$0.phases"\n'
+            'cp "$prompt" "$0.$SPECULAR_PHASE.prompt"\n'
+            'printf "%s\\n" "${SPECULAR_BYOM_PATH-}" > "$0.$SPECULAR_PHASE.byom"\n'
+            'case "$SPECULAR_PHASE" in\n'
             "  code_analysis)\n"
-            '    printf "# Fixture modeling brief\\n" > "$SPECULA_WORK_DIR/modeling-brief.md"\n'
+            '    printf "# Fixture modeling brief\\n" > "$SPECULAR_WORK_DIR/modeling-brief.md"\n'
             "    ;;\n"
             "  spec_generation)\n"
-            '    mkdir -p "$SPECULA_WORK_DIR/spec"\n'
-            '    if [ -n "${SPECULA_BYOM_PATH-}" ]; then\n'
-            '      printf "# Adopted fixture scope\\n" > "$SPECULA_WORK_DIR/modeling-brief.md"\n'
-            '      if [ -d "$SPECULA_BYOM_PATH" ]; then\n'
-            '        cp -R "$SPECULA_BYOM_PATH/." "$SPECULA_WORK_DIR/"\n'
+            '    mkdir -p "$SPECULAR_WORK_DIR/spec"\n'
+            '    if [ -n "${SPECULAR_BYOM_PATH-}" ]; then\n'
+            '      printf "# Adopted fixture scope\\n" > "$SPECULAR_WORK_DIR/modeling-brief.md"\n'
+            '      if [ -d "$SPECULAR_BYOM_PATH" ]; then\n'
+            '        cp -R "$SPECULAR_BYOM_PATH/." "$SPECULAR_WORK_DIR/"\n'
             "      else\n"
-            '        cp "$SPECULA_BYOM_PATH" "$SPECULA_WORK_DIR/spec/base.tla"\n'
+            '        cp "$SPECULAR_BYOM_PATH" "$SPECULAR_WORK_DIR/spec/base.tla"\n'
             "      fi\n"
             "    fi\n"
             "    for file in base.tla MC.tla Trace.tla instrumentation-spec.md; do\n"
-            '      if [ ! -f "$SPECULA_WORK_DIR/spec/$file" ]; then printf "fixture model\\n" > "$SPECULA_WORK_DIR/spec/$file"; fi\n'
+            '      if [ ! -f "$SPECULAR_WORK_DIR/spec/$file" ]; then printf "fixture model\\n" > "$SPECULAR_WORK_DIR/spec/$file"; fi\n'
             "    done\n"
             "    ;;\n"
             "  harness_generation)\n"
-            '    mkdir -p "$SPECULA_WORK_DIR/harness" "$SPECULA_WORK_DIR/traces"\n'
-            '    if [ ! -f "$SPECULA_WORK_DIR/harness/run.sh" ]; then printf "#!/bin/sh\\n" > "$SPECULA_WORK_DIR/harness/run.sh"; fi\n'
-            '    if [ -z "$(ls -A "$SPECULA_WORK_DIR/traces")" ]; then printf \'{"event":"fixture"}\\n\' > "$SPECULA_WORK_DIR/traces/fixture.ndjson"; fi\n'
+            '    mkdir -p "$SPECULAR_WORK_DIR/harness" "$SPECULAR_WORK_DIR/traces"\n'
+            '    if [ ! -f "$SPECULAR_WORK_DIR/harness/run.sh" ]; then printf "#!/bin/sh\\n" > "$SPECULAR_WORK_DIR/harness/run.sh"; fi\n'
+            '    if [ -z "$(ls -A "$SPECULAR_WORK_DIR/traces")" ]; then printf \'{"event":"fixture"}\\n\' > "$SPECULAR_WORK_DIR/traces/fixture.ndjson"; fi\n'
             "    ;;\n"
             "  spec_validation)\n"
             '    printf x >> "$0.validation-count"\n'
@@ -239,19 +307,19 @@ class CliE2E(unittest.TestCase):
             '      printf "interrupted\\n" > "$log"\n'
             "      exit 9\n"
             "    fi\n"
-            '    printf "# Fixture report\\nValidation remains unverified.\\n" > "$SPECULA_WORK_DIR/spec/bug-report.md"\n'
-            '    printf \'{"schema_version":"2","system":"footest","generated_by":"validation-workflow","findings":[]}\\n\' '
-            '> "$SPECULA_WORK_DIR/spec/findings.json"\n'
-            '    printf "# Fixture validation limits\\nMC was not run by this fixture.\\n" > "$SPECULA_WORK_DIR/spec/changelog.md"\n'
+            '    printf "# Fixture report\\nValidation remains unverified.\\n" > "$SPECULAR_WORK_DIR/spec/bug-report.md"\n'
+            '    printf \'{"schema_version":"2","system":"footest","generated_by":"validation-workflow","workflow_complete":true,"findings":[]}\\n\' '
+            '> "$SPECULAR_WORK_DIR/spec/findings.json"\n'
+            '    printf "# Fixture validation limits\\nMC was not run by this fixture.\\n" > "$SPECULAR_WORK_DIR/spec/changelog.md"\n'
             "    ;;\n"
             "  bug_confirmation_turn)\n"
-            '    printf \'{"generated_by":"consolidate","findings":[]}\\n\' > "$SPECULA_WORK_DIR/spec/candidates.json"\n'
+            '    printf \'{"generated_by":"consolidate","findings":[]}\\n\' > "$SPECULAR_WORK_DIR/spec/candidates.json"\n'
             "    ;;\n"
             "  bug_classification)\n"
-            '    printf "# Severity Classification\\n\\n## Summary\\n\\n## Per-entry classification\\n" > "$SPECULA_WORK_DIR/bug-severity.md"\n'
-            '    printf "No impact-bearing findings were recorded.\\n\\n## Findings\\n\\n- Other dispositions: 0.\\n\\n## Validation limits\\n\\nFixture only; no semantic validation was performed.\\n" > "$SPECULA_WORK_DIR/.summary-findings.md"\n'
-            '    if [ -n "${SPECULA_BYOM_PATH-}" ] && [ ! -f "$0.omit-byom-report" ]; then\n'
-            '      printf "# BYOM Modification Report\\nSupplied assets copied; missing fixture assets added. No semantic verification performed.\\n" > "$SPECULA_WORK_DIR/byom-modification-report.md"\n'
+            f'    printf %s {shlex.quote(severity)} > "$SPECULAR_WORK_DIR/bug-severity.md"\n'
+            f'    printf %s {shlex.quote(summary)} > "$SPECULAR_WORK_DIR/.summary-findings.md"\n'
+            '    if [ -n "${SPECULAR_BYOM_PATH-}" ] && [ ! -f "$0.omit-byom-report" ]; then\n'
+            '      printf "# BYOM Modification Report\\nSupplied assets copied; missing fixture assets added. No semantic verification performed.\\n" > "$SPECULAR_WORK_DIR/byom-modification-report.md"\n'
             "    fi\n"
             "    ;;\n"
             "  *) exit 97 ;;\n"
@@ -281,6 +349,7 @@ class CliE2E(unittest.TestCase):
         self.assertEqual(baseline["validation_status"], "UNVERIFIED")
         self.assertEqual(baseline["source"]["before"]["path"], str(artifact))
         self.assertIsNone(baseline["source"]["before"]["commit"])
+        self.assertEqual(list(artifact.iterdir()), [])  # specs are copied into the source only on request
         snapshot = run / baseline["assets"]
         self.assertEqual((snapshot / "spec/base.tla").read_text(), "fixture model\n")
         self.assertTrue((snapshot / "harness/run.sh").is_file())
@@ -318,11 +387,11 @@ class CliE2E(unittest.TestCase):
         run = self.sole_run_dir(root)
         baseline = (run / "ci-baseline.json").read_bytes()
         self.assertEqual(json.loads(baseline)["pipeline_exit_code"], 9)
-        effective = (run / "footest/.specula-output/.prompt-extra.initial.md").read_text()
+        effective = (run / "footest/.specular-output/.prompt-extra.initial.md").read_text()
         resumed = self.run_cli(root, ["run", f"--run-id={run.name}"], cwd=work)
         self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
         self.assertEqual((run / "ci-baseline.json").read_bytes(), baseline)
-        self.assertEqual((run / "footest/.specula-output/.prompt-extra.initial.md").read_text(), effective)
+        self.assertEqual((run / "footest/.specular-output/.prompt-extra.initial.md").read_text(), effective)
         snapshots = list((run / "ci-init/baselines").iterdir())
         self.assertEqual(len(snapshots), 2)
         self.assertEqual(
@@ -415,38 +484,37 @@ class CliE2E(unittest.TestCase):
         adapter.write_text(
             "#!/bin/sh\n"
             "set -eu\n"
-            'printf "%s\\n" "$SPECULA_PHASE" >> "$0.phases"\n'
-            'test "$SPECULA_BYOM_PATH" = "' + str(supplied) + '"\n'
-            'case "$SPECULA_PHASE" in\n'
+            'printf "%s\\n" "$SPECULAR_PHASE" >> "$0.phases"\n'
+            'test "$SPECULAR_BYOM_PATH" = "' + str(supplied) + '"\n'
+            'case "$SPECULAR_PHASE" in\n'
             "  spec_generation)\n"
-            '    mkdir -p "$SPECULA_WORK_DIR/spec"\n'
-            '    printf "# BYOM brief\\n" > "$SPECULA_WORK_DIR/modeling-brief.md"\n'
+            '    mkdir -p "$SPECULAR_WORK_DIR/spec"\n'
+            '    printf "# BYOM brief\\n" > "$SPECULAR_WORK_DIR/modeling-brief.md"\n'
             "    for file in base.tla MC.tla Trace.tla instrumentation-spec.md; do\n"
-            '      printf "seeded\\n" > "$SPECULA_WORK_DIR/spec/$file"\n'
+            '      printf "seeded\\n" > "$SPECULAR_WORK_DIR/spec/$file"\n'
             "    done\n"
             "    ;;\n"
             "  harness_generation)\n"
-            '    mkdir -p "$SPECULA_WORK_DIR/harness" "$SPECULA_WORK_DIR/traces"\n'
-            '    printf "#!/bin/sh\\n" > "$SPECULA_WORK_DIR/harness/run.sh"\n'
-            '    printf \'{"event":"seed"}\\n\' > "$SPECULA_WORK_DIR/traces/seed.ndjson"\n'
+            '    mkdir -p "$SPECULAR_WORK_DIR/harness" "$SPECULAR_WORK_DIR/traces"\n'
+            '    printf "#!/bin/sh\\n" > "$SPECULAR_WORK_DIR/harness/run.sh"\n'
+            '    printf \'{"event":"seed"}\\n\' > "$SPECULAR_WORK_DIR/traces/seed.ndjson"\n'
             "    ;;\n"
             "  spec_validation)\n"
-            '    printf "# Bug report\\n\\nNo violations found.\\n" > "$SPECULA_WORK_DIR/spec/bug-report.md"\n'
-            '    printf \'{"schema_version":"2","system":"footest","generated_by":"validation-workflow","findings":[]}\\n\' '
-            '> "$SPECULA_WORK_DIR/spec/findings.json"\n'
-            '    printf "# Validation changelog\\n" > "$SPECULA_WORK_DIR/spec/changelog.md"\n'
+            '    printf "# Bug report\\n\\nNo violations found.\\n" > "$SPECULAR_WORK_DIR/spec/bug-report.md"\n'
+            '    printf \'{"schema_version":"2","system":"footest","generated_by":"validation-workflow","workflow_complete":true,"findings":[]}\\n\' '
+            '> "$SPECULAR_WORK_DIR/spec/findings.json"\n'
+            '    printf "# Validation changelog\\n" > "$SPECULAR_WORK_DIR/spec/changelog.md"\n'
             "    ;;\n"
             "  bug_confirmation_turn)\n"
             '    printf \'{"generated_by":"consolidate","findings":[]}\\n\' '
-            '> "$SPECULA_WORK_DIR/spec/candidates.json"\n'
+            '> "$SPECULAR_WORK_DIR/spec/candidates.json"\n'
             "    ;;\n"
             "  bug_classification)\n"
-            '    printf "# Severity Classification\\n\\n## Summary\\n\\n## Per-entry classification\\n" '
-            '> "$SPECULA_WORK_DIR/bug-severity.md"\n'
+            f'    printf %s {shlex.quote(EMPTY_SEVERITY)} > "$SPECULAR_WORK_DIR/bug-severity.md"\n'
             '    printf "No impact-bearing findings were recorded.\\n\\n## Findings\\n\\n- Other dispositions: 0.\\n\\n## Validation limits\\n\\nNo finding-specific validation limits were recorded.\\n" '
-            '> "$SPECULA_WORK_DIR/.summary-findings.md"\n'
+            '> "$SPECULAR_WORK_DIR/.summary-findings.md"\n'
             '    printf "# BYOM Modification Report\\n\\nThe supplied model was reused.\\n" '
-            '> "$SPECULA_WORK_DIR/byom-modification-report.md"\n'
+            '> "$SPECULAR_WORK_DIR/byom-modification-report.md"\n'
             "    ;;\n"
             "  *) exit 97 ;;\n"
             "esac\n"
@@ -463,12 +531,16 @@ class CliE2E(unittest.TestCase):
                 "footest|owner/repo|Go|reference",
             ],
             cwd=work,
+            extra_env={"SPECULAR_SPECS_DIR": ".specular/specs"},
         )
 
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         run = self.sole_run_dir(root)
-        target = run / "footest" / ".specula-output"
+        target = run / "footest" / ".specular-output"
         self.assertTrue((target / "byom-modification-report.md").is_file())
+        exported = artifact / ".specular/specs/footest/base.tla"
+        self.assertTrue(exported.read_text().startswith("seeded\n\\* Generated by Specular "))
+        self.assertTrue(exported.read_text().endswith("Source commit: unknown\n"))
         summary = (run / "pipeline-summary.md").read_text()
         self.assertIn("- **Phase 1 (Analysis)**: SKIPPED (BYOM)", summary)
         self.assertNotIn("- **Phase 1 (Analysis)**: OK", summary)
@@ -485,13 +557,60 @@ class CliE2E(unittest.TestCase):
         self.assertIn("bug_classification", phases)
         self.assertEqual(supplied.read_text(), "---- MODULE Model ----\n====\n")
 
+    def test_run_id_retries_blocked_instructions_without_a_phantom_session(self) -> None:
+        root, work = self.specroot(), self.workdir()
+        skill = root / "skills/code_analysis"
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text("---\nname: code-analysis\n---\n")
+        codex = work / "codex"
+        codex.write_text("""#!/bin/sh
+echo '{"installed": []}'
+""")
+        codex.chmod(0o755)
+        adapter = root / "scripts/launch/adapters/codex.sh"
+        adapter.write_text('#!/bin/sh\npwd > "$SPECULAR_WORK_DIR/modeling-brief.md"\n')
+        adapter.chmod(0o755)
+        env = {"CODEX_HOME": str(work), "PATH": f"{work}:{os.environ['PATH']}"}
+        args = ["run", "--run-id=blocked", "--agent=codex", *ALL_PHASE_SKIPS[1:], "--artifact=.", "footest"]
+        config = work / ".codex/config.toml"
+        config.parent.mkdir()
+        other = self.workdir()
+        for settings, error in (
+            ('[[skills.config]]\nname="code-analysis"\nenabled=false', "is disabled"),
+            ("[skills", "Cannot check Codex skill settings"),
+        ):
+            config.write_text(settings)
+            failed = self.run_cli(root, args, work, extra_env=env)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn(error, failed.stdout + failed.stderr)
+            run = self.sole_run_dir(root)
+            self.assertFalse(list((run / ".specular-resume/active").iterdir()))
+        retry_args = ["run", "--run-id=blocked", *ALL_PHASE_SKIPS[1:]]
+        still_blocked = self.run_cli(root, retry_args, other, extra_env=env)
+        self.assertIn("Cannot check Codex skill settings", still_blocked.stdout + still_blocked.stderr)
+        config.unlink()
+        retried = self.run_cli(root, retry_args, other, extra_env=env)
+        self.assertEqual(retried.returncode, 0, retried.stdout + retried.stderr)
+        self.assertEqual((run / "footest/.specular-output/modeling-brief.md").read_text().strip(), str(work.resolve()))
+        finished = self.run_cli(root, args, work, extra_env=env)
+        self.assertNotEqual(finished.returncode, 0)
+        self.assertIn("no unfinished agent conversation", finished.stderr)
+
     def test_run_id_resumes_interrupted_validation_without_phase_skip_flags(self) -> None:
         self._resume_interrupted_validation(enable_reviews=False)
 
     def test_run_id_resumes_interrupted_validation_with_saved_review_route(self) -> None:
         self._resume_interrupted_validation(enable_reviews=True)
 
-    def _resume_interrupted_validation(self, *, enable_reviews: bool) -> None:
+    def test_ambient_model_rejection_preserves_interrupted_validation_resume(self) -> None:
+        self._resume_interrupted_validation(enable_reviews=False, reject_ambient_model=True)
+
+    def test_incomplete_validation_preserves_session_despite_zero_exit(self) -> None:
+        self._resume_interrupted_validation(enable_reviews=False, incomplete=True)
+
+    def _resume_interrupted_validation(
+        self, *, enable_reviews: bool, reject_ambient_model: bool = False, incomplete: bool = False
+    ) -> None:
         root = self.specroot()
         work = self.workdir()
         artifact = work / "artifact"
@@ -506,28 +625,33 @@ class CliE2E(unittest.TestCase):
             "  --log=*) log=${arg#*=} ;;\n"
             "  --resume-state=*) resume=${arg#*=} ;;\n"
             "esac; done\n"
-            'case "$SPECULA_PHASE" in\n'
+            'case "$SPECULAR_PHASE" in\n'
             "  spec_validation)\n"
             '    printf x >> "$0.validation-count"\n'
-            '    attempt=$(wc -c < "$0.validation-count")\n'
+            '    attempt=$(wc -c < "$0.validation-count" | tr -d " ")\n'
             '    if [ "$attempt" -eq 1 ]; then\n'
             '      printf "validation-session\n" > "$resume"\n'
             '      printf "interrupted\n" > "$log"\n'
+            f"      if [ {int(incomplete)} -eq 1 ]; then\n"
+            '        printf "partial report" > "$SPECULAR_WORK_DIR/spec/bug-report.md"\n'
+            '        printf \'{"workflow_complete":false,"findings":[]}\' > "$SPECULAR_WORK_DIR/spec/findings.json"\n'
+            "        exit 0\n"
+            "      fi\n"
             "      exit 9\n"
             "    fi\n"
             '    test "$(cat "$resume")" = "validation-session"\n'
             '    cp "$prompt" "$0.validation-prompt"\n'
-            '    printf "bug report\n" > "$SPECULA_WORK_DIR/spec/bug-report.md"\n'
+            '    printf \'{"workflow_complete":true,"findings":[]}\\n\' > "$SPECULAR_WORK_DIR/spec/findings.json"\n'
+            '    printf "bug report\n" > "$SPECULAR_WORK_DIR/spec/bug-report.md"\n'
             "    ;;\n"
             "  bug_confirmation_turn)\n"
             '    printf \'{"generated_by":"consolidate","findings":[]}\\n\' '
-            '> "$SPECULA_WORK_DIR/spec/candidates.json"\n'
+            '> "$SPECULAR_WORK_DIR/spec/candidates.json"\n'
             "    ;;\n"
             "  bug_classification)\n"
-            '    printf "# Severity Classification\\n\\n## Summary\\n\\n## Per-entry classification\\n" '
-            '> "$SPECULA_WORK_DIR/bug-severity.md"\n'
+            f'    printf %s {shlex.quote(EMPTY_SEVERITY)} > "$SPECULAR_WORK_DIR/bug-severity.md"\n'
             '    printf "No impact-bearing findings were recorded.\\n\\n## Findings\\n\\n- Other dispositions: 0.\\n\\n## Validation limits\\n\\nNo finding-specific validation limits were recorded.\\n" '
-            '> "$SPECULA_WORK_DIR/.summary-findings.md"\n'
+            '> "$SPECULAR_WORK_DIR/.summary-findings.md"\n'
             "    ;;\n"
             "  *) exit 97 ;;\n"
             "esac\n"
@@ -538,7 +662,7 @@ class CliE2E(unittest.TestCase):
         run_id = "resume-validation"
         config = work / "agents.json"
         reviewer = adapter.with_name("fake-reviewer.sh")
-        routing_args = ["--agent=fake"]
+        routing_args = ["--agent=fake", "--model=worker-model"]
         if enable_reviews:
             config.write_text(
                 json.dumps(
@@ -558,7 +682,7 @@ class CliE2E(unittest.TestCase):
                 'printf "%s\\n" "$@" > "$0.args"\n'
                 'for arg do case "$arg" in --log=*) log=${arg#*=} ;; esac; done\n'
                 'test "${log##*/}" = "review-validation.log"\n'
-                'printf "fixture review\\n" > "$SPECULA_WORK_DIR/spec/review-validation.md"\n'
+                'printf "fixture review\\n" > "$SPECULAR_WORK_DIR/spec/review-validation.md"\n'
                 'printf "review completed\\n" > "$log"\n'
             )
             reviewer.chmod(0o755)
@@ -575,12 +699,13 @@ class CliE2E(unittest.TestCase):
                 target,
             ],
             cwd=work,
+            extra_env={"SPECULAR_SPECS_DIR": "specs"},
         )
         self.assertEqual(setup.returncode, 0, setup.stderr)
         run = root / "runs" / run_id
         pipeline_log = run / "pipeline.log"
         setup_log = pipeline_log.read_bytes()
-        wd = run / "footest" / ".specula-output"
+        wd = run / "footest" / ".specular-output"
         for rel in (
             "modeling-brief.md",
             "spec/base.tla",
@@ -602,23 +727,52 @@ class CliE2E(unittest.TestCase):
                 "--skip-analysis",
                 "--skip-specgen",
                 "--skip-harness",
-                "--skip-confirmation",
-                "--skip-classification",
-                "--skip-repair-loop",
+                *([] if incomplete else ["--skip-confirmation", "--skip-classification", "--skip-repair-loop"]),
             ],
             cwd=work,
         )
-        self.assertEqual(first.returncode, 9, first.stdout + first.stderr)
+        expected = 1 if incomplete else 9
+        self.assertEqual(first.returncode, expected, first.stdout + first.stderr)
         interrupted_log = pipeline_log.read_bytes()
         self.assertTrue(interrupted_log.startswith(setup_log))
-        self.assertIn(b"finished (exit 9)", interrupted_log)
+        self.assertIn(f"finished (exit {expected})".encode(), interrupted_log)
+        if incomplete:
+            self.assertIn(b"workflow_complete=false", interrupted_log)
+            self.assertNotIn(b"PHASE 4: BUG CONFIRMATION", interrupted_log)
+            self.assertEqual((wd / "spec/bug-report.md").read_text(), "partial report")
+            self.assertFalse((wd / "confirmed-bugs.md").exists())
         if enable_reviews:
             self.assertFalse(Path(f"{reviewer}.args").exists())
             config.unlink()
 
+        if reject_ambient_model:
+            protected_paths = [
+                run / ".specular-resume/config.json",
+                run / "run.json",
+                pipeline_log,
+                *list((run / ".specular-resume/active").glob("*.json")),
+                *list(wd.glob("*.resume.json")),
+            ]
+            protected = {path: path.read_bytes() for path in protected_paths}
+            rejected = self.run_cli(
+                root,
+                ["run", "--agent=fake", "--model=other-model", f"--artifact={artifact}", target],
+                cwd=work,
+                extra_env={"SPECULAR_RUN_DIR": str(run)},
+            )
+            self.assertEqual(rejected.returncode, 1, rejected.stdout + rejected.stderr)
+            self.assertIn("this run uses model 'worker-model'", rejected.stderr)
+            for path, contents in protected.items():
+                self.assertEqual(path.read_bytes(), contents, str(path))
+            self.assertEqual(Path(f"{adapter}.validation-count").read_text(), "x")
+
+        self.assertFalse((artifact / "specs").exists())
         resumed = self.run_cli(root, ["run", f"--run-id={run_id}"], cwd=work)
 
         self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
+        # The run remembers the folder, although neither resume set the variable.
+        self.assertIn("SPECULAR_SPECS_DIR: this run was created with specs", resumed.stdout)
+        self.assertTrue((artifact / "specs/footest/base.tla").read_text().startswith("seeded\n"))
         if enable_reviews:
             self.assertTrue((wd / "spec/review-validation.md").is_file())
             review_args = Path(f"{reviewer}.args").read_text().splitlines()
@@ -629,24 +783,27 @@ class CliE2E(unittest.TestCase):
         starts = re.findall(r"=== Pipeline invocation ([0-9a-f]{32}): started at", log_text)
         finishes = re.findall(r"=== Pipeline invocation ([0-9a-f]{32}): finished \(exit (\d+)\)", log_text)
         self.assertEqual(len(set(starts)), 3, log_text)
-        self.assertEqual(finishes, list(zip(starts, ("0", "9", "0"), strict=True)))
+        self.assertEqual(finishes, list(zip(starts, ("0", str(expected), "0"), strict=True)))
         self.assertEqual(Path(f"{adapter}.validation-count").read_text(), "xx")
         self.assertEqual(
             Path(f"{adapter}.validation-prompt").read_text(),
             phaselib._MANUAL_SESSION_RESUME_PROMPT,
         )
         self.assertTrue((wd / "confirmed-bugs.md").is_file())
-        self.assertTrue((wd / "bug-severity.md").is_file())
+        self.assertTrue((wd / ".bug-severity.md").is_file())
+        self.assertFalse((wd / "bug-severity.md").exists())
         self.assertTrue((wd / ".summary-findings.md").is_file())
         summary = (wd / "summary.md").read_text()
         self.assertIn("- Run status: **Complete**", summary)
         self.assertIn("No impact-bearing findings were recorded.", summary)
-        self.assertIn("## Findings", summary)
-        self.assertIn("## Validation limits", summary)
-        self.assertIn("## Detailed reports", summary)
+        self.assertIn("# footest — no confirmed bugs", summary)
+        self.assertNotIn("## Newly identified bugs", summary)
+        # The fixture records no run-wide limits, so the section is left out.
+        self.assertNotIn("## Validation limits", summary)
+        self.assertIn("## Reports", summary)
         self.assertIn("## Resource usage", summary)
-        self.assertEqual(list((run / ".specula-resume" / "active").glob("*.json")), [])
-        self.assertEqual(list((run / ".specula-resume" / "completed").glob("*.json")), [])
+        self.assertEqual(list((run / ".specular-resume" / "active").glob("*.json")), [])
+        self.assertEqual(list((run / ".specular-resume" / "completed").glob("*.json")), [])
 
     def test_attach_refuses_live_orphan_after_dispatcher_sigkill(self) -> None:
         root = self.specroot()
@@ -673,7 +830,7 @@ class CliE2E(unittest.TestCase):
         first = subprocess.Popen(
             [
                 sys.executable,
-                str(root / "src" / "specula" / "cli.py"),
+                str(root / "src" / "specular" / "cli.py"),
                 "run",
                 f"--run-id={run_id}",
                 "--agent=fake",
@@ -707,7 +864,7 @@ class CliE2E(unittest.TestCase):
 
         self.addCleanup(cleanup)
         run = root / "runs" / run_id
-        active_dir = run / ".specula-resume" / "active"
+        active_dir = run / ".specular-resume" / "active"
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
             if Path(f"{adapter}.started").is_file() and list(active_dir.glob("*.json")):
@@ -742,19 +899,19 @@ class CliE2E(unittest.TestCase):
 
         run = self.sole_run_dir(root)
         run_index = (run / "index.md").read_text()
-        target_dir = run / "footest" / ".specula-output"
+        target_dir = run / "footest" / ".specular-output"
         target_index = (target_dir / "index.md").read_text()
         resource_summary = (target_dir / "summary.md").read_text()
 
-        self.assertIn("| footest | [Open results](footest/.specula-output/index.md) |", run_index)
+        self.assertIn("| footest | [Open results](footest/.specular-output/index.md) |", run_index)
         self.assertIn("- Final summary: [pipeline-summary.md](pipeline-summary.md)", run_index)
         self.assertNotIn("run.json", run_index)
         self.assertNotIn("tlc-resources.json", run_index)
 
-        self.assertIn("# footest Results", target_index)
-        self.assertIn("## Final Reports", target_index)
+        self.assertIn("# footest — Output Index", target_index)
+        self.assertIn("## Reports", target_index)
         self.assertIn("[Summary](summary.md)", target_index)
-        self.assertIn("## Supporting Analysis", target_index)
+        self.assertIn("## Analysis and modeling", target_index)
         self.assertIn("Modeling brief: Not available", target_index)
         self.assertIn("[pipeline.log](../../pipeline.log)", target_index)
         self.assertNotIn("## Reviews", target_index)
@@ -778,16 +935,16 @@ class CliE2E(unittest.TestCase):
 
         run = self.sole_run_dir(root)
         run_index = (run / "index.md").read_text()
-        self.assertIn("| alpha | [Open results](alpha/.specula-output/index.md) |", run_index)
-        self.assertIn("| beta | [Open results](beta/.specula-output/index.md) |", run_index)
-        alpha = (run / "alpha" / ".specula-output" / "index.md").read_text()
-        beta = (run / "beta" / ".specula-output" / "index.md").read_text()
-        self.assertIn("# alpha Results", alpha)
+        self.assertIn("| alpha | [Open results](alpha/.specular-output/index.md) |", run_index)
+        self.assertIn("| beta | [Open results](beta/.specular-output/index.md) |", run_index)
+        alpha = (run / "alpha" / ".specular-output" / "index.md").read_text()
+        beta = (run / "beta" / ".specular-output" / "index.md").read_text()
+        self.assertIn("# alpha — Output Index", alpha)
         self.assertNotIn("beta", alpha)
-        self.assertIn("# beta Results", beta)
+        self.assertIn("# beta — Output Index", beta)
         self.assertNotIn("alpha", beta)
-        self.assertTrue((run / "alpha" / ".specula-output" / "summary.md").is_file())
-        self.assertTrue((run / "beta" / ".specula-output" / "summary.md").is_file())
+        self.assertTrue((run / "alpha" / ".specular-output" / "summary.md").is_file())
+        self.assertTrue((run / "beta" / ".specular-output" / "summary.md").is_file())
 
     def test_run_tuning_and_retry_budgets_reach_phase_and_review_commands(self) -> None:
         for model, effort in (("gpt-5.5", "high"), ("", "")):
@@ -847,8 +1004,13 @@ class CliE2E(unittest.TestCase):
                             "agent": "opencode",
                             "model": "openai/gpt-5.4",
                         },
+                        "cursor": {
+                            "agent": "cursor-cli",
+                            "model": "grok-4.7-low",
+                        },
                     },
                     "phases": {
+                        "harness": "cursor",
                         "confirm": "confirmation",
                         "review": "reviewer",
                     },
@@ -867,6 +1029,10 @@ class CliE2E(unittest.TestCase):
         analysis = next(line for line in lines if "launch_code_analysis.sh" in line)
         confirmation = next(line for line in lines if "launch_bug_confirmation.sh" in line)
         review = next(line for line in lines if "launch_review.sh analysis" in line)
+        harness = next(line for line in lines if "launch_harness_generation.sh" in line)
+        self.assertIn("--agent=cursor-cli", harness)
+        self.assertIn("--model=grok-4.7-low", harness)
+        self.assertNotIn("--effort", harness)
         self.assertIn("--agent=codex", analysis)
         self.assertIn("--model=gpt-5.6-sol", analysis)
         self.assertIn("--effort=ultra", analysis)
@@ -879,6 +1045,7 @@ class CliE2E(unittest.TestCase):
         self.assertEqual(meta["agent_config"], str(config))
         self.assertEqual(meta["agent_routes"]["confirm"]["agent"], "copilot-cli")
         self.assertEqual(meta["agent_routes"]["review:analysis"]["agent"], "opencode")
+        self.assertEqual(meta["agent_routes"]["harness"]["agent"], "cursor-cli")
 
     def test_run_json_records_argv(self) -> None:
         root = self.specroot()
@@ -909,6 +1076,48 @@ class CliE2E(unittest.TestCase):
         self.assertFalse((run / "source-map.json").exists())
         self.assertFalse((run / "footest" / "source").exists())
         self.assertEqual((source / "file.txt").read_text(), "unchanged\n")
+
+    def test_keep_original_rejects_submodules_in_a_dry_run_too(self) -> None:
+        for flags in (["--dry-run"], []):
+            with self.subTest(flags=flags):
+                root = self.specroot()
+                work = self.workdir()
+                source = work / "source"
+                source.mkdir()
+                (source / ".gitmodules").write_text('[submodule "lib"]\n\tpath = lib\n\turl = ../lib\n')
+
+                proc = self.run_cli(
+                    root,
+                    ["run", *flags, "--keep-original", f"--artifact={source}", "footest"],
+                    cwd=work,
+                )
+
+                self.assertEqual(proc.returncode, 1, proc.stdout)
+                self.assertIn(f"ERROR: --keep-original does not support submodules: {source}/.gitmodules", proc.stdout)
+                self.assertNotIn("Traceback", proc.stdout + proc.stderr)
+
+    def test_dry_run_of_a_resumed_run_does_not_need_the_original_source(self) -> None:
+        root = self.specroot()
+        work = self.workdir()
+        source = work / "source"
+        source.mkdir()
+        (source / "file.txt").write_text("unchanged\n")
+        first = self.run_cli(
+            root,
+            ["run", "--run-id=private", "--keep-original", f"--artifact={source}", *ALL_PHASE_SKIPS, "footest"],
+            cwd=work,
+        )
+        self.assertEqual(first.returncode, 0, first.stdout)
+        shutil.rmtree(source)
+
+        for flags in (["--dry-run"], []):
+            with self.subTest(flags=flags):
+                proc = self.run_cli(
+                    root,
+                    ["run", *flags, "--run-id=private", "--fresh-context", *ALL_PHASE_SKIPS, "footest"],
+                    cwd=work,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout)
 
     def test_keep_original_noop_pipeline_creates_private_source_and_empty_diff(self) -> None:
         root = self.specroot()
@@ -944,8 +1153,31 @@ class CliE2E(unittest.TestCase):
         work = self.workdir()
         proc = self.run_cli(root, ["run", "--dry-run", "--no-isolate", "nocase"], cwd=work)
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertTrue((work / ".specula-output" / "pipeline.log").is_file(), "legacy layout not written")
+        self.assertTrue((work / ".specular-output" / "pipeline.log").is_file(), "legacy layout not written")
         self.assertFalse((root / "runs").exists(), "--no-isolate must not mint a run dir")
+
+    def test_no_isolate_skipping_confirmation_and_classification_preserves_reports(self) -> None:
+        root = self.specroot(case_dirs=())
+        work = self.workdir()
+        output = work / ".specular-output"
+        output.mkdir()
+        reports = {
+            "confirmed-bugs.md": "| Entry | Finding | Status | Counts as final bug? |\n|---|---|---|---|\n\n",
+            "bug-severity.md": EMPTY_SEVERITY,
+            ".summary-findings.md": "Earlier result.\n\n## Findings\n\n- Other dispositions: 0.\n\n## Validation limits\n\nNone.\n",
+        }
+        for name, content in reports.items():
+            (output / name).write_text(content)
+
+        proc = self.run_cli(root, ["run", "--no-isolate", *ALL_PHASE_SKIPS, "nocase"], cwd=work)
+
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        for name, content in reports.items():
+            self.assertEqual((output / name).read_bytes(), content.encode())
+        self.assertIn("**Phase 4b (Bug Classification)**: SKIPPED", (output / "pipeline-summary.md").read_text())
+        summary = (output / "summary.md").read_text()
+        self.assertNotIn("Earlier result.", summary)
+        self.assertNotIn("bug-severity.md", summary)
 
     def test_no_isolate_single_target_uses_one_detailed_index(self) -> None:
         root = self.specroot(case_dirs=())
@@ -953,13 +1185,13 @@ class CliE2E(unittest.TestCase):
         proc = self.run_cli(root, ["run", "--no-isolate", *ALL_PHASE_SKIPS, "nocase"], cwd=work)
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
-        index = (work / ".specula-output" / "index.md").read_text()
-        self.assertIn("# nocase Results", index)
-        self.assertIn("## Final Reports", index)
-        self.assertIn("## Supporting Analysis", index)
-        self.assertNotIn("# Specula Run", index)
+        index = (work / ".specular-output" / "index.md").read_text()
+        self.assertIn("# nocase — Output Index", index)
+        self.assertIn("## Reports", index)
+        self.assertIn("## Analysis and modeling", index)
+        self.assertNotIn("# Specular Run", index)
         self.assertIn("[pipeline.log](pipeline.log)", index)
-        self.assertTrue((work / ".specula-output" / "summary.md").is_file())
+        self.assertTrue((work / ".specular-output" / "summary.md").is_file())
         self.assertFalse((root / "runs").exists())
 
     def test_no_isolate_canonical_single_target_links_launch_log(self) -> None:
@@ -968,15 +1200,15 @@ class CliE2E(unittest.TestCase):
         proc = self.run_cli(root, ["run", "--no-isolate", *ALL_PHASE_SKIPS, "footest"], cwd=work)
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
-        target_dir = root / "case-studies" / "footest" / ".specula-output"
+        target_dir = root / "case-studies" / "footest" / ".specular-output"
         target_index = (target_dir / "index.md").read_text()
-        pipeline_log = work / ".specula-output" / "pipeline.log"
+        pipeline_log = work / ".specular-output" / "pipeline.log"
         relative_log = os.path.relpath(pipeline_log, start=target_dir).replace(os.sep, "/")
-        self.assertIn("# footest Results", target_index)
+        self.assertIn("# footest — Output Index", target_index)
         self.assertIn(f"[pipeline.log]({relative_log})", target_index)
         self.assertTrue((target_dir / "pipeline-summary.md").is_file())
         self.assertTrue((target_dir / "summary.md").is_file())
-        self.assertFalse((work / ".specula-output" / "index.md").exists())
+        self.assertFalse((work / ".specular-output" / "index.md").exists())
 
     def test_no_isolate_multi_target_keeps_a_distinct_run_chooser(self) -> None:
         root = self.specroot(case_dirs=())
@@ -994,16 +1226,41 @@ class CliE2E(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
-        run_index = (work / ".specula-output" / "index.md").read_text()
-        self.assertIn("# Specula Run", run_index)
-        self.assertIn("[Open results](../alpha/.specula-output/index.md)", run_index)
-        self.assertIn("[Open results](../beta/.specula-output/index.md)", run_index)
-        self.assertIn("# alpha Results", (work / "alpha" / ".specula-output" / "index.md").read_text())
-        self.assertIn("# beta Results", (work / "beta" / ".specula-output" / "index.md").read_text())
+        run_index = (work / ".specular-output" / "index.md").read_text()
+        self.assertIn("# Specular Run", run_index)
+        self.assertIn("[Open results](../alpha/.specular-output/index.md)", run_index)
+        self.assertIn("[Open results](../beta/.specular-output/index.md)", run_index)
+        self.assertIn("# alpha — Output Index", (work / "alpha" / ".specular-output" / "index.md").read_text())
+        self.assertIn("# beta — Output Index", (work / "beta" / ".specular-output" / "index.md").read_text())
 
     # ── batch (scheduler) dry-run ────────────────────────────────────────────
+    def test_batch_preflight_keeps_single_session_defaults_out_of_phased_jobs(self) -> None:
+        for first, second in (("phased", "single-session"), ("single-session", "phased")):
+            with self.subTest(first=first):
+                root, work = self.specroot(case_dirs=()), self.workdir()
+                queue = work / "mixed.queue"
+                # Only the workers dry-run. The scheduler must check the queue and launch both.
+                with queue.open("w") as stream:
+                    for mode in (first, second):
+                        (root / "case-studies" / mode / "artifact/repo/.git").mkdir(parents=True)
+                        stream.write(f"{mode}|org/repo|Go|ref\t--agent=codex --dry-run --orchestration={mode}\n")
+                result = self.run_cli(
+                    root,
+                    ["batch", "--queue", str(queue), "--workers", "2"],
+                    cwd=work,
+                    stub_sleep=True,
+                    extra_env={"SPECULAR_RULES": "", "SPECULAR_NOTES": ""},
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                for mode in (first, second):
+                    (config,) = (root / "runs").glob(f"*-{mode}/.specular-resume/config.json")
+                    saved = json.loads(config.read_text())["configuration"]
+                    expected = mode == "single-session"
+                    self.assertEqual(saved.get("rules", False), expected)
+                    self.assertEqual(saved.get("notes", False), expected)
+
     def test_batch_dry_run_over_queue(self) -> None:
-        # `specula batch` -> scheduler.sh -> schedulerlib.py. Dry-run logs the
+        # `specular batch` -> scheduler.sh -> schedulerlib.py. Dry-run logs the
         # per-task clone + pipeline command and never executes them (no network,
         # no mint), so the whole queue runs hermetically.
         root = self.specroot(case_dirs=())

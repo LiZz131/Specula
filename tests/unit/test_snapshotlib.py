@@ -9,7 +9,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from specula import snapshotlib as sl
+from specular import registrations
+from specular import snapshotlib as sl
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -53,6 +54,77 @@ class SnapshotTests(unittest.TestCase):
         source.mkdir()
         (source / "file.txt").write_text("plain source\n")
         return source
+
+    def test_snapshot_omits_only_verified_untracked_skill_links(self) -> None:
+        bundle = self.root / "specular_cli/_runtime"
+        skill = bundle / "skills/code_analysis"
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text("---\nname: code-analysis\n---\n")
+        with (
+            mock.patch.dict(os.environ, SPECULAR_HOME=str(self.root / "data")),
+            mock.patch.object(registrations, "ROOT", bundle),
+        ):
+            for project, relative in (
+                (self._repo(), ".agents/skills"),
+                (self._repo("monorepo"), "services/backend/.claude/skills"),
+                (self._plain_source(), ".agents/skills"),
+                (self._plain_source("nested"), "app/.github/skills"),
+            ):
+                target = project / relative
+                target.mkdir(parents=True)
+                link = target / "code-analysis"
+                link.symlink_to(skill)
+                (target / "custom").write_text("mine")
+                run = self.root / f"run-{project.name}"
+                run.mkdir()
+                with self.assertRaises(sl.SnapshotError):
+                    sl.prepare_sources(run, {"demo": project})
+                registrations.remember(bundle, target)
+                if (project / ".git").exists():
+                    _git(project, "add", str(link))
+                    with self.assertRaises(sl.SnapshotError):
+                        sl.prepare_sources(run, {"demo": project})
+                    # The artifact can be a service directory inside the same checkout.
+                    service = target.parents[1]
+                    if service != project:
+                        with self.assertRaises(sl.SnapshotError):
+                            sl.prepare_sources(run, {"demo": service})
+                    _git(project, "restore", "--staged", str(link))
+                    (project / ".gitignore").write_text(f"{relative}/\n")
+                snapshot = sl.prepare_sources(run, {"demo": project})["demo"]
+                self.assertFalse((snapshot.source / link.relative_to(project)).is_symlink())
+                self.assertEqual((snapshot.source / relative / "custom").read_text(), "mine")
+                self.assertEqual(link.readlink(), skill)
+                self.assertEqual(sl.load_sources(run)["demo"].source, snapshot.source)
+                link.unlink()
+                link.symlink_to(self.root)
+                another = self.root / f"another-{project.name}"
+                another.mkdir()
+                with self.assertRaises(sl.SnapshotError):
+                    sl.prepare_sources(another, {"demo": project})
+
+    def test_unused_parent_git_marker_does_not_block_skill_links(self) -> None:
+        bundle = self.root / "specular_cli/_runtime"
+        skill = bundle / "skills/code_analysis"
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text("---\nname: code-analysis\n---\n")
+        (self.root / "outer/.git").mkdir(parents=True)  # Git ignores an empty .git directory.
+        project = self.root / "outer/plain"
+        project.mkdir()
+        (project / "file.txt").write_text("plain source\n")
+        target = project / ".agents/skills"
+        target.mkdir(parents=True)
+        (target / "code-analysis").symlink_to(skill)
+        run = self.root / "run"
+        run.mkdir()
+        with (
+            mock.patch.dict(os.environ, SPECULAR_HOME=str(self.root / "data")),
+            mock.patch.object(registrations, "ROOT", bundle),
+        ):
+            registrations.remember(bundle, target)
+            snapshot = sl.prepare_sources(run, {"demo": project})["demo"]
+        self.assertFalse((snapshot.source / ".agents/skills/code-analysis").is_symlink())
+        self.assertEqual((snapshot.source / "file.txt").read_text(), "plain source\n")
 
     def test_snapshot_git_environment_removes_only_repository_selectors(self) -> None:
         env = {
@@ -550,7 +622,7 @@ class SnapshotTests(unittest.TestCase):
         pre_commit.write_text(f'#!/bin/sh\n: > "{marker}"\nexit 0\n')
         pre_commit.chmod(0o755)
         _git(original, "config", "core.hooksPath", str(hooks))
-        _git(original, "config", "specula.snapshotSentinel", "original-only")
+        _git(original, "config", "specular.snapshotSentinel", "original-only")
         run = self.root / "run"
         run.mkdir()
 
@@ -560,7 +632,7 @@ class SnapshotTests(unittest.TestCase):
 
         self.assertFalse(marker.exists())
         self.assertNotIn(str(original), private_config)
-        self.assertNotIn("specula.snapshotsentinel=", private_settings)
+        self.assertNotIn("specular.snapshotsentinel=", private_settings)
         _git(source, "status", "--short")
         (source / "tracked.txt").write_text("private change\n")
         _git(source, "add", "tracked.txt")
@@ -661,7 +733,7 @@ class SnapshotTests(unittest.TestCase):
         run = self.root / "run"
         run.mkdir()
         source = sl.prepare_sources(run, {"demo": original})["demo"].source
-        worktree = run / "demo" / ".specula-output" / "confirmation" / "MC-1" / "worktree"
+        worktree = run / "demo" / ".specular-output" / "confirmation" / "MC-1" / "worktree"
         worktree.parent.mkdir(parents=True)
         _git(source, "worktree", "add", "--quiet", "--detach", str(worktree))
 

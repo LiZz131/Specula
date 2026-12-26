@@ -1,0 +1,37 @@
+# Confirm ONE finding: {{finding_id}}
+
+Confirm finding **{{finding_id}}** by following the bug-confirmation skill (`guide.md` + `phases/01-investigation.md` + `phases/02-reproduction.md`): investigate, reproduce, then emit ONE verdict chosen from the skill's decision table. Execute the skill — do not restate it.
+
+{{context}}
+
+## Output (the dispatcher parses these)
+- Write and ACTUALLY EXECUTE `repro/test_bug{{finding_id}}_*`.
+- Begin with `- **Title**: <observable effect and trigger>`, followed by these short header fields:
+  - `- **Source**: MC` (real counterexample) or `Code Review` (no-violation / code-review)
+  - `- **Novelty**: NEW`, `PARTIALLY KNOWN (cite: <URL/dataset-id/file:line>; known: <what is already reported>; new: <what is not>)`, or `KNOWN (cite: <URL/dataset-id>; fix-status: unfixed|fixed)` (`fixed` only when a fix is merged) — set from evidence after the prior-report search the skill describes (Phase 1 Steps 2–3), not by default; follow the skill’s known-status policy. `NEW` means you looked and found nothing that reports this defect or any part of it, not that you skipped looking. (Search the upstream tracker, git history, and source only — do NOT open `bug-report.md` or other findings, per the "Do NOT" list below.)
+  - `- **Location**: file:line`
+  - `- **Reason**: <one sentence with its source>`, only for `FALSE POSITIVE`
+- Follow the guide's maintainer report format. For defects use `## Impact`, `## Trigger scenario`, `## Root cause`, `## Reproduction`, `## Suggested fix` and `## Supporting evidence`, in that order. Include the guide's Method / Reproduced table for successful reproductions, the exact command and decisive verbatim output lines. Put the developer-intent investigation, prior-report search, checklist answers and links to full logs under Supporting evidence. Keep all evidence required by the guide. Keep discovery methods and internal IDs out of the public narrative. Preserve literal commands, paths and captured output.
+- If you write `{{fdir}}/issue.json`: `title` is at most 160 characters and every dependency `start`/`end` is a single exact line from that file; in a configured run, run `specular findings --work {{work_dir}} validate --input {{fdir}}/issue.json` before finishing.
+- End your ENTIRE response with one line: `VERDICT: <one of: {{canon}}>`.
+- For `PENDING REPAIR`: also write the semantic draft `{{fdir}}/repair-request.body.md` using the installed skill's repair-request format. It MUST contain YAML frontmatter with only `target:` (SPEC_REPAIR | FAULT_MODEL | INVARIANT), `counterexample:`, and a concrete `scope:` (`actions`, `invariants`, `hunt_cfgs`, `fault_actions`), followed by non-empty `## Trigger` and cited `## Evidence`, plus optional `## Proposed change`. Do NOT include `id`, `bug_id`, `finding_id`, `allocation_key`, `status`, `round`, or `## History`; the dispatcher owns those and is the only writer of the shared `repair-requests/` queue.
+
+## Before any `VERDICT: REPRODUCED` — answer this checklist in your response
+State each answer explicitly (it will be checked against your captured output):
+1. Did **Level 0 or Level 1 alone** trigger it — real public API / normal ops, timing help only? **yes / no**.
+2. If **no**, and you used Level 2 (state injection) or Level 3 (source patch): the injected pre-condition must be reachable through a **real-API call sequence** or correspond to an admissible **counterexample-trace step**. Paste the sequence or cite the exact step.
+3. Which **real consumer/caller** observes a wrong outcome? Name it (`file:line`), or state the consequence is argued-only (a finding, not a reproduced bug).
+4. Is the bad state **permanent**, or does a downstream mechanism (sync / loopback / resend / a caller guard) later **resolve or mask** it? A transient snapshot the system afterwards fixes is NOT a reproduced bug; a real defect a safeguard currently masks → `VERDICT: MASKED` (a finding), naming the mechanism — not `REPRODUCED`, not `FALSE POSITIVE`.
+
+If you cannot honestly answer these in the bug's favour, do NOT manufacture a pass. Route by source:
+
+| Source | Other valid outcomes | Never use |
+|---|---|---|
+| MC | `MASKED`, `ENV_LIMITED`, `PENDING REPAIR`, `NEEDS MORE INFO` | `FALSE POSITIVE`, `DROPPED` |
+| Code Review | `MASKED`, `ENV_LIMITED`, `FALSE POSITIVE`, `DROPPED`, `NEEDS MORE INFO` | `PENDING REPAIR` |
+
+`DROPPED` remains only for the code-review × `KNOWN` pre-filter; a `PARTIALLY KNOWN` finding is never dropped. Every honest outcome beats a fabricated `REPRODUCED`.
+
+## Do NOT
+- Do not read or touch other findings, the spec files, `bug-report.md`, `confirmed-bugs.md`, or the shared `repair-requests/` queue. Do not allocate an RR number yourself.
+- Do not fabricate or force the trigger to reach `REPRODUCED`: no hand-built unreachable pre-condition, no mock emitting what a real peer never sends, no source patch that creates the symptom.

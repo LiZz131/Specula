@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from specula import output_index as oi
+from specular import output_index as oi
 
 
 class OutputIndexCase(unittest.TestCase):
@@ -29,8 +29,8 @@ class OutputIndexCase(unittest.TestCase):
 class TestRunIndex(OutputIndexCase):
     def test_minimal_deterministic_status_and_noop_refresh(self) -> None:
         run_root = self.root / "run"
-        beta = run_root / "beta" / ".specula-output"
-        alpha = run_root / "alpha" / ".specula-output"
+        beta = run_root / "beta" / ".specular-output"
+        alpha = run_root / "alpha" / ".specular-output"
         for work_dir in (beta, alpha):
             self.write(work_dir, "confirmed-bugs.md")
             self.write(work_dir, "bug-severity.md")
@@ -47,16 +47,16 @@ class TestRunIndex(OutputIndexCase):
 
         expected_pending = textwrap.dedent(
             """\
-            # Specula Run
+            # Specular Run
 
             Select a target to browse its results or open its final reports directly.
 
             ## Targets
 
-            | Target | Results | Confirmation | Severity |
-            |---|---|---|---|
-            | beta | [Open results](beta/.specula-output/index.md) | [Open report](beta/.specula-output/confirmed-bugs.md) | [Open report](beta/.specula-output/bug-severity.md) |
-            | alpha | [Open results](alpha/.specula-output/index.md) | [Open report](alpha/.specula-output/confirmed-bugs.md) | [Open report](alpha/.specula-output/bug-severity.md) |
+            | Target | Results | Confirmed bugs |
+            |---|---|---|
+            | beta | [Open results](beta/.specular-output/index.md) | [Open report](beta/.specular-output/confirmed-bugs.md) |
+            | alpha | [Open results](alpha/.specular-output/index.md) | [Open report](alpha/.specular-output/confirmed-bugs.md) |
 
             ## Run Status
 
@@ -87,7 +87,7 @@ class TestRunIndex(OutputIndexCase):
 
 class TestTargetIndex(OutputIndexCase):
     def test_final_reports_lead_supporting_analysis_without_reviews_or_machine_files(self) -> None:
-        work_dir = self.root / ".specula-output"
+        work_dir = self.root / ".specular-output"
         for relative in (
             "summary.md",
             "modeling-brief.md",
@@ -101,6 +101,10 @@ class TestTargetIndex(OutputIndexCase):
             "byom-modification-report.md",
         ):
             self.write(work_dir, relative)
+        (work_dir / "harness").mkdir()
+        (work_dir / "harness/trace-coverage.md").write_text(
+            "Real coverage: 63/64 (98.4%); 58/64 without event-only actions\n\n## Actions\n"
+        )
         for hidden_from_humans in (
             "review-analysis.md",
             "spec/review-specgen.md",
@@ -115,27 +119,30 @@ class TestTargetIndex(OutputIndexCase):
 
         expected = textwrap.dedent(
             """\
-            # demo Results
+            # demo — Output Index
 
-            ## Final Reports
+            ## Reports
 
-            - [Summary](summary.md) — Results, validation limits, run details, and resource usage
-            - [Confirmation report](confirmed-bugs.md) — Confirmation results and supporting evidence
-            - [Severity report](bug-severity.md) — Impact assessment
+            - [Summary](summary.md) — Start here for findings, reproduction methods and validation limits
+            - [Confirmation report](confirmed-bugs.md) — Confirmed bugs, reproduction instructions and impact ratings
             - [BYOM modification report](byom-modification-report.md) — Changes to supplied assets
 
             > Availability means that a document exists. It does not imply review approval
             > or confirmation of every finding.
 
-            ## Supporting Analysis
+            ## Analysis and modeling
 
             | Step | Document | What it contains |
             |---:|---|---|
             | 1 | [Modeling brief](modeling-brief.md) | System model, Scenarios, and proposed invariants |
             | 2 | [Analysis report](analysis-report.md) | Detailed source-code investigation |
             | 3 | [Spec coverage](spec/brief-coverage.md) · [Instrumentation map](spec/instrumentation-spec.md) | How the analysis was translated into the model |
-            | 4 | [Validation changelog](spec/changelog.md) | Model corrections and validation history |
-            | 5 | [Model-checking report](spec/bug-report.md) | Candidate findings from model checking |
+            | 4 | [Model-checking report](spec/bug-report.md) | Candidate findings from model checking |
+
+            ## Validation
+
+            - [Trace coverage](harness/trace-coverage.md) — Which model actions real executions cover. Real coverage: 63/64 (98.4%); 58/64 without event-only actions
+            - [Validation changelog](spec/changelog.md) — Model corrections and validation history
             """
         )
         rendered = oi.render_target_index("demo", work_dir)
@@ -156,14 +163,14 @@ class TestTargetIndex(OutputIndexCase):
             self.assertNotIn(hidden_from_humans, rendered)
 
     def test_optional_sections_only_show_available_human_documents(self) -> None:
-        work_dir = self.root / "run" / "demo" / ".specula-output"
+        work_dir = self.root / "run" / "demo" / ".specular-output"
         self.write(work_dir, "spec/findings.json")
         self.write(work_dir, "spec/candidates.json")
         self.write(work_dir, "confirmation/MC-1/verdict.json")
         pipeline_log = work_dir.parents[1] / "pipeline.log"
 
         minimal = oi.render_target_index("demo", work_dir, pipeline_log=pipeline_log)
-        for section in ("## Confirmation Details", "## Technical Details", "## Troubleshooting"):
+        for section in ("## Evidence by finding", "- TLA+ models:", "## Diagnostics"):
             self.assertNotIn(section, minimal)
 
         self.write(work_dir, "spec/base.tla")
@@ -173,49 +180,151 @@ class TestTargetIndex(OutputIndexCase):
         pipeline_log.write_text("pipeline\n")
         rendered = oi.render_target_index("demo", work_dir, pipeline_log=pipeline_log)
 
-        self.assertIn("## Technical Details", rendered)
+        self.assertIn("- TLA+ models:", rendered)
         self.assertIn("- TLA+ models: [base.tla](spec/base.tla) · [MC.tla](spec/MC.tla)", rendered)
         self.assertNotIn("Trace.tla", rendered)
-        self.assertIn("- Harness guide: [INSTRUMENTATION.md](harness/INSTRUMENTATION.md)", rendered)
-        self.assertIn("- Repair history: [repair-ledger.md](spec/repair-ledger.md)", rendered)
-        self.assertIn("## Troubleshooting", rendered)
+        self.assertIn("- [Harness guide](harness/INSTRUMENTATION.md)", rendered)
+        self.assertIn("- [Repair history](spec/repair-ledger.md)", rendered)
+        self.assertIn("## Diagnostics", rendered)
         self.assertIn("- Full pipeline log: [pipeline.log](../../pipeline.log)", rendered)
-        self.assertNotIn("## Confirmation Details", rendered)
+        self.assertNotIn("## Evidence by finding", rendered)
         for machine_file in ("findings.json", "candidates.json", "verdict.json"):
             self.assertNotIn(machine_file, rendered)
 
-    def test_confirmation_rows_are_sorted_partial_and_match_reproductions_by_finding(self) -> None:
-        work_dir = self.root / ".specula-output"
+    def test_single_session_targets_omit_absent_advisory_documents(self) -> None:
+        work_dir = self.root / "run" / "demo" / ".specular-output"
+        for relative in ("modeling-brief.md", "spec/bug-report.md", "spec/instrumentation-spec.md"):
+            self.write(work_dir, relative)
+        phased = oi.render_target_index("demo", work_dir)
+        self.assertIn("| 2 | Analysis report: Not available |", phased)
+        self.assertIn("Validation changelog: Not available", phased)
+
+        self.write(work_dir, ".context-control/main-state.json", "{}\n")
+        with mock.patch.dict(os.environ, {"SPECULAR_STRICT_OUTPUTS": ""}):
+            tolerant = oi.render_target_index("demo", work_dir)
+        table = tolerant.split("|---:|---|---|\n", 1)[1].split("\n\n", 1)[0]
+        self.assertEqual(
+            table,
+            "| 1 | [Modeling brief](modeling-brief.md) | System model, Scenarios, and proposed invariants |\n"
+            "| 2 | [Instrumentation map](spec/instrumentation-spec.md) | How the analysis was translated into the model |\n"
+            "| 3 | [Model-checking report](spec/bug-report.md) | Candidate findings from model checking |\n",
+        )
+        self.assertNotIn("Not available", table)
+        (work_dir / "spec/bug-report.md").unlink()  # a missing required document is still shown as missing
+        with mock.patch.dict(os.environ, {"SPECULAR_STRICT_OUTPUTS": ""}):
+            self.assertIn("| 3 | Model-checking report: Not available |", oi.render_target_index("demo", work_dir))
+        with mock.patch.dict(os.environ, {"SPECULAR_STRICT_OUTPUTS": "on"}):
+            self.assertIn("| 2 | Analysis report: Not available |", oi.render_target_index("demo", work_dir))
+
+    def test_working_notes_index_is_listed_under_diagnostics_only_when_present(self) -> None:
+        work_dir = self.root / ".specular-output"
+        self.write(work_dir, "notes/build-recipe.md")
+        with mock.patch.dict(os.environ, {"SPECULAR_NOTES": "on"}):
+            without_index = oi.render_target_index("demo", work_dir)
+        self.assertNotIn("## Diagnostics", without_index)
+        self.assertNotIn("notes/", without_index)
+
+        self.write(work_dir, "notes/INDEX.md", "- build-recipe.md — how to build\n")
+        self.write(work_dir, "spec/repair-ledger.md")
+        with mock.patch.dict(os.environ, {"SPECULAR_NOTES": ""}):
+            self.assertNotIn("Working notes", oi.render_target_index("demo", work_dir))  # notes off: as before
+        with mock.patch.dict(os.environ, {"SPECULAR_NOTES": "on"}):
+            rendered = oi.render_target_index("demo", work_dir)
+        technical = rendered.split("## Diagnostics", 1)[1]
+        self.assertIn("- Working notes: [INDEX.md](notes/INDEX.md)", technical)
+        self.assertLess(rendered.index("Repair history"), rendered.index("Working notes"))
+        # The index is the entry point; individual notes are not enumerated.
+        self.assertNotIn("build-recipe.md", rendered)
+
+    def test_symlinked_working_notes_are_not_listed(self) -> None:
+        outside = self.root / "outside"
+        self.write(outside, "INDEX.md")
+        linked_file = self.root / "file" / ".specular-output"
+        (linked_file / "notes").mkdir(parents=True)
+        (linked_file / "notes" / "INDEX.md").symlink_to(outside / "INDEX.md")
+        linked_dir = self.root / "dir" / ".specular-output"
+        linked_dir.mkdir(parents=True)
+        (linked_dir / "notes").symlink_to(outside, target_is_directory=True)
+        for work_dir in (linked_file, linked_dir):
+            with self.subTest(work_dir=work_dir), mock.patch.dict(os.environ, {"SPECULAR_NOTES": "on"}):
+                rendered = oi.render_target_index("demo", work_dir)
+                self.assertNotIn("Working notes", rendered)
+                self.assertNotIn("- TLA+ models:", rendered)
+
+    def test_finding_rows_without_a_report_are_naturally_sorted_and_link_evidence(self) -> None:
+        work_dir = self.root / ".specular-output"
         self.write(work_dir, "confirmation/MC-2/investigation.md")
-        self.write(work_dir, "confirmation/MC-1/debate.md")
+        self.write(work_dir, "confirmation/MC-1/debate.md", "# Debate: MC-1\n\n## A (turn 1)\nlog\n")
         self.write(work_dir, "confirmation/MC-3/verdict.json")
+        self.write(work_dir, "confirmation/MC-10/debate.md", "# Debate\n\n## A (turn 1)\nlog\n\n## B (turn 2)\nlog\n")
         self.write(work_dir, "repro/test_bugMC-1_z.py")
         self.write(work_dir, "repro/test_bugMC-1_a.py")
+        self.write(work_dir, "repro/test_bugMC-1_a.log")
+        self.write(work_dir, "repro/test_bugMC-1_run2.out")
         self.write(work_dir, "repro/test_bugMC-2_case.py")
         self.write(work_dir, "repro/test_bugMC-10_other.py")
         self.write(work_dir, "repro/unrelated.py")
 
         rendered = oi.render_target_index("demo", work_dir)
-        self.assertIn("## Confirmation Details", rendered)
+        self.assertIn(
+            "## Evidence by finding\n\n| Finding | Investigation | Reproduction | Logs | Discussion |", rendered
+        )
         mc1 = (
-            "| MC-1 | Not available | [Read](confirmation/MC-1/debate.md) | "
-            "[test_bugMC-1_a.py](repro/test_bugMC-1_a.py) · "
-            "[test_bugMC-1_z.py](repro/test_bugMC-1_z.py) |"
+            "| Evidence 1 | — | [a.py](repro/test_bugMC-1_a.py) · [z.py](repro/test_bugMC-1_z.py) "
+            "| [a.log](repro/test_bugMC-1_a.log) · [run2.out](repro/test_bugMC-1_run2.out) | — |"
         )
-        mc2 = (
-            "| MC-2 | [Read](confirmation/MC-2/investigation.md) | Not available | "
-            "[test_bugMC-2_case.py](repro/test_bugMC-2_case.py) |"
+        mc2 = "| Evidence 2 | [View](confirmation/MC-2/investigation.md) | [case.py](repro/test_bugMC-2_case.py) | — | — |"
+        mc10 = (
+            "| Evidence 3 | — | [other.py](repro/test_bugMC-10_other.py) | — | [View](confirmation/MC-10/debate.md) |"
         )
-        self.assertIn(mc1, rendered)
-        self.assertIn(mc2, rendered)
+        for row in (mc1, mc2, mc10):
+            self.assertIn(row, rendered)
         self.assertLess(rendered.index(mc1), rendered.index(mc2))
-        for excluded in ("MC-3 |", "test_bugMC-10_other.py", "unrelated.py", "verdict.json"):
+        self.assertLess(rendered.index(mc2), rendered.index(mc10))
+        for excluded in ("MC-3 |", "confirmation/MC-1/debate.md", "unrelated.py", "verdict.json"):
             self.assertNotIn(excluded, rendered)
+
+    def test_finding_rows_use_public_numbers_without_repeating_the_summary(self) -> None:
+        work_dir = self.root / ".specular-output"
+        self.write(
+            work_dir,
+            "confirmed-bugs.md",
+            "## Final Result\n\n"
+            "| Entry | Finding | Status | Counts as final bug? |\n|---|---|---|---|\n"
+            "| 1 | MC-1 | REPRODUCED | yes |\n| 2 | CR-2 | DROPPED | no |\n| 3 | MC-3 | REPRODUCED | yes |\n"
+            "| 4 | MC-4 | FALSE POSITIVE | no |\n\n"
+            "## Entry 1: Medium bug\n\n## Entry 2: Already reported\n\n"
+            f"## Entry 3: Critical bug {'with a very long title ' * 8}| pipe\n\n## Entry 4: Not a bug\n",
+        )
+        self.write(
+            work_dir,
+            "bug-severity.md",
+            "| Entry | Finding | Status | Severity | Reasoning |\n|---|---|---|---|---|\n"
+            "| 1 | MC-1 | REPRODUCED | Medium | r |\n| 3 | MC-3 | REPRODUCED | Critical | r |\n",
+        )
+        self.write(work_dir, "confirmation/MC-3/investigation.md")
+        self.write(work_dir, "confirmation/MC-9/investigation.md")
+        self.write(work_dir, "bug-confirmation.log")
+        self.write(work_dir, "bug-classification.log")
+
+        rendered = oi.render_target_index("demo", work_dir)
+        self.assertIn("[Confirmation](bug-confirmation.log)", rendered)
+        self.assertIn("[Classification](bug-classification.log)", rendered)
+        findings = rendered.split("## Evidence by finding", 1)[1].split("\n## ", 1)[0]
+        rows = [line for line in findings.splitlines() if line.startswith("| ") and " | Investigation |" not in line]
+        self.assertLess(rendered.index("## Analysis and modeling"), rendered.index("## Evidence by finding"))
+        ids = [row.split("|")[1].strip().lstrip("[").split("]")[0] for row in rows]
+        self.assertEqual(ids, ["Bug 1", "Finding 1", "Bug 2", "Finding 2", "Evidence 5"])
+        self.assertIn("[Bug 2](confirmed-bugs.md#entry-3-critical-bug-with-a-very-long-title-", rows[2])
+        self.assertIn("[View](confirmation/MC-3/investigation.md)", rows[2])
+        self.assertEqual(rows[4], "| Evidence 5 | [View](confirmation/MC-9/investigation.md) | — | — | — |")
+        for text in ("Severity", "Critical", "Medium", "Confirmed", "Status", "DROPPED", "Not a bug"):
+            self.assertNotIn(text, findings)
 
 
 class TestIndexSafety(OutputIndexCase):
     def test_symlinked_inputs_and_unlisted_trees_are_never_followed(self) -> None:
-        work_dir = self.root / ".specula-output"
+        work_dir = self.root / ".specular-output"
         work_dir.mkdir()
         outside = self.root / "outside"
         self.write(outside, "document.md")
@@ -232,33 +341,30 @@ class TestIndexSafety(OutputIndexCase):
 
         self.assertIn("Summary: Not available", rendered)
         self.assertIn("| 1 | Modeling brief: Not available |", rendered)
-        self.assertNotIn("## Confirmation Details", rendered)
-        self.assertNotIn("## Technical Details", rendered)
+        self.assertNotIn("## Evidence by finding", rendered)
+        self.assertNotIn("- TLA+ models:", rendered)
         self.assertNotIn("unlisted.md", rendered)
 
-        parent_symlink = self.root / "parent-symlink" / ".specula-output"
+        parent_symlink = self.root / "parent-symlink" / ".specular-output"
         parent_symlink.mkdir(parents=True)
         self.write(outside, "base.tla")
         (parent_symlink / "spec").symlink_to(outside, target_is_directory=True)
         parent_rendered = oi.render_target_index("parent-symlink", parent_symlink)
         self.assertNotIn("[base.tla]", parent_rendered)
-        self.assertNotIn("## Technical Details", parent_rendered)
+        self.assertNotIn("- TLA+ models:", parent_rendered)
 
-        safe_confirmation = self.root / "safe" / ".specula-output"
+        safe_confirmation = self.root / "safe" / ".specular-output"
         self.write(safe_confirmation, "confirmation/MC-1/debate.md")
         repro_dir = safe_confirmation / "repro"
         repro_dir.mkdir()
         (repro_dir / "test_bugMC-1_escape.py").symlink_to(outside / "document.md")
         safe_rendered = oi.render_target_index("safe", safe_confirmation)
-        self.assertIn(
-            "| MC-1 | Not available | [Read](confirmation/MC-1/debate.md) | Not available |",
-            safe_rendered,
-        )
+        self.assertNotIn("## Evidence by finding", safe_rendered)
         self.assertNotIn("test_bugMC-1_escape.py", safe_rendered)
 
     def test_markdown_text_and_relative_urls_are_safe(self) -> None:
         run_root = self.root / "run"
-        work_dir = run_root / "two words [x] #1 (v1)" / ".specula-output"
+        work_dir = run_root / "two words [x] #1 (v1)" / ".specular-output"
         oi.write_target_index("target", work_dir, output_root=run_root)
         target_name = "bad|<script>[x]\nnext"
 
@@ -271,15 +377,15 @@ class TestIndexSafety(OutputIndexCase):
 
         self.assertIn("| bad\\|&lt;script&gt;\\[x\\] next |", rendered)
         self.assertIn(
-            "[Open results](two%20words%20%5Bx%5D%20%231%20%28v1%29/.specula-output/index.md)",
+            "[Open results](two%20words%20%5Bx%5D%20%231%20%28v1%29/.specular-output/index.md)",
             rendered,
         )
         self.assertNotIn("<script>", rendered)
         target_rendered = oi.render_target_index(target_name, work_dir)
-        self.assertTrue(target_rendered.startswith("# bad\\|&lt;script&gt;\\[x\\] next Results\n"))
+        self.assertTrue(target_rendered.startswith("# bad\\|&lt;script&gt;\\[x\\] next — Output Index\n"))
 
     def test_writing_replaces_an_index_symlink_without_touching_its_target(self) -> None:
-        work_dir = self.root / ".specula-output"
+        work_dir = self.root / ".specular-output"
         work_dir.mkdir()
         outside = self.root / "outside-index.md"
         outside.write_text("outside stays unchanged\n")
@@ -291,7 +397,7 @@ class TestIndexSafety(OutputIndexCase):
         self.assertFalse(index.is_symlink())
         self.assertTrue(index.is_file())
         self.assertEqual(outside.read_text(), "outside stays unchanged\n")
-        self.assertTrue(index.read_text().startswith("# demo Results\n"))
+        self.assertTrue(index.read_text().startswith("# demo — Output Index\n"))
 
     def test_writing_rejects_symlinked_target_ancestor(self) -> None:
         run_root = self.root / "run"
@@ -299,14 +405,14 @@ class TestIndexSafety(OutputIndexCase):
         run_root.mkdir()
         outside.mkdir()
         (run_root / "target").symlink_to(outside, target_is_directory=True)
-        work_dir = run_root / "target" / ".specula-output"
+        work_dir = run_root / "target" / ".specular-output"
 
         with self.assertRaisesRegex(OSError, "crosses a symlink"):
             oi.write_target_index("target", work_dir, output_root=run_root)
 
-        self.assertFalse((outside / ".specula-output").exists())
+        self.assertFalse((outside / ".specular-output").exists())
 
-        self.write(outside, ".specula-output/index.md")
+        self.write(outside, ".specular-output/index.md")
         rendered = oi.render_run_index(
             run_root,
             [oi.TargetOutput("target", work_dir, run_root)],
@@ -335,20 +441,27 @@ class TestIndexSafety(OutputIndexCase):
             with self.subTest(invalid=invalid):
                 self.assertFalse(oi.is_safe_target_name(invalid))
 
-    @unittest.skipUnless(os.name == "posix", "invalid-byte filenames are a POSIX behavior")
+    def test_duplicate_target_name_ignores_case(self) -> None:
+        self.assertIsNone(oi.duplicate_target_name(["alpha", "beta", "alphabet"]))
+        self.assertEqual(oi.duplicate_target_name(["alpha", "beta", "alpha"]), "alpha")
+        self.assertEqual(oi.duplicate_target_name(["Alpha", "beta", "alpha"]), "alpha")
+
     def test_invalid_utf8_filename_does_not_block_index(self) -> None:
-        work_dir = self.root / ".specula-output"
+        work_dir = self.root / ".specular-output"
         self.write(work_dir, "confirmation/MC-1/investigation.md")
         repro = work_dir / "repro"
         repro.mkdir()
         raw_path = os.fsencode(repro) + b"/test_bugMC-1_" + bytes([0xFF]) + b".py"
-        descriptor = os.open(raw_path, os.O_WRONLY | os.O_CREAT, 0o600)
+        try:
+            descriptor = os.open(raw_path, os.O_WRONLY | os.O_CREAT, 0o600)
+        except OSError as error:
+            self.skipTest(f"the file system refuses a non-UTF-8 file name: {error}")
         os.close(descriptor)
 
         rendered = oi.render_target_index("demo", work_dir)
 
-        self.assertIn("test_bugMC-1_?.py", rendered)
-        self.assertIn("repro/test_bugMC-1_%FF.py", rendered)
+        # The label drops the test_bug<ID>_ prefix; the link keeps the real name.
+        self.assertIn("[?.py](repro/test_bugMC-1_%FF.py)", rendered)
 
 
 class TestAtomicIndexWrite(OutputIndexCase):
@@ -364,7 +477,7 @@ class TestAtomicIndexWrite(OutputIndexCase):
             observed.append((source, destination))
             real_replace(source, destination)
 
-        with mock.patch("specula.output_index.os.replace", side_effect=observe_replace):
+        with mock.patch("specular.output_index.os.replace", side_effect=observe_replace):
             self.assertTrue(oi._atomic_write_if_changed(index, "new complete index\n"))
 
         self.assertEqual(len(observed), 1)
@@ -373,7 +486,7 @@ class TestAtomicIndexWrite(OutputIndexCase):
         self.assertEqual(list(self.root.glob(".index.md.*.tmp")), [])
 
         with (
-            mock.patch("specula.output_index.os.replace", side_effect=OSError("injected replace failure")),
+            mock.patch("specular.output_index.os.replace", side_effect=OSError("injected replace failure")),
             self.assertRaisesRegex(OSError, "injected replace failure"),
         ):
             oi._atomic_write_if_changed(index, "unpublished index\n")
@@ -386,7 +499,7 @@ class TestAtomicIndexWrite(OutputIndexCase):
         index.write_text("same bytes\n")
         modified_before = index.stat().st_mtime_ns
 
-        with mock.patch("specula.output_index.os.replace") as replace:
+        with mock.patch("specular.output_index.os.replace") as replace:
             self.assertFalse(oi._atomic_write_if_changed(index, "same bytes\n"))
 
         replace.assert_not_called()

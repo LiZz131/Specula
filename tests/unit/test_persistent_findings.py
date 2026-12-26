@@ -11,9 +11,9 @@ from unittest.mock import patch
 
 import pytest
 
-from specula import ci_init, ci_verdict, persistent_findings
-from specula.ci_store import CIError, write_json
-from specula.pipelinelib import Pipeline
+from specular import ci_init, ci_verdict, persistent_findings
+from specular.ci_store import CIError, write_json
+from specular.pipelinelib import Pipeline
 
 ERRORS = (CIError, persistent_findings.FindingsError)
 
@@ -360,6 +360,43 @@ def test_reconcile_validates_all_proposals_before_writing_any_record(baseline: t
     assert not (work / persistent_findings._record_path("CR-3")).exists()
 
 
+def test_shared_work_file_rewritten_by_a_later_finding_does_not_block_persistence(
+    baseline: tuple[Path, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    source, old = baseline
+    work = next_work(old)
+    write(work / "repro/check.sh", "fixture recipe\n")
+    shared = {"root": "work", "path": "repro/go.mod", "start": "module crd2repro", "end": "go 1.22"}
+    first, second = proposal("CR-2"), proposal("CR-3")
+    first["dependencies"].append(shared)
+    second["dependencies"].append({**shared, "start": "module crd10-repro"})
+    for item in (first, second):
+        item["source"] = "code-review"
+        write(work / f"confirmation/{item['id']}/issue.json", json.dumps(item))
+    # The later finding rewrote the shared module file after CR-2 recorded it.
+    write(work / "repro/go.mod", "module crd10-repro\n\ngo 1.22\n")
+    findings = [
+        {"id": fid, "status": "REPRODUCED", "source": "code-review", "evidence": "evidence.md"}
+        for fid in ("CR-2", "CR-3")
+    ]
+    # Outside the run-end reconcile (e.g. proposal validation) the boundaries stay strict.
+    with pytest.raises(persistent_findings.FindingsError, match=r"CR-2: dependency 6: missing or ambiguous"):
+        persistent_findings.record_issue(work, source, "v2", first)
+
+    persistent_findings.reconcile(work, source, "v2", findings, confirmed_ids=["CR-2", "CR-3"])
+
+    paths = {fid: [d["path"] for d in persistent_findings.load(work, fid)["dependencies"]] for fid in ("CR-2", "CR-3")}
+    assert "repro/go.mod" not in paths["CR-2"]
+    assert "repro/go.mod" in paths["CR-3"]
+    assert "CR-2: dependency 6: missing or ambiguous dependency boundaries: repro/go.mod" in capsys.readouterr().err
+    # Source boundaries stay strict.
+    invalid = proposal("CR-4")
+    invalid["source"] = "code-review"
+    invalid["dependencies"][0]["start"] = "  func reply() {"
+    with pytest.raises(persistent_findings.FindingsError, match=r"CR-4: dependency 1: missing or ambiguous"):
+        persistent_findings.record_issue(work, source, "v2", invalid)
+
+
 def test_validate_proposal_has_no_registry_side_effects(baseline: tuple[Path, Path]) -> None:
     source, old = baseline
     work = next_work(old)
@@ -681,14 +718,14 @@ def test_fresh_source_reanalysis_can_replace_the_same_run_record(baseline: tuple
 
 
 def test_no_isolate_keeps_one_findings_id_and_reports_phase1_reuse(baseline: tuple[Path, Path]) -> None:
-    from specula import confirmlib
-    from specula.phaselib import Workspace
+    from specular import confirmlib
+    from specular.phaselib import Workspace
 
     source, previous = baseline
     work = next_work(previous)
     pipeline = Pipeline()
     pipeline.targets, pipeline.artifact, pipeline.isolate = ["T"], str(source), False
-    with patch("specula.pipelinelib.generate_run_id", side_effect=["invocation-one", "invocation-two"]):
+    with patch("specular.pipelinelib.generate_run_id", side_effect=["invocation-one", "invocation-two"]):
         with patch.object(pipeline, "get_work_dir", return_value=str(work)):
             pipeline.prepare_persistent_findings(["T"])
             first_id = persistent_findings.context(work)[1]
@@ -710,7 +747,7 @@ def test_no_isolate_keeps_one_findings_id_and_reports_phase1_reuse(baseline: tup
         ):
             assert confirmlib.run_parallel_confirmation(cfg) == 0
         assert "historical conclusion reused" in (work / "confirmed-bugs.md").read_text()
-        assert "MC-1" in (work / "confirmed-bugs.md").read_text()
+        assert "MC-1" in (work / ".confirmed-bugs.md").read_text()
 
         next_pipeline = Pipeline()
         next_pipeline.targets, next_pipeline.artifact, next_pipeline.isolate = ["T"], str(source), False
@@ -778,3 +815,13 @@ def test_set_aside_reconfirmation_replaces_the_stale_current_record(baseline: tu
     persistent_findings.reconcile(work, source, "v1", findings, confirmed_ids=["MC-1"])
     record = persistent_findings.load(work, "MC-1")
     assert (record["status"], record["reusable"]) == ("MASKED", False)
+
+
+def test_source_revision_names_only_a_commit_that_contains_the_source(baseline: tuple[Path, Path]) -> None:
+    source, _old = baseline
+    head = subprocess.run(
+        ["git", "-C", str(source), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+    write(source / "scratch/notes.txt", "not committed\n")
+    assert persistent_findings._source_revision(source) == head
+    assert persistent_findings._source_revision(source / "scratch").startswith("unversioned source")

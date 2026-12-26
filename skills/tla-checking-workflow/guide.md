@@ -61,13 +61,15 @@ These parameters apply to **all** model checking runs — convergence and bug hu
 
 | Parameter | Rule | Notes |
 |-----------|------|-------|
-| **Timeout** | **30 minutes** per run (`-t 30`) | The single hard constraint. If TLC hasn't found a violation in 30 min, the run ends. |
+| **Timeout** | **30 minutes** per run (`-t 30`) | The single hard constraint. If TLC hasn't found a violation in 30 min, the run ends. A safety run that reaches the timeout without a violation is a completed, budget-limited check: record its coverage (distinct states, depth, queue) and proceed; do not describe it as exhaustive. |
 | **Workers** | Prefer `-w auto` for one TLC; use an explicit count when running several TLCs concurrently | `auto` uses every CPU visible to that JVM. It does not coordinate with other TLC processes. |
 | **Heap memory** | Choose together with off-heap (e.g., `-m 50G`) | The wrapper accounts for the declared heap and off-heap as one request. |
-| **Off-heap memory** | Give `OffHeapDiskFPSet` the larger share when useful (e.g., `-M 200G`) | The sum of `-m + -M` must fit the remaining Specula-run budget. |
-| **Simulation depth** | 50–100 (`-p 50` to `-p 100`) | Shorter (50) for simple protocols (few actions, shallow state graphs). Longer (100) for complex protocols (many interleaving actions, deep state graphs). |
+| **Off-heap memory** | Give `OffHeapDiskFPSet` the larger share when useful (e.g., `-M 200G`) | The sum of `-m + -M` must fit the remaining Specular-run budget. |
+| **Simulation depth** | Enough transitions to reach and exercise the target interactions | Values such as `-p 50` or `-p 100` suit some small protocols; longer lifecycles may require substantially greater depth. |
 | **Simulation traces** | As many as possible (`-n 999999999`) | Let the timeout be the stopping condition, not trace count. |
 | **State space size** | **Do not constrain.** | Let TLC explore as much as possible within the 30-min window. |
+
+**Liveness cfgs** (`MC_hunt_<scenario>_live.cfg`) run in BFS mode only; simulation does not report most liveness violations. Keep deadlock checking off (the `run_model_check.sh` default, so do not pass `-D`; plain TLC needs `-deadlock`), so that states where the bounded model stops are checked as stuttering instead of ending the run. If BFS does not finish within the timeout, TLC has not completed the liveness check: treat "no violation" as inconclusive for that bound, not as a pass.
 
 **Common run script options**:
 | Flag | Purpose | Example |
@@ -117,15 +119,17 @@ This pipeline runs `claude --print` (non-interactive batch mode). The harness ex
   ```
 - ✅ **MCP tools are blocking and safe**: `get_tlc_summary`, `run_trace_validation`, etc. return when the work is done — use these in preference to manual polling whenever applicable.
 
-**Wrap any potentially-deadlocking command in `timeout`.** Concurrent test suites, build steps that take locks, network calls, anything that might hang under bug conditions — give it an outer `timeout N` so the agent isn't held hostage by a deadlock in the system under test:
+**Wrap any potentially-deadlocking command in `timeout -k`.** Concurrent test suites, build steps that take locks, network calls, anything that might hang under bug conditions — give it an outer `timeout -k 10s N` (so processes ignoring `SIGTERM` get `SIGKILL`) and redirect `< /dev/null` (so PTY-backed harnesses like `agy` do not hang waiting on stdin EOF or persistent daemons like Gradle):
 
 ```bash
-timeout 10m cargo test --test foo            # not just `cargo test --test foo`
-timeout 5m  make build                       # not just `make build`
-timeout 30m java tlc2.TLC ...                # TLC has its own -t flag too; outer timeout is belt-and-suspenders
+timeout -k 10s 10m cargo test --test foo < /dev/null            # not just `cargo test --test foo`
+timeout -k 10s 5m  ./gradlew --no-daemon --console=plain ... < /dev/null
+timeout -k 10s 30m java tlc2.TLC ... < /dev/null                # TLC has its own -t flag too; outer timeout is belt-and-suspenders
 ```
 
-Pick `N` as ~5–10× the expected runtime, capped at 30 min for any single command. A timeout that fires is a real signal — report it as a finding (likely a deadlock), do **not** auto-retry blindly. We have lost a full overnight run to a deadlocked `cargo test` with no outer timeout; do not let it happen again.
+Before ending your turn in a PTY-backed harness (such as `agy`), stop/cancel any lingering background shell tasks — an unclosed background task can prevent the CLI from exiting even after your final response.
+
+Pick `N` from the expected runtime and available budget, allowing enough time for large builds or long tests. Investigate an unexpected timeout before retrying: distinguish slow progress, resource exhaustion, and a possible deadlock. A timeout alone does not establish a bug.
 
 **Block on the PID, not on a log marker.** A subprocess killed by SIGTERM (e.g. TLC hitting its own `-t` budget) exits without writing any natural-termination marker, so any wait that watches for a log token can spin forever on a static file. The `wait_for_pid.sh` helper blocks via `tail --pid` and unblocks on any exit (natural, SIGTERM, SIGKILL, OOM):
 
@@ -172,6 +176,8 @@ This is the most important step. Read the relevant implementation source code to
 - Does the spec correctly model the implementation's behavior?
 - Is the invariant capturing a genuine safety requirement?
 
+Code is not the only evidence for these questions: the project's comments, tests, documentation, and issue history, and the fault model and assumptions in the modeling brief (§ 3.3–3.4), also say what the system promises and which failures it is expected to survive.
+
 If the counterexample's preconditions look implausible in the real system (e.g., the violation requires a state combination you suspect the implementation prevents), run the procedure in `references/spec-fidelity-checklist.md` before classifying. The most common false positive is a Case C that's actually a Case B — the spec under-models a guard the implementation has.
 
 ### Step 4: Classify the Counterexample
@@ -217,17 +223,27 @@ If the counterexample's preconditions look implausible in the real system (e.g.,
 *During spec validation (convergence):*
 1. Describe the execution path in detail, state by state
 2. Show confirming implementation code that proves this path is possible
-3. Analyze impact and severity
+3. Analyze impact
 4. Record as `[bug]` in `changelog.md`, save TLC output to `spec/output/`
 5. **Continue convergence** — do not stop the validation loop
 
 *During bug hunting (post-convergence):*
 1. Describe the execution path in detail, state by state
 2. Show confirming implementation code that proves this path is possible
-3. Analyze impact and severity
+3. Analyze impact
 4. Record in `spec/bug-report.md` with full details (counterexample summary, root cause, affected code)
 
 **Case C is the most valuable outcome** — prioritize its discovery.
+
+### Liveness Counterexamples
+
+A counterexample from a `_live` cfg is a lasso: a prefix followed by a part that repeats forever. `get_tlc_summary` reports `violation_type: temporal_property` without a name (the violated property is the cfg's single `PROPERTY`) and a `lasso`: `stuttering` means the behavior stays in state `loop_start` forever; `back_to_state` means states `loop_start` to the last state repeat forever.
+
+Inspect the repeating part: which actions are enabled there, and which of them have fairness in `LiveSpec`. Then classify:
+
+- **Case B** — the behavior stops or loops only because of the model: an action the implementation would take is disabled because its counter ran out, or the loop needs a fault to fire forever. Fix the bounds as described in `spec_generation/references/liveness-pattern.md`. If the behavior needs an action without fairness to be skipped forever, it is Case B only when you can cite code guaranteeing that the action runs; then add that fairness and log it as `[fix-fairness]` in `changelog.md`. A counterexample alone is never a reason to add fairness: if the code does not guarantee the action, consider Case C. If a fair action looks enabled throughout the repeating part yet is never taken, check that the fairness is stated on the action `MCNext` actually takes (the MC wrapper, not the base action) and that the cfg has no `SYMMETRY` or `VIEW`.
+- **Case A** — the implementation does not promise this progress under these faults (for example, it documents that recovery needs an operator). Revise or remove the property and cite the evidence.
+- **Case C** — every fairness assumption cites code, the repeating part only uses behaviors the implementation allows, and the implementation promises the progress. Describe the prefix that reaches the repeating part, what repeats, which progress never happens, and why the fair actions do not lead to it. Before reporting it, rerun with the bound closest to the stuck state raised by one (see "Check the result" in `spec_generation/references/liveness-pattern.md`).
 
 ### Advanced Analysis with Trace Replay
 
@@ -319,4 +335,4 @@ Returns: `violation_name`, `trace_length`, `actions`, `action_frequency`, `stati
 
 ## Additional References
 
-For additional examples beyond the built-in ones, see the [Specula case-studies repository](https://github.com/specula-org/specula-case-studies) which contains 60+ completed case studies across distributed systems, consensus protocols, and concurrent data structures.
+For additional examples beyond the built-in ones, see the [Specular case-studies repository](https://github.com/specular-org/specular-case-studies) which contains 60+ completed case studies across distributed systems, consensus protocols, and concurrent data structures.
