@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-import re
+import subprocess
+import tempfile
 from collections.abc import Iterable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import yaml
@@ -47,41 +49,35 @@ def parse(text: str) -> Config:
     if trigger["mode"] != "auto":
         raise _error("trigger.mode must be auto")
     patterns = trigger.get("ignore_paths", [])
-    if not isinstance(patterns, list) or not all(isinstance(item, str) and item for item in patterns):
+    if not isinstance(patterns, list) or not all(
+        isinstance(item, str) and item.strip() and "\n" not in item for item in patterns
+    ):
         raise _error("trigger.ignore_paths must be a list of patterns")
     return Config("auto", tuple(patterns))
 
 
-def _regex(pattern: str) -> re.Pattern[str]:
-    # `*` and `?` stay inside one path segment; `**` crosses directories.
-    # A pattern without `/` matches a file name in any directory.
-    anchored = "/" in pattern
-    pattern = pattern.removeprefix("/")
-    parts: list[str] = []
-    index = 0
-    while index < len(pattern):
-        if pattern.startswith("**/", index):
-            parts.append("(?:.*/)?")
-            index += 3
-        elif pattern.startswith("**", index):
-            parts.append(".*")
-            index += 2
-        elif pattern[index] == "*":
-            parts.append("[^/]*")
-            index += 1
-        elif pattern[index] == "?":
-            parts.append("[^/]")
-            index += 1
-        else:
-            parts.append(re.escape(pattern[index]))
-            index += 1
-    return re.compile(("" if anchored else "(?:.*/)?") + "".join(parts))
-
-
 def only_ignored(paths: Iterable[str], patterns: Iterable[str]) -> bool:
-    """True when there are changed paths and every one matches a pattern."""
-    expressions = [_regex(pattern) for pattern in patterns]
-    paths = list(paths)
-    return bool(paths and expressions) and all(
-        any(expression.fullmatch(path) for expression in expressions) for path in paths
-    )
+    """True when there are changed paths and every one matches a pattern, as in a .gitignore file.
+
+    Git itself does the matching, in an empty repository, so that the checked repository's own ignore files do not count.
+    """
+    paths, patterns = list(paths), list(patterns)
+    if not paths or not patterns:
+        return False
+    with tempfile.TemporaryDirectory() as directory:
+        excludes = Path(directory) / "patterns"
+        excludes.write_text("".join(f"{pattern}\n" for pattern in patterns))
+        repository = Path(directory) / "repository"
+        init = subprocess.run(["git", "init", "-q", str(repository)], capture_output=True, text=True)
+        if init.returncode:
+            raise OSError(f"git init failed: {init.stderr.strip()}")
+        result = subprocess.run(
+            ["git", "-c", f"core.excludesFile={excludes}", "check-ignore", "--no-index", "-z", "--stdin"],
+            cwd=repository,
+            input="".join(f"{path}\0" for path in paths),
+            capture_output=True,
+            text=True,
+        )
+    if result.returncode not in (0, 1):
+        raise OSError(f"git check-ignore failed: {result.stderr.strip()}")
+    return set(filter(None, result.stdout.split("\0"))) == set(paths)

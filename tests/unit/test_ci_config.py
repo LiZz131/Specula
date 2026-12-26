@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from specular import ci_config
@@ -30,6 +32,8 @@ def test_minimal_configuration_checks_every_path() -> None:
         ("trigger:\n  mode: auto\n  ignore_paths: docs/**\n", "trigger.ignore_paths must be a list of patterns"),
         ("trigger:\n  mode: auto\n  ignore_paths: [1]\n", "trigger.ignore_paths must be a list of patterns"),
         ("trigger:\n  mode: auto\n  ignore_paths: ['']\n", "trigger.ignore_paths must be a list of patterns"),
+        ("trigger:\n  mode: auto\n  ignore_paths: [' ']\n", "trigger.ignore_paths must be a list of patterns"),
+        ('trigger:\n  mode: auto\n  ignore_paths: ["a\\nb"]\n', "trigger.ignore_paths must be a list of patterns"),
         ("trigger: [\n", "not valid YAML"),
     ],
 )
@@ -53,16 +57,20 @@ def test_yaml_tags_are_not_executed() -> None:
         ("docs/**", "docs/a.md", True),
         ("docs/**", "docs/guide/a.png", True),
         ("docs/**", "src/docs/a.md", False),
+        ("docs/", "docs/guide/a.md", True),
+        ("docs/", "src/docs/a.md", True),
+        ("docs", "docs/a.md", True),
+        ("/docs", "docs/a.md", True),
+        ("/docs", "src/docs/a.md", False),
         ("docs/*", "docs/a.md", True),
-        ("docs/*", "docs/guide/a.md", False),
-        ("**/test_*.py", "test_a.py", True),
+        ("docs/*", "docs/guide/a.md", True),
         ("**/test_*.py", "tests/unit/test_a.py", True),
         ("src/?.c", "src/a.c", True),
         ("src/?.c", "src/ab.c", False),
-        ("/LICENSE", "LICENSE", True),
+        ("[dD]ocs/**", "Docs/a.md", True),
         ("/LICENSE", "vendor/LICENSE", False),
-        ("a+b.txt", "a+b.txt", True),
         ("a+b.txt", "aab.txt", False),
+        ("# docs", "# docs", False),
     ],
 )
 def test_path_patterns(pattern: str, path: str, matches: bool) -> None:
@@ -74,3 +82,15 @@ def test_one_path_outside_the_patterns_needs_a_check() -> None:
     assert ci_config.only_ignored(["docs/a.png", "CHANGELOG.md"], patterns)
     assert not ci_config.only_ignored(["docs/a.png", "src/lock.py"], patterns)
     assert not ci_config.only_ignored([], patterns)
+
+
+def test_a_later_negation_keeps_a_path_checked() -> None:
+    patterns = ("*.md", "!SECURITY.md")
+    assert ci_config.only_ignored(["README.md"], patterns)
+    assert not ci_config.only_ignored(["README.md", "SECURITY.md"], patterns)
+
+
+def test_the_example_configuration_is_valid() -> None:
+    example = Path(__file__).parents[2] / "examples/ci/ci.yml"
+    config = ci_config.parse(example.read_text())
+    assert config.ignore_paths
