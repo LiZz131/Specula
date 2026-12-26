@@ -150,7 +150,8 @@ def edit(run, state, role, feedback="", workspace=None):
     original = snapshot(work)
     if state.get("agent"):
         try:
-            sid, report, completed = adapter_turn(run, state, role if workspace is None else turn, turn, work, prompt)
+            sid, report, log = adapter_turn(run, state, role if workspace is None else turn, turn, work, prompt)
+            completed = True
         finally:
             record_changes(run, turn, original, snapshot(work))
     else:
@@ -212,15 +213,15 @@ def edit(run, state, role, feedback="", workspace=None):
     save(run, state)
 
 
-def adapter_turn(run, state, session, turn, work, prompt):
+def adapter_turn(run, state, resume_name, turn, work, prompt):
     """Run one turn through Specular's adapter for the agent. Its files stay in the run directory.
 
-    A session keeps its resume state in run/<session>.resume.json: the model and property roles reuse theirs
+    A session keeps its resume state in run/<resume_name>.resume.json: the model and property roles reuse theirs
     on repair, and every turn of the other steps starts a session of its own.
     """
     prompt_file, log = run / f"{turn}.prompt.md", run / f"{turn}.log"
     prompt_file.write_text(prompt)
-    resume = run / f"{session}.resume.json"
+    resume = run / f"{resume_name}.resume.json"
     command = [
         str(HERE.parents[2] / "scripts/launch/adapters" / f"{state['agent']}.sh"),
         f"--prompt-file={prompt_file}",
@@ -236,7 +237,7 @@ def adapter_turn(run, state, session, turn, work, prompt):
     answer = run / f"{turn}.last-message.txt"
     report = answer.read_text().strip() if answer.is_file() else ""
     sid = json.loads(resume.read_text()).get("session_id") if resume.is_file() else None
-    return sid, report, True
+    return sid, report, log
 
 
 def test_actions(run, state):

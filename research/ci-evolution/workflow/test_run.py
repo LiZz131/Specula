@@ -308,11 +308,13 @@ class WorkflowTest(unittest.TestCase):
         with patch.object(run.subprocess, "run", side_effect=self.adapt):
             self.assertEqual(run.main(start), 0)
             self.assertEqual(run.main(["repair", str(self.out), "model", "refine state"]), 0)
+            self.assertEqual(run.main(["repair", str(self.out), "properties", "check timing"]), 0)
         resumes = [Path(c["resume-state"]).name for c in self.adapter_calls]
         self.assertEqual(
             resumes,
             ["model.resume.json", "02-actions.resume.json", "properties.resume.json"]
-            + ["model.resume.json", "05-actions.resume.json", "properties.resume.json"],
+            + ["model.resume.json", "05-actions.resume.json", "properties.resume.json"]
+            + ["properties.resume.json"],
         )
         self.assertTrue(all(c["effort"] == "high" and c["claude-alias"] == "wf" for c in self.adapter_calls))
         self.assertIn("refine state", Path(self.adapter_calls[3]["prompt-file"]).read_text())
@@ -327,6 +329,17 @@ class WorkflowTest(unittest.TestCase):
             raise subprocess.CalledProcessError(75, cmd)
 
         with patch.object(run.subprocess, "run", side_effect=fail), self.assertRaises(SystemExit):
+            run.main([*self.start, "--agent", "claude-code"])
+        self.assertEqual(json.loads((self.out / "run.json").read_text())["status"], "failed")
+
+    def test_adapter_without_answer_fails_the_run(self):
+        def silent(cmd, **kwargs):
+            self.adapter_calls = []
+            self.adapt(cmd, **kwargs)
+            if cmd[0].endswith("/claude-code.sh"):
+                Path(cmd[2].removeprefix("--log=").removesuffix(".log") + ".last-message.txt").unlink()
+
+        with patch.object(run.subprocess, "run", side_effect=silent), self.assertRaisesRegex(SystemExit, "Incomplete"):
             run.main([*self.start, "--agent", "claude-code"])
         self.assertEqual(json.loads((self.out / "run.json").read_text())["status"], "failed")
 
