@@ -16,7 +16,7 @@ Template and methodology for writing trace validation specs.
 
 The trace spec drives TLC through a recorded execution trace from the real implementation, verifying that the base spec can reproduce every observed state transition.
 
-**The trace spec validates ALL base spec logic.** Do not skip or weaken action logic unless the skipped logic has zero value for bug detection. Every action wrapper should call the full base spec action and validate the complete post-state. Skipping checks defeats the purpose of trace validation — finding where the spec and implementation disagree.
+**The trace spec validates ALL base spec logic.** Do not skip or weaken action logic based on its predicted bug-finding value. Every action wrapper should call the full base spec action and validate the complete post-state. Skipping checks defeats the purpose of trace validation — finding where the spec and implementation disagree.
 
 ## Structure
 
@@ -60,7 +60,7 @@ Every trace action wrapper must include post-state field checks. `ValidatePostSt
 - If a field check causes validation failure, fix the root cause (spec bug, capture timing, mapping error). Do not remove the check to make validation pass, and do not remove the field from the harness to make the check vacuous.
 - For Category B systems, do not skip capturing a field because it is "racy" or "concurrently modified." The timebox approach (ViablePIDs) handles concurrent state — TLC searches for the interleaving where the captured value is consistent.
 
-**Strong validation**: check all key fields the action modifies — the default for most actions.
+**Strong validation**: check every field the action writes that the code can show — the default for most actions. Fields that exist only in the model are listed as unobservable in `instrumentation-spec.md` and left out.
 
 **Weak validation**: check only a subset of fields — allowed only when the thread genuinely cannot access certain fields (e.g., braft replicator threads that lack access to commitIndex). Document the reason. Weak validation is a last resort, not a convenience.
 

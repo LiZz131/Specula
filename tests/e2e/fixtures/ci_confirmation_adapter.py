@@ -10,16 +10,16 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src"))
 
-from specula import persistent_findings
-from specula.context_control import CONFIRMATION_REQUEST, TOKEN_ENV, YIELD_PREFIX, request_confirmation
+from specular import persistent_findings
+from specular.context_control import CONFIRMATION_REQUEST, TOKEN_ENV, YIELD_PREFIX, request_confirmation
 
 options = dict(arg[2:].split("=", 1) for arg in sys.argv[1:] if arg.startswith("--") and "=" in arg)
-work = Path(os.environ["SPECULA_WORK_DIR"])
-run = Path(os.environ["SPECULA_RUN_DIR"])
+work = Path(os.environ["SPECULAR_WORK_DIR"])
+run = Path(os.environ["SPECULAR_RUN_DIR"])
 log = Path(options["log"])
 resume = Path(options["resume-state"])
 prompt = Path(options["prompt-file"]).read_text()
-phase = os.environ["SPECULA_PHASE"]
+phase = os.environ["SPECULAR_PHASE"]
 repair_enabled = (Path(__file__).parent / "repair-confirmation").exists()
 reconfirm_model = (Path(__file__).parent / "reconfirm-model-dependency").exists()
 name = "main" if phase == "incremental" else log.parent.name
@@ -56,6 +56,11 @@ def event(kind: str) -> None:
             )
             + "\n"
         )
+
+
+def answer(text: str) -> None:
+    log.write_text(text)
+    log.with_suffix(".last-message.txt").write_text(text)
 
 
 event("start")
@@ -100,7 +105,7 @@ if phase == "incremental":
         for fid in persistent_findings.index(work):
             persistent_findings.reuse_issue(work, source, rid, fid, "Same fixture logic and premises.")
         request_confirmation()
-        log.write_text(YIELD_PREFIX + " " + os.environ[TOKEN_ENV] + "\n")
+        answer(YIELD_PREFIX + " " + os.environ[TOKEN_ENV] + "\n")
     else:
         assert json.loads(pending.read_text())["status"] == "completed"
         assert "Continue this same conversation" in prompt
@@ -118,7 +123,7 @@ if phase == "incremental":
             doc["findings"] = [finding for finding in doc["findings"] if finding["id"] == "MC-2"]
             (work / "spec/findings.json").write_text(json.dumps(doc))
             request_confirmation()
-            log.write_text(YIELD_PREFIX + " " + os.environ[TOKEN_ENV] + "\n")
+            answer(YIELD_PREFIX + " " + os.environ[TOKEN_ENV] + "\n")
             event("end")
             raise SystemExit(0)
         findings: list[dict[str, Any]] = []
@@ -143,6 +148,17 @@ if phase == "incremental":
                     },
                 }
             )
+            if verdict["status"] == "REPRODUCED":
+                if fid == "CR-1":
+                    findings[-1].update(
+                        title="Lost write", severity="High", likelihood="Medium", conditions="Two writes must overlap."
+                    )
+                else:
+                    findings[-1].update(
+                        title="Stale cache", severity="Low", likelihood="High", conditions="A restart is enough."
+                    )
+        if any("reuse" in finding for finding in findings):
+            findings.reverse()  # Public bug numbers change; ratings follow the original IDs.
         if repair_enabled:
             assert "| MC-1 | FALSE POSITIVE |" in (work / "spec/confirmation-report.md").read_text()
             findings.append(
@@ -187,13 +203,13 @@ if phase == "incremental":
                 }
             )
         )
-        log.write_text("SPECULA_INCREMENTAL_COMPLETE " + run.name + "\n")
+        answer("SPECULAR_INCREMENTAL_COMPLETE " + run.name + "\n")
 elif issue_fix:
     proposal = log.parent / "issue.json"
     document = json.loads(proposal.read_text())
     document["dependencies"] = [dep for dep in document["dependencies"] if dep["path"] != "spec/missing-evidence.tla"]
     proposal.write_text(json.dumps(document))
-    log.write_text("Removed the unavailable dependency from the issue proposal.\n")
+    answer("Removed the unavailable dependency from the issue proposal.\n")
 elif "Consolidate + dedup" in prompt:
     candidates = [
         {
@@ -213,7 +229,7 @@ elif "Consolidate + dedup" in prompt:
     if repair_enabled:
         candidates.extend(json.loads((work / "spec/findings.json").read_text())["findings"])
     (work / "spec/candidates.json").write_text(json.dumps({"generated_by": "consolidate", "findings": candidates}))
-    log.write_text("Fixture candidates written.\n")
+    answer("Fixture candidates written.\n")
 else:
     assert name in {"CR-1", "CR-2", "CR-3", "MC-1", "MC-2"}
     repo = re.search(r"Source repo \(build/run here\): (.+)", prompt)
@@ -221,12 +237,13 @@ else:
     if repo:
         repo_file.write_text(repo[1])
     repo_path = Path(repo_file.read_text())
+    assert (repo_path / "logic.txt").is_file()
     assert repo_path.resolve() != (run / "footest/source").resolve()
-    (repo_path / "worker.txt").write_text(name)
     if name == "CR-2" and (Path(__file__).parent / "fail-confirmation").exists():
         log.write_text("Interrupted fixture confirmation.\n")
         raise SystemExit(9)
-    time.sleep(0.3)
+    # Parallel workers must overlap even when the dispatcher starts them far apart on a loaded machine.
+    time.sleep(1.0)
     if name == "MC-1":
         (log.parent / "repair-request.body.md").write_text(
             "---\ntarget: SPEC_REPAIR\ncounterexample: spec/output/x.out\nscope:\n"
@@ -234,9 +251,7 @@ else:
             "## Trigger\nA transition the implementation rejects.\n\n"
             "## Evidence\nSource logic.txt:1 rejects it, unlike the model trace.\n"
         )
-        log.write_text(
-            "VERDICT: PENDING REPAIR\n- **Source**: MC\nThe fixture counterexample requires a model repair.\n"
-        )
+        answer("VERDICT: PENDING REPAIR\n- **Source**: MC\nThe fixture counterexample requires a model repair.\n")
         event("end")
         raise SystemExit(0)
     if name == "MC-2":
@@ -265,16 +280,14 @@ else:
                 }
             )
         )
-        log.write_text(
-            "VERDICT: REPRODUCED\n- **Source**: MC\n- **Novelty**: NEW\nFresh confirmation on the current model.\n"
-        )
+        answer("VERDICT: REPRODUCED\n- **Source**: MC\n- **Novelty**: NEW\nFresh confirmation on the current model.\n")
         event("end")
         raise SystemExit(0)
     status = "DROPPED" if name == "CR-3" else "REPRODUCED"
     if status == "REPRODUCED":
         (work / "repro" / f"test_bug{name}_fixture.py").write_text("print('fixture evidence')\n")
     novelty = "KNOWN (cite: fixture)" if status == "DROPPED" else "NEW"
-    log.write_text(
+    answer(
         f"VERDICT: {status}\n- **Source**: Code Review\n"
         f"- **Novelty**: {novelty}\n\nFixture investigation and execution evidence.\n"
     )

@@ -14,17 +14,21 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import os
 import re
 import tempfile
 import threading
 import time
 import unittest
+from collections.abc import Collection, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
-from specula import schedulerlib as sl
+from specular import quota
+from specular import schedulerlib as sl
 
 
 class Sched(sl.Scheduler):
@@ -46,7 +50,7 @@ class Sched(sl.Scheduler):
 
 class Base(unittest.TestCase):
     def setUp(self) -> None:
-        saved = {k: os.environ.get(k) for k in ("CLAUDE_ALIAS", "QUOTA_5H", "QUOTA_7D")}
+        saved = {k: os.environ.get(k) for k in ("CLAUDE_ALIAS", "QUOTA_5H", "QUOTA_7D", "QUOTA_SHORT", "QUOTA_LONG")}
 
         def restore() -> None:
             for k, v in saved.items():
@@ -88,7 +92,7 @@ class TestParseArgs(Base):
             (s.workers, s.threshold, s.threshold_7day, s.max_windows, s.max_turns),
             (3, "80", "95", 3, 0),
         )
-        self.assertEqual(s.queue_file, str(sl.EXP_DIR / "tasks.queue"))
+        self.assertEqual(s.queue_file, "")
         self.assertEqual((s.prompt_file, s.dry_run, s.setup_only, s.claude_alias), ("", False, False, "claude"))
 
     def test_all_flags_space_style(self) -> None:
@@ -235,6 +239,18 @@ class TestLoadQueue(Base):
                 self.assertEqual(cm.exception.code, 1)
                 self.assertEqual(s.lines[-1], f"Queue line 3: scheduler-reserved flag {flag}")
 
+    def test_unsafe_target_name_rejected(self) -> None:
+        for name in ("../escape", "a/b", "/abs/path", ".."):
+            with self.subTest(name=name):
+                s = self.sched()
+                qf = self.tmp() / "tasks.queue"
+                qf.write_text(f"ok|g/h|Go|r\n{name}|g/h|Go|r\n")
+                s.queue_file = str(qf)
+                with self.assertRaises(SystemExit) as cm:
+                    s.load_queue()
+                self.assertEqual(cm.exception.code, 1)
+                self.assertEqual(s.lines[-1], f"Queue line 2: unsafe target name {name!r}")
+
     def test_similar_queue_flag_is_not_reserved(self) -> None:
         s = self.load("a|g/h|Go|r\t--run-id-suffix=shared\n")
         self.assertEqual(s.task_flags, ["--run-id-suffix=shared"])
@@ -309,21 +325,26 @@ class TestCheckUsage(Base):
         # cutover fix: bash treated unparseable JSON as over-quota (its embedded
         # python died nonzero) and slept through reset windows on garbage input;
         # aligned with the pipeline gate's WARN + proceed
-        for payload in ("not json {", "3", '{"five_hour":{"utilization":"lots"}}'):
+        for payload in (
+            "not json {",
+            "3",
+            '{"five_hour":{"utilization":"lots"}}',
+            '{"five_hour":{"utilization":90,"resets_at":1796113028}}',
+        ):
             with self.subTest(payload=payload):
                 s = self.gated(self.json_stub(payload))
                 self.assertTrue(s.check_usage())
-                self.assertEqual(s.lines[-1], "WARN: usage parse failed")
+                self.assertEqual(s.lines[-1], "WARN: usage parse failed for claude-code")
 
     def test_fetch_failure_warns_and_proceeds(self) -> None:
         s = self.gated("#!/usr/bin/env bash\nexit 3\n")
         self.assertTrue(s.check_usage())
-        self.assertEqual(s.lines[-1], "WARN: usage fetch failed")
+        self.assertEqual(s.lines[-1], "WARN: usage fetch failed for claude-code")
 
     def test_missing_usage_script_warns_and_proceeds(self) -> None:
         s = self.gated(None)
         self.assertTrue(s.check_usage())
-        self.assertEqual(s.lines[-1], "WARN: usage fetch failed")
+        self.assertEqual(s.lines[-1], "WARN: usage fetch failed for claude-code")
 
     def test_usage_json_written_and_alias_forwarded(self) -> None:
         s = self.gated('#!/usr/bin/env bash\necho "{\\"alias\\": \\"$CLAUDE_ALIAS\\"}"\n')
@@ -339,7 +360,11 @@ class QuotaSched(Sched):
         super().__init__()
         self.answers = list(answers)
 
-    def check_usage(self) -> bool:
+    def check_usage(
+        self,
+        agents: Sequence[str] = ("claude-code",),
+        models: Mapping[str, Collection[str | None]] | None = None,
+    ) -> bool:
         return self.answers.pop(0)
 
 
@@ -350,6 +375,15 @@ class TestWaitForQuota(Base):
         if reset_at is not None:
             (Path(s.log_dir) / ".reset_at").write_text(reset_at)
         return s
+
+    def test_reset_past_the_wait_limit_skips_the_task_with_a_report(self) -> None:
+        far = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(time.time() + quota.MAX_QUOTA_WAIT_SECONDS + 3600))
+        s = self.quota([False], reset_at=far)
+        s.over_report = "what check_usage found"
+        s.max_windows = 0  # no reset is waited for, so none is used up and the scheduler goes on
+        self.assertIsNone(s.wait_for_quota())
+        self.assertEqual((s.sleeps, s.windows_used), ([], 0))
+        self.assertTrue(s.lines[-1].startswith(f"Over quota: {s.over_report}; the reset at {far}"))
 
     def test_under_immediately(self) -> None:
         s = self.quota([True])
@@ -426,14 +460,14 @@ class TestTransientGrep(Base):
 
 # ── setup / worker ───────────────────────────────────────────────────────────
 class WorkerBase(Base):
-    """A patched SPECULA_ROOT tree with a scriptable fake launch_pipeline.sh."""
+    """A patched SPECULAR_ROOT tree with a scriptable fake launch_pipeline.sh."""
 
     def root(self, pipeline_body: str = "#!/usr/bin/env bash\nexit 0\n") -> Path:
         root = self.tmp()
         (root / "scripts" / "launch").mkdir(parents=True)
         (root / "scripts" / "launch" / "launch_pipeline.sh").write_text(pipeline_body)
         (root / "case-studies").mkdir()
-        self.patch_mod("SPECULA_ROOT", root)
+        self.patch_mod("SPECULAR_ROOT", root)
         return root
 
     def seed_repo(self, root: Path, name: str, repo: str) -> None:
@@ -522,7 +556,7 @@ class TestSetupTask(WorkerBase):
         qf = self.tmp() / "tasks.queue"
         qf.write_text("footest|foo/bar|Go|r\n")
         s.queue_file = str(qf)
-        with self.assertRaises(SystemExit) as cm:
+        with patch("specular.runtime.preflight"), self.assertRaises(SystemExit) as cm:
             s.main()
         self.assertEqual(cm.exception.code, 128)
         self.assertFalse((Path(s.log_dir) / "status" / "0").exists())
@@ -541,6 +575,32 @@ class TestSetupTask(WorkerBase):
         setup_lines = [ln for ln in s.lines if ln.startswith(("CLONE", "DRY-RUN: git"))]
         self.assertEqual(setup_lines, [])
         self.assertFalse((root / "case-studies" / "footest").exists())
+
+    def test_fresh_context_uses_worker_arguments_and_waits_for_clone(self) -> None:
+        root = self.root('printf "%s\\n" "$@"\n')
+        s = self.sched()
+        s.run_id = "batch"
+        s.max_turns = 7
+        guidance = root / "scope with spaces.md"
+        guidance.write_text("scope")
+        s.prompt_file = str(guidance)
+        artifact = root / "case-studies/one/artifact/repo"
+        queue = root / "queue"
+        queue.write_text(f"one|org/repo|Go|r\t--fresh-context --artifact={artifact}\n")
+        s.queue_file = str(queue)
+        with (
+            patch("specular.runtime.preflight") as check,
+            patch.object(s, "setup_task", side_effect=lambda _: self.seed_repo(root, "one", "repo")),
+            patch.object(s, "main_loop", side_effect=lambda: s.run_task(0)),
+        ):
+            self.assertEqual(s.main(), 0)
+        check.assert_called_once()
+        args = Path(s.log_dir, "1-one.log").read_text().splitlines()
+        self.assertEqual(args, s.task_args(0))
+        self.assertIn("--run-id=batch-1-one", args)
+        self.assertIn("--fresh-context", args)
+        self.assertIn(f"--guidance={guidance}", args)
+        self.assertIn("--max-turns=7", args)
 
 
 class TestRunTask(WorkerBase):
@@ -609,6 +669,26 @@ class TestRunTask(WorkerBase):
         self.assertEqual((Path(s.log_dir) / "status" / "0").read_text(), "failed\n")
         self.assertEqual(s.sleeps, [])
 
+    def test_task_log_open_error_counts_as_failed(self) -> None:
+        root = self.root()
+        self.seed_repo(root, "team/svc", "bar")
+        s = self.sched()
+        self.task(s, "team/svc|foo/bar|Go|r")
+        s.run_task(0)
+        self.assertRegex(s.lines[-1], r"^FAIL  #1 team/svc  \(launch error: FileNotFoundError: ")
+        self.assertEqual((Path(s.log_dir) / "status" / "0").read_text(), "failed\n")
+        self.assertEqual(s.summary(), 1)
+
+    def test_launch_error_counts_as_failed(self) -> None:
+        root = self.root()
+        self.seed_repo(root, "footest", "bar")
+        s = self.sched()
+        self.task(s, "footest|foo/bar|Go|r")
+        with patch("specular.schedulerlib.subprocess.run", side_effect=OSError(24, "Too many open files")):
+            s.run_task(0)
+        self.assertEqual(s.lines[-1], "FAIL  #1 footest  (launch error: OSError: [Errno 24] Too many open files)")
+        self.assertEqual((Path(s.log_dir) / "status" / "0").read_text(), "failed\n")
+
     def test_transient_retries_then_succeeds(self) -> None:
         root = self.root()
         state = self.tmp() / "n"
@@ -639,7 +719,7 @@ class TestRunTask(WorkerBase):
 
     def test_agentlog_probe_reads_isolated_run_dir(self) -> None:
         # cutover fix: the probe reads the isolated run's real phase-1 agent log
-        # (runs/<task-run-id>/<name>/.specula-output/agent.log); the bash probed
+        # (runs/<task-run-id>/<name>/.specular-output/agent.log); the bash probed
         # case-studies/<name>/agent.log, which the pipeline never wrote
         root = self.root("#!/usr/bin/env bash\nexit 1\n")  # silent failure
         self.seed_repo(root, "footest", "bar")
@@ -650,7 +730,7 @@ class TestRunTask(WorkerBase):
         (root / "case-studies" / "footest" / "agent.log").write_text("API Error: 529\n")
         s.run_task(0)
         self.assertEqual(s.sleeps, [])  # the bash's stale location is ignored now
-        rundir = root / "runs" / s.task_run_id(0) / "footest" / ".specula-output"
+        rundir = root / "runs" / s.task_run_id(0) / "footest" / ".specular-output"
         rundir.mkdir(parents=True)
         (rundir / "agent.log").write_text("API Error: 529\n")
         s.lines.clear()
@@ -662,7 +742,7 @@ class TestRunTask(WorkerBase):
 class LoopSched(Sched):
     """run_task replaced by a concurrency recorder; quota scripted."""
 
-    def __init__(self, quota_answers: list[bool] | None = None) -> None:
+    def __init__(self, quota_answers: list[bool | None] | None = None) -> None:
         super().__init__()
         self.quota_answers = quota_answers
         self.spawned: list[int] = []
@@ -670,7 +750,11 @@ class LoopSched(Sched):
         self.peak = 0
         self._cnt_lock = threading.Lock()
 
-    def wait_for_quota(self) -> bool:
+    def wait_for_quota(
+        self,
+        agents: Sequence[str] = ("claude-code",),
+        models: Mapping[str, Collection[str | None]] | None = None,
+    ) -> bool | None:
         if self.quota_answers is None:
             return True
         return self.quota_answers.pop(0)
@@ -709,6 +793,76 @@ class TestMainLoop(Base):
         self.assertEqual(s.spawned, [0])
         self.assertIn("Draining 1 active tasks...", s.lines)
 
+    def test_task_over_quota_past_the_wait_limit_is_skipped_alone(self) -> None:
+        s = LoopSched(quota_answers=[None, True])
+        s.log_dir = str(self.tmp())
+        Path(s.log_dir, "status").mkdir()
+        s.workers = 1
+        s.task_targets = ["t0|a/b|Go|r", "t1|a/b|Go|r"]
+        s.task_flags = ["", ""]
+        s.main_loop()
+        self.assertEqual(s.spawned, [1])
+        self.assertIn("SKIP  #1 t0  (over quota)", s.lines)
+        self.assertEqual((Path(s.log_dir) / "status" / "0").read_text(), "over-quota\n")
+
+    def test_quota_is_checked_only_before_tasks_that_run_claude_code(self) -> None:
+        root = self.tmp()
+        codex_only = root / "codex.json"
+        codex_only.write_text(
+            json.dumps({"version": 1, "default_profile": "codex", "profiles": {"codex": {"agent": "codex"}}})
+        )
+        mixed = root / "mixed.json"
+        mixed.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "default_profile": "codex",
+                    "profiles": {"codex": {"agent": "codex"}, "claude": {"agent": "claude-code"}},
+                    "phases": {"analyze": "claude"},
+                }
+            )
+        )
+        cases = {
+            "--agent=codex": False,
+            "--skip-analysis --agent=copilot-cli": False,
+            f"--agent-config={codex_only}": False,
+            "": True,  # the pipeline's default agent is claude-code
+            "--agent=claude-code": True,
+            f"--agent-config={mixed}": True,
+            f"--agent-config={root / 'missing.json'}": True,  # unreadable: keep the gate
+            "--agent-config=~no-such-user-specular/x.json": True,  # unexpandable: keep the gate
+        }
+        s = LoopSched(quota_answers=[True] * len(cases))
+        s.log_dir = str(root)
+        s.workers = 1
+        s.task_targets = [f"t{i}|a/b|Go|r" for i in range(len(cases))]
+        s.task_flags = list(cases)
+        s.main_loop()
+        self.assertEqual(sorted(s.spawned), list(range(len(cases))))
+        self.assertEqual(len(s.quota_answers or []), len(cases) - sum(cases.values()))
+
+    def test_queue_without_claude_code_runs_while_claude_is_over_quota(self) -> None:
+        s = LoopSched(quota_answers=[False])
+        s.log_dir = str(self.tmp())
+        s.workers = 1
+        s.task_targets = ["t0|a/b|Go|r", "t1|a/b|Go|r"]
+        s.task_flags = ["--agent=codex", "--agent=codex"]
+        s.main_loop()
+        self.assertEqual(s.spawned, [0, 1])
+        self.assertEqual(s.quota_answers, [False])  # never consulted
+
+    def test_agents_without_a_usage_check_are_noted_once(self) -> None:
+        s = LoopSched()
+        s.log_dir = str(self.tmp())
+        s.workers = 1
+        s.task_targets = [f"t{i}|a/b|Go|r" for i in range(4)]
+        s.task_flags = ["--agent=codex", "--agent=codex", "--agent=claude-code", "--agent=new-agent"]
+        s.main_loop()
+        notes = [line for line in s.lines if "no pre-run usage check" in line]
+        self.assertEqual(len(notes), 2)
+        self.assertIn(f"for codex ({quota.NO_QUOTA_CHECK['codex']})", notes[0])
+        self.assertIn("for new-agent (no usage query is known for this agent)", notes[1])
+
 
 class TestSummary(Base):
     def test_tallies_and_line_formats(self) -> None:
@@ -743,7 +897,7 @@ class TestSummary(Base):
 class TestRun(Base):
     def test_quota_env_export_and_run_layout(self) -> None:
         root = self.tmp()
-        self.patch_mod("SPECULA_ROOT", root)
+        self.patch_mod("SPECULAR_ROOT", root)
         qf = root / "tasks.queue"
         qf.write_text("# empty\n")
         s = Sched()
@@ -757,7 +911,7 @@ class TestRun(Base):
 
     def test_relative_prompt_resolved_against_cwd(self) -> None:
         root = self.tmp()
-        self.patch_mod("SPECULA_ROOT", root)
+        self.patch_mod("SPECULAR_ROOT", root)
         qf = root / "tasks.queue"
         qf.write_text("# empty\n")
         old_cwd = os.getcwd()
@@ -772,22 +926,50 @@ class TestRun(Base):
 
     def test_missing_prompt_fails_before_log_dir_creation(self) -> None:
         root = self.tmp()
-        self.patch_mod("SPECULA_ROOT", root)
+        self.patch_mod("SPECULAR_ROOT", root)
         s = Sched()
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
-            rc = s.run(["--prompt", str(root / "missing.md")])
+            rc = s.run(["--queue", str(root / "tasks.queue"), "--prompt", str(root / "missing.md")])
         self.assertEqual(rc, 1)
         self.assertIn("cannot read --prompt file", err.getvalue())
         self.assertFalse((root / "logs").exists())
 
+    def test_missing_queue_fails_before_log_dir_creation(self) -> None:
+        root = self.tmp()
+        self.patch_mod("SPECULAR_ROOT", root)
+        for argv in ([], ["--workers", "2"], ["--queue", ""]):
+            with self.subTest(argv=argv):
+                s = Sched()
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    rc = s.run(argv)
+                self.assertEqual(rc, 1)
+                self.assertEqual(err.getvalue(), "ERROR: --queue is required\n")
+                self.assertEqual(s.lines, [])
+        self.assertFalse((root / "logs").exists())
+
     def test_parse_error_short_circuits_before_log_dir(self) -> None:
         root = self.tmp()
-        self.patch_mod("SPECULA_ROOT", root)
+        self.patch_mod("SPECULAR_ROOT", root)
         s = Sched()
-        with contextlib.redirect_stderr(io.StringIO()):
-            rc = s.run(["--bogus"])
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = s.run(["--queue", str(root / "tasks.queue"), "--bogus"])
         self.assertEqual(rc, 1)
+        self.assertIn("Unknown: --bogus", err.getvalue())
+        self.assertFalse((root / "logs").exists())
+
+    def test_help_does_not_require_queue(self) -> None:
+        root = self.tmp()
+        self.patch_mod("SPECULAR_ROOT", root)
+        s = Sched()
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = s.run(["--help"])
+        self.assertEqual((rc, err.getvalue()), (0, ""))
+        self.assertIn("specular batch --queue FILE [options]", out.getvalue())
+        self.assertIn("Task queue file (required)", out.getvalue())
         self.assertFalse((root / "logs").exists())
 
 

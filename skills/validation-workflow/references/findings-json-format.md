@@ -6,7 +6,7 @@ structured mirror of the same findings so a downstream orchestrator can enumerat
 them deterministically (one work item per finding) instead of regex-splitting
 prose.
 
-Path: `spec/findings.json` (relative to `.specula-output/`).
+Path: `spec/findings.json` (relative to `.specular-output/`).
 
 ## Scope
 
@@ -25,13 +25,13 @@ about what it knows avoids a P3 agent inventing code-review entries it never saw
   "schema_version": "2",
   "system": "<system name>",
   "generated_by": "validation-workflow",
+  "workflow_complete": true,
   "findings": [
     {
       "id": "MC-1",
       "title": "<one-line title, matches the bug-report heading>",
       "source": "model-checking",
       "scenario": "<scenario name/number>",
-      "severity": "Critical | High | Medium",
       "invariant": "<invariant violated>",
       "config": "MC_hunt_xxx.cfg",
       "counterexample": "spec/output/MC_hunt_xxx_violation.out",
@@ -42,7 +42,18 @@ about what it knows avoids a P3 agent inventing code-review entries it never saw
 }
 ```
 
+## Consolidated candidates
+
+Phase 4 step 0 writes `spec/candidates.json` in this format with `generated_by: "consolidate"`. Each candidate may list the defect-ledger rows it confirms in `ledger_ids` (for example `["D-3"]`). A ledger row that is not confirmed by its own candidate — absorbed by a model-checking candidate, merged into another candidate, or removed — is listed in the top-level `ledger_dispositions`, each entry `{"id": "D-3", "disposition": "absorbed" | "merged" | "removed", "into": "MC-2" | null, "reason": "..."}`.
+
 ## Field rules
+
+Set the top-level boolean `workflow_complete` to `true` only when the required
+validation and hunting steps for the current model are finished. A safety run
+that used its time budget counts as a bounded check. Record inconclusive
+liveness results as such. If required work was interrupted or never run, use
+`false`, keep the findings so far, and list the remaining checks in
+`bug-report.md`. Update the flag after resuming or repairing the model.
 
 - **id** — stable within a run. Model-checking findings use `MC-<n>`; the
   splitter uses `CR-<n>` for code-review findings it pulls from the brief. The
@@ -50,13 +61,24 @@ about what it knows avoids a P3 agent inventing code-review entries it never saw
   filesystem-safe (`[A-Za-z0-9._-]`) and unique.
 - **source** — always `"model-checking"` for entries this skill emits.
 - **invariant / config / counterexample** — required for model-checking
-  findings; the `counterexample` path is relative to `.specula-output/` and must
-  point at a real file saved under `spec/output/`.
+  findings. For a liveness config, `invariant` is the cfg's `PROPERTY` name,
+  since TLC does not name the violated temporal property. The
+  `counterexample` path is relative to `.specular-output/` and must point at a
+  real file saved under `spec/output/`.
 - **affected_code** — list of `file:line` strings, same references cited in the
   bug-report Affected Code section. May be empty if hunting produced no code
   mapping yet, but prefer at least one anchor.
 - **summary** — self-contained enough that a fresh agent with no other context
   can start investigating; do not assume the reader has `bug-report.md` open.
+- **affected_by_repair** — optional, repair mode only: the ids of the repair
+  requests processed in this pass whose repair changed this finding, for
+  example `"affected_by_repair": ["RR-003"]`. A repair changes a finding when
+  its counterexample no longer takes the same steps or the property it violates
+  was revised, so that its earlier confirmation may no longer describe the
+  current violation. After a repair pass, a marked finding is confirmed again
+  and every other finding keeps the verdict it already has. Do not mark the
+  finding a request was filed for; it is confirmed again whenever it still
+  violates. Marking a `REPRODUCED` finding has no effect.
 
 ## Consistency with bug-report.md
 
@@ -67,7 +89,6 @@ zero bugs, emit `"findings": []` (a valid, present file), not a missing file.
 
 ## Why a present-but-empty file over a missing one
 
-Consumers treat a missing `findings.json` as "this run predates the contract"
-and fall back to the splitter. An empty `findings.json` means "P3 ran under the
-contract and genuinely found nothing" — a different, cheaper signal. Always
-write the file.
+Always write the file. An empty findings list with `"workflow_complete": true`
+means validation finished with no findings. Standalone confirmation can
+still read older reports without the flag or index.

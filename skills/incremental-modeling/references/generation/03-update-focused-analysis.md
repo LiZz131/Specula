@@ -13,7 +13,7 @@ Ask:
 - Did the code update the same mechanism at every special/general call site and branch?
 - Which old assumptions, masks, and environment constraints still hold?
 
-Use the Category A/B analysis patterns from the installed Specula **code-analysis** skill for the changed mechanism. Do not apply an unrelated generic fault checklist.
+Use the Category A/B analysis patterns from the installed Specular **code-analysis** skill for the changed mechanism. Do not apply an unrelated generic fault checklist.
 
 ## 2. Derive Update Scenarios
 
@@ -29,7 +29,7 @@ changed Action -> retry/timeout/configuration change
 
 Each Scenario must identify real code paths, the model Actions needed to exercise them, the uncertainty to resolve, and a plausible correctness consequence.
 
-Derive expectations from implementation behavior and system guarantees, then use them to challenge the draft. Include relevant boundaries where a behavior must be rejected, delayed, or become ineffective, as well as paths where it should occur. Recheck reused assumptions when a Scenario depends on them; a path admitted by the model is not by itself evidence of implementation reachability.
+Derive expectations from implementation behavior and system guarantees, then use them to challenge the draft. Guarantees, expected failures, and assumptions are also stated in comments, tests, documentation, and the change's own description and discussion, not only in code. Include relevant boundaries where a behavior must be rejected, delayed, or become ineffective, as well as paths where it should occur. Recheck reused assumptions when a Scenario depends on them; a path admitted by the model is not by itself evidence of implementation reachability.
 
 Use [Chapter 5's two-way behavioral review](05-completeness-review.md#2-close-the-reference-semantics) to look for missing implementation paths and unsupported model paths. Turn consequential uncertainties into Scenarios for later trace validation or model checking, with expected outcomes justified from the source rather than the draft's assignments. A successful trace replay shows that observed behavior is admitted; it does not rule out extra model behavior. Check that the selected properties can expose wrong interactions, rather than relying only on properties that restate the draft's assumptions.
 
@@ -42,6 +42,8 @@ Classify properties as:
 - newly introduced safety/liveness properties;
 - interaction properties that observe the changed behavior through an old consumer;
 - structural properties needed to keep focused checking meaningful.
+
+For each changed Action and each old consumer of its result, also state what users must not pay there: added latency or waiting, lost availability, stalled progress, or wrong or lost data, with the bound that the old code, its comments, tests, or documentation promise (for example, that a retry delay ends at the first successful request). A property that only checks that a mechanism still happens, such as a retry being delayed or a timeout existing, cannot expose an update that makes users pay more than the old version did.
 
 Do not weaken a still-promised property merely because the draft violates it. The later validation phase decides whether a violation is a model issue, property issue, or implementation bug.
 

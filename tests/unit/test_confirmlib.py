@@ -1,4 +1,4 @@
-"""Unit tests for parallel per-finding bug confirmation (src/specula/confirmlib.py).
+"""Unit tests for parallel per-finding bug confirmation (src/specular/confirmlib.py).
 
 Run in-process: agent turns are monkeypatched (no adapter spawn, no network), so
 these pin the dispatcher's control flow that the phase/pipeline tests don't reach
@@ -10,14 +10,18 @@ partial-delivery return codes, and idempotent retry.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import io
 import json
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
+import time
 import unittest
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -26,12 +30,12 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from specula import confirmlib as C
-from specula import persistent_findings, resumelib
-from specula import phaselib as PhaseLib
-from specula import pipelinelib as PL
-from specula import prompts as P
-from specula.phaselib import Workspace
+from specular import confirmlib as C
+from specular import notes, persistent_findings, resumelib, rules, summary_view, tlc_tasks
+from specular import phaselib as PhaseLib
+from specular import pipelinelib as PL
+from specular import prompts as P
+from specular.phaselib import Workspace
 
 EVIDENCE = "The investigation inspected the real call path and captured concrete observed behavior."
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -80,14 +84,14 @@ def _scripted_policy_adapter(root: Path, returncodes: list[int]) -> tuple[Path, 
         "  --log=*) log=${arg#*=} ;;\n"
         "esac; done\n"
         'printf x >> "$COUNT_FILE"\n'
-        'attempt=$(wc -c < "$COUNT_FILE")\n'
+        'attempt=$(wc -c < "$COUNT_FILE" | tr -d " ")\n'
         'cp "$prompt" "$CAPTURE_DIR/prompt-$attempt.md"\n'
         'case "$attempt" in\n'
         f"{cases}\n"
         "  *) rc=99 ;;\n"
         "esac\n"
         'if [ "$rc" -eq 0 ]; then\n'
-        '  printf "%s\\n" "$ADAPTER_SUCCESS_TEXT" > "$log"\n'
+        '  printf "%s\\n" "$ADAPTER_SUCCESS_TEXT" | tee "$log" > "${log%.log}.last-message.txt"\n'
         '  if [ -n "${ADAPTER_OUTPUT_FILE:-}" ]; then\n'
         '    printf "%s\\n" "$ADAPTER_OUTPUT_TEXT" > "$ADAPTER_OUTPUT_FILE"\n'
         "  fi\n"
@@ -96,6 +100,20 @@ def _scripted_policy_adapter(root: Path, returncodes: list[int]) -> tuple[Path, 
     )
     adapter.chmod(0o755)
     return adapter, count
+
+
+def _start_new_process(test: unittest.TestCase) -> None:
+    """Give later prompts another skill-reference marker, as a real attach in a new process has."""
+    from specular import skill_refs
+
+    prefix = "<!-- specular-skill:" + "f" * 32 + ":"
+    patcher = mock.patch.multiple(
+        skill_refs,
+        _SKILL_REF_PREFIX=prefix,
+        _SKILL_REF=re.compile(rf"{re.escape(prefix)}([a-z0-9]+(?:-[a-z0-9]+)*) -->"),
+    )
+    patcher.start()
+    test.addCleanup(patcher.stop)
 
 
 def _git_repo(path: Path) -> Path:
@@ -123,17 +141,12 @@ def _git_repo(path: Path) -> Path:
 
 class ConfirmCase(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = tempfile.mkdtemp()
-        self._old = os.environ.get("SPECULA_RUN_DIR")
-        os.environ["SPECULA_RUN_DIR"] = self.tmp
-        self.addCleanup(self._restore)
-
-    def _restore(self) -> None:
-        if self._old is None:
-            os.environ.pop("SPECULA_RUN_DIR", None)
-        else:
-            os.environ["SPECULA_RUN_DIR"] = self._old
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        self.tmp = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        # Pipelines under test also set variables such as SPECULAR_TLC_SCOPE; restore all of them.
+        environment = mock.patch.dict(os.environ, {"SPECULAR_RUN_DIR": self.tmp})
+        environment.start()
+        self.addCleanup(environment.stop)
 
     def seed(self, name: str, findings: list[dict[str, Any]]) -> Workspace:
         ws = Workspace([name])
@@ -167,16 +180,24 @@ from pathlib import Path
 
 args = dict(arg[2:].split("=", 1) for arg in sys.argv[1:] if arg.startswith("--") and "=" in arg)
 prompt, log, resume = Path(args["prompt-file"]), Path(args["log"]), Path(args["resume-state"])
-capture, work = Path(os.environ["CAPTURE"]), Path(os.environ["SPECULA_WORK_DIR"])
+capture, work = Path(os.environ["CAPTURE"]), Path(os.environ["SPECULAR_WORK_DIR"])
+
+def answer(text):
+    log.write_text(text)
+    log.with_suffix(".last-message.txt").write_text(text)
+
 stem, fdir = prompt.name.removesuffix(".prompt.md"), prompt.parent
 with (capture / "calls").open("a") as calls:
     calls.write(stem + "\\n")
 with (capture / (stem + ".prompts")).open("a") as prompts:
     prompts.write(prompt.read_text() + "\\n<end>\\n")
+with (capture / (stem + ".system")).open("a") as system:
+    pinned = args.get("system-prompt-file")
+    system.write((Path(pinned).read_text() if pinned else "<none>") + "\\n<end>\\n")
 repro = work / "repro" / f"test_bug{fdir.name}_case.sh"
 proposal = json.loads(os.environ["ISSUE_PROPOSAL"])
 proposal["id"] = fdir.name
-if stem.endswith("_A-issue"):
+if stem.endswith(("_A-issue", "-verdict")):
     count = capture / (stem + ".count")
     count.write_text(count.read_text() + "x" if count.exists() else "x")
     with (capture / (stem + ".sessions")).open("a") as sessions:
@@ -197,20 +218,24 @@ if stem.endswith("_A-issue"):
     if mode == "fail-once" and count.read_text() == "x":
         log.write_text("interrupted before the provider recorded the request\\n")
         raise SystemExit(int(os.environ.get("ISSUE_FAIL_RC", "75")))
+    if stem.endswith("-verdict"):
+        answer(os.environ.get("FIX_LINE", "VERDICT: REPRODUCED") + "\\n")
+        raise SystemExit(0)
     if mode != "keep":
         proposal["title"] = "Fixture defect"
         (fdir / "issue.json").write_text(json.dumps(proposal))
-    log.write_text("Updated only the issue proposal.\\n")
+    answer("Updated only the issue proposal.\\n")
     raise SystemExit(0)
 resume.write_text(f"session-{fdir.name}-{stem}\\n")
 (capture / (stem + ".cwd")).write_text(os.getcwd())
-if stem.endswith("_A"):
+if stem.endswith("_A") and os.environ.get("SKIP_REPRO") != "1":
     repro.parent.mkdir(parents=True, exist_ok=True)
     repro.write_text("#!/bin/sh\\n# fixture reproduction\\nexit 0\\n")
     if os.environ.get("ISSUE_WRITE", "1") == "1":
         (fdir / "issue.json").write_text(json.dumps(proposal))
 verdict = os.environ.get(stem + "_VERDICT", "REPRODUCED")
-log.write_text(os.environ["EVIDENCE"] + "\\nVERDICT: " + verdict + "\\n")
+line = "判定：已复现" if verdict == "translated" else "VERDICT: " + verdict
+answer(os.environ["EVIDENCE"] + "\\n" + line + "\\n")
 """
 
 
@@ -296,6 +321,55 @@ class TestIssueProposal(ConfirmCase):
         error = C._issue_proposal_error(cfg, finding, "MASKED")
         self.assertIn("dependency boundaries must be single lines", str(error))
 
+    def test_translated_verdict_corrected_once_in_the_same_session_without_replacing_evidence(self) -> None:
+        with self.env(turn01_A_VERDICT="translated", ISSUE_WRITE="0"):
+            self.assertEqual(C.run_parallel_confirmation(self.issue_cfg()), 0)
+            self.assertEqual(C.run_parallel_confirmation(self.issue_cfg()), 0)  # cached
+        self.assertEqual(self.calls(), ["turn01_A", "turn01_A-verdict"])
+        session, cwd = (self.root / "turn01_A-verdict.sessions").read_text().split()
+        self.assertEqual(session, "session-MC-1-turn01_A")
+        self.assertEqual(cwd, (self.root / "turn01_A.cwd").read_text())
+        self.assertIn("判定：已复现", (self.fdir / "turn01_A.log").read_text())
+        self.assertIn(EVIDENCE, (self.work / ".confirmed-bugs.md").read_text())
+        self.assert_judged_evidence()
+
+    def test_invalid_verdict_correction_stays_incomplete(self) -> None:
+        with self.env(turn01_A_VERDICT="invalid", FIX_LINE="VERDICT: MASKED\nVERDICT: REPRODUCED"):
+            self.assertEqual(C.run_parallel_confirmation(self.issue_cfg()), 1)
+        self.assertEqual(self.calls(), ["turn01_A", "turn01_A-verdict"])
+        self.assertFalse((self.fdir / "verdict.json").exists())
+        self.assertIn("| 1 | MC-1 | INCOMPLETE |", (self.work / ".confirmed-bugs.md").read_text())
+
+    def test_corrected_verdict_still_requires_the_original_reproduction(self) -> None:
+        with self.env(turn01_A_VERDICT="translated", SKIP_REPRO="1"):
+            self.assertEqual(C.run_parallel_confirmation(self.issue_cfg()), 1)
+        self.assertEqual(self.calls(), ["turn01_A", "turn01_A-verdict"])
+        self.assertIn("requires a non-empty repro", (self.fdir / "error.txt").read_text())
+        self.assertFalse((self.fdir / "verdict.json").exists())
+
+    def test_missing_session_or_substantive_evidence_does_not_start_a_correction(self) -> None:
+        with self.env(turn01_A_VERDICT="invalid", EVIDENCE=""):
+            self.assertEqual(C.run_parallel_confirmation(self.issue_cfg()), 1)
+        self.assertEqual(self.calls(), ["turn01_A"])
+        cfg = self.cfg(self.ws, "T")
+        with mock.patch.object(C, "run_agent_blocking", return_value=(0, EVIDENCE)) as invoke:
+            (self.fdir / "turn01_A.resume.json").unlink()
+            self.assertEqual(C.run_parallel_confirmation(cfg), 1)
+        self.assertEqual(invoke.call_count, 1)
+
+    def test_rate_limit_retries_only_the_challenger_verdict_correction(self) -> None:
+        cfg = self.issue_cfg(debate=True)
+        with self.env(turn02_B_VERDICT="translated", ISSUE_FIX="fail-once", ISSUE_WRITE="0"):
+            self.assertEqual(C.run_parallel_confirmation(cfg, retain_rate_limited_state=True), 75)
+            self.assertEqual(C.run_parallel_confirmation(cfg), 0)
+        self.assertEqual(self.calls(), ["turn01_A", "turn02_B", "turn02_B-verdict", "turn02_B-verdict"])
+        self.assert_judged_evidence()
+
+    def test_manual_attach_continues_a_verdict_correction_without_repeating_the_investigation(self) -> None:
+        self._attach(C.run_parallel_confirmation, turn01_A_VERDICT="translated", ISSUE_FIX="fail-once", ISSUE_WRITE="0")
+        self.assertEqual(self.calls(), ["turn01_A", "turn01_A-verdict", "turn01_A-verdict"])
+        self.assert_judged_evidence()
+
     def test_invalid_title_is_corrected_in_the_worker_session_and_registered(self) -> None:
         with self.env():
             self.assertEqual(C.run_parallel_confirmation(self.issue_cfg()), 0)
@@ -312,13 +386,13 @@ class TestIssueProposal(ConfirmCase):
         self.assertIn("at most 160 characters", worker_prompt)
         self.assertIn("single exact line", worker_prompt)
         self.assertIn(
-            f"in a configured run, run `specula findings --work {self.work.absolute()} validate", worker_prompt
+            f"in a configured run, run `specular findings --work {self.work.absolute()} validate", worker_prompt
         )
         # The metadata turn cannot change the evidence the verdict was judged on.
         self.assert_judged_evidence()
         self.assertFalse((self.fdir / "issue.invalid.json").exists())
         self.assertFalse((self.fdir / "error.txt").exists())
-        report = (self.work / "confirmed-bugs.md").read_text()
+        report = (self.work / ".confirmed-bugs.md").read_text()
         self.assertIn("| 1 | MC-1 | REPRODUCED | yes |", report)
         self.assertNotIn("**Persistence**", report)
         with self.env():
@@ -338,7 +412,7 @@ class TestIssueProposal(ConfirmCase):
         self.assertRegex(errors, r"=== Warning at \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC ===")
         self.assertIn("issue title must be at most 160 characters", errors)
         self.assertIn("VERDICT REPRODUCED is kept", errors)
-        report = (self.work / "confirmed-bugs.md").read_text()
+        report = (self.work / ".confirmed-bugs.md").read_text()
         self.assertIn("| 1 | MC-1 | REPRODUCED | yes |", report)
         self.assertIn("**Persistence**: Not automatically reusable", report)
         saved = json.loads((self.fdir / "verdict.json").read_text())
@@ -349,7 +423,7 @@ class TestIssueProposal(ConfirmCase):
             self.assertEqual(C.run_parallel_confirmation(self.issue_cfg()), 0)
         self.assertEqual(self.calls(), ["turn01_A", "turn01_A-issue"])
         self.assertEqual((self.fdir / "error.txt").read_text(), errors)
-        self.assertIn("**Persistence**", (self.work / "confirmed-bugs.md").read_text())
+        self.assertIn("**Persistence**", (self.work / ".confirmed-bugs.md").read_text())
         record = self.finalize()
         self.assertFalse(record["reusable"])
         self.assertEqual(record["status"], "REPRODUCED")
@@ -360,7 +434,7 @@ class TestIssueProposal(ConfirmCase):
         self.assertEqual(self.calls(), ["turn01_A"])
         self.assertFalse((self.fdir / "issue.invalid.json").exists())
         self.assertFalse((self.fdir / "error.txt").exists())
-        self.assertNotIn("**Persistence**", (self.work / "confirmed-bugs.md").read_text())
+        self.assertNotIn("**Persistence**", (self.work / ".confirmed-bugs.md").read_text())
         record = self.finalize()
         self.assertFalse(record["reusable"])
         self.assertIn("lacks a dependency record", record["cause"])
@@ -392,14 +466,14 @@ class TestIssueProposal(ConfirmCase):
             self.assertEqual(C.run_parallel_confirmation(self.issue_cfg()), 0)
         self.assertTrue((self.fdir / "issue.invalid.json").is_file())
         self.assertIn("**Persistence**", json.loads((self.fdir / "verdict.json").read_text())["body"])
-        self.assertIn("**Persistence**", (self.work / "confirmed-bugs.md").read_text())
+        self.assertIn("**Persistence**", (self.work / ".confirmed-bugs.md").read_text())
         self.assertFalse(self.finalize()["reusable"])
 
     def test_rate_limited_correction_resumes_the_same_correction_turn(self) -> None:
         cfg = self.issue_cfg()
         with self.env(ISSUE_FIX="fail-once"):
             self.assertEqual(C.run_parallel_confirmation(cfg, retain_rate_limited_state=True), 75)
-            self.assertNotIn("| MC-1 | REPRODUCED", (self.work / "confirmed-bugs.md").read_text())
+            self.assertNotIn("| MC-1 | REPRODUCED", (self.work / ".confirmed-bugs.md").read_text())
             repro = self.work / "repro" / "test_bugMC-1_case.sh"
             self.assertEqual(sorted(path.name for path in repro.parent.iterdir()), [repro.name])
             self.assertIn("fixture reproduction", repro.read_text())
@@ -437,6 +511,38 @@ class TestIssueProposal(ConfirmCase):
                 self.assertEqual({line.split()[0] for line in sessions}, {"session-MC-1-turn01_A"})
                 self.assertTrue(json.loads((self.fdir / "issue.json").read_text())["title"] == "Fixture defect")
 
+    def test_correction_turn_and_its_replays_pin_the_rules_once(self) -> None:
+        for rc, retries, setting in (
+            (74, "transient_resumes", None),
+            (76, "policy_retries", None),
+            (74, "transient_resumes", "off"),
+        ):
+            with self.subTest(rc=rc, rules=setting):
+                shutil.rmtree(self.fdir, ignore_errors=True)
+                for path in self.root.glob("turn01_A*"):
+                    path.unlink()
+                (self.root / "calls").unlink(missing_ok=True)
+                with (
+                    self.env(ISSUE_FIX="fail-once", ISSUE_FAIL_RC=str(rc)),
+                    mock.patch.dict(os.environ),
+                    mock.patch.object(PhaseLib, "_transient_resume_delay", return_value=0),
+                ):
+                    os.environ.pop(rules.RULES_ENV, None)
+                    if setting is not None:
+                        os.environ[rules.RULES_ENV] = setting
+                    block = rules.rules_block()
+                    self.assertEqual(C.run_parallel_confirmation(self.issue_cfg(**{retries: 1})), 0)
+                self.assertEqual(self.calls(), ["turn01_A", "turn01_A-issue", "turn01_A-issue"])
+                prompts = (self.root / "turn01_A-issue.prompts").read_text().split("\n<end>\n")[:2]
+                systems = (self.root / "turn01_A-issue.system").read_text().split("\n<end>\n")[:2]
+                prefix = block + rules.RULES_SEPARATOR if block else ""
+                for prompt in prompts:
+                    self.assertTrue(prompt.startswith(prefix + "# Fix the persistent issue proposal for MC-1"))
+                    self.assertEqual(prompt.count(rules.RULES_TITLE), 1 if block else 0)
+                    # A metadata-only continuation of the worker session gets no notes section.
+                    self.assertNotIn("Working Notes", prompt)
+                self.assertEqual(systems, [block or "<none>"] * 2)
+
     def test_rate_limited_correction_restores_a_deleted_repro_directory(self) -> None:
         cfg = self.issue_cfg()
         with self.env(ISSUE_FIX="fail-once", ISSUE_EVIDENCE="delete-dir"):
@@ -445,6 +551,20 @@ class TestIssueProposal(ConfirmCase):
             self.assertEqual(C.run_parallel_confirmation(cfg), 0)
         self.assertEqual(self.calls(), ["turn01_A", "turn01_A-issue", "turn01_A-issue"])
         self.assert_judged_evidence()
+
+    def test_judged_evidence_in_the_finding_directory_is_restored_in_place(self) -> None:
+        cfg = self.cfg(self.ws, "T")
+        finding = self.finding(self.ws, "T")
+        repro = finding.fdir / "repro" / "test_bugMC-1_case.sh"
+        repro.parent.mkdir(parents=True)
+        repro.write_text("judged\n")
+        digests = C._snapshot_issue_evidence(cfg, finding)
+        repro.write_text("changed by the metadata turn\n")
+        (repro.parent / "test_bugMC-1_extra.sh").write_text("new evidence\n")
+        C._restore_issue_evidence(cfg, finding, digests)
+        self.assertEqual(sorted(path.name for path in repro.parent.iterdir()), [repro.name])
+        self.assertEqual(repro.read_text(), "judged\n")
+        self.assertFalse((self.work / "repro" / repro.name).exists())
 
     def test_fresh_start_removes_stale_evidence_snapshots(self) -> None:
         self.fdir.mkdir(parents=True)
@@ -466,7 +586,7 @@ class TestIssueProposal(ConfirmCase):
         with self.env(ISSUE_SNAPSHOT="delete"):
             self.assertEqual(C.run_parallel_confirmation(self.issue_cfg()), 1)
         self.assertFalse((self.fdir / "verdict.json").exists())
-        report = (self.work / "confirmed-bugs.md").read_text()
+        report = (self.work / ".confirmed-bugs.md").read_text()
         self.assertIn("| 1 | MC-1 | INCOMPLETE |", report)
         self.assertIn("changed after the verdict", report)
         self.assertIn("rerun with --fresh-context", (self.fdir / "error.txt").read_text())
@@ -496,6 +616,7 @@ class TestIssueProposal(ConfirmCase):
             os.environ.pop(resumelib.FRESH_ENV, None)
             self.assertNotEqual(first(self.issue_cfg()), 0)
             os.environ[resumelib.INVOCATION_ENV] = "invocation-2"
+            _start_new_process(self)
             os.environ[resumelib.MANUAL_ENV] = "1"
             resumed = self.issue_cfg(resume_prompt_extra=guidance)
             self.assertEqual(C.run_parallel_confirmation(resumed), 0)
@@ -612,7 +733,7 @@ class TestHistoricalConfirmationFiles(ConfirmCase):
         self.assertTrue(labelled.endswith(original))
         self.assertIn(b"[confirmed-bugs.md](../../confirmed-bugs.md)", labelled)
         cache = (self.fdir / "verdict.json").read_bytes()
-        report = (self.work_dir / "confirmed-bugs.md").read_bytes()
+        report = (self.work_dir / ".confirmed-bugs.md").read_bytes()
         self.assertIn(b"| 1 | MC-1 | REPRODUCED |", report)
 
         verdict.write_bytes(original)
@@ -621,7 +742,7 @@ class TestHistoricalConfirmationFiles(ConfirmCase):
                 self.assertEqual(C.run_parallel_confirmation(self.cfg(self.ws, "T")), 0)
                 self.assertEqual(verdict.read_bytes(), labelled)
                 self.assertEqual((self.fdir / "verdict.json").read_bytes(), cache)
-                self.assertEqual((self.work_dir / "confirmed-bugs.md").read_bytes(), report)
+                self.assertEqual((self.work_dir / ".confirmed-bugs.md").read_bytes(), report)
 
     def test_missing_verdict_markdown_is_not_created(self) -> None:
         with mock.patch.object(C, "run_agent_blocking", _fake_turn(_response("FALSE POSITIVE"))):
@@ -683,7 +804,7 @@ class TestHistoricalConfirmationFiles(ConfirmCase):
         self.assertEqual((self.fdir / "verdict.json").read_bytes(), cache)
         self.assertTrue(verdict.read_bytes().startswith(b"> Historical record."))
         self.assertTrue(verdict.read_bytes().endswith(original))
-        self.assertIn("| 1 | MC-1 | INCOMPLETE |", (self.work_dir / "confirmed-bugs.md").read_text())
+        self.assertIn("| 1 | MC-1 | INCOMPLETE |", (self.work_dir / ".confirmed-bugs.md").read_text())
 
 
 class TestConfirmConfigCompatibility(ConfirmCase):
@@ -695,7 +816,7 @@ class TestConfirmConfigCompatibility(ConfirmCase):
         self.assertEqual(cfg.prompt_extra, "EXTRA")
         self.assertIsNone(cfg.model)
         self.assertIsNone(cfg.effort)
-        self.assertEqual(cfg.policy_retries, 20)
+        self.assertEqual(cfg.policy_retries, 40)
 
     def test_turn_threads_explicit_empty_tuning(self) -> None:
         ws = Workspace(["T"])
@@ -717,6 +838,51 @@ class TestConfirmConfigCompatibility(ConfirmCase):
         self.assertEqual(run.call_args.kwargs["policy_retries"], 100)
         self.assertEqual(run.call_args.kwargs["gate_work_dir"], finding.fdir)
         self.assertEqual(run.call_args.kwargs["cwd"], "/repo-worktree")
+        self.assertIsNone(run.call_args.kwargs["codex_profile"])
+
+    def test_claude_work_log_stays_out_of_confirmed_bugs(self) -> None:
+        ws = self.seed("T", [{"id": "MC-1", "source": "model-checking", "title": "t", "summary": "s"}])
+        report = _response("MASKED", "### Impact\nA lease is granted twice.")
+        note = "Let me look at the lease code first."
+
+        def assistant(block: dict[str, Any]) -> dict[str, Any]:
+            return {"type": "assistant", "session_id": "s", "message": {"content": [block]}}
+
+        records = [
+            {"type": "system", "subtype": "init", "session_id": "s"},
+            assistant({"type": "text", "text": note}),
+            assistant({"type": "tool_use", "name": "Bash", "input": {"command": "grep -rn lease src"}}),
+            assistant({"type": "text", "text": report}),
+            {"type": "result", "subtype": "success", "is_error": False, "session_id": "s", "result": report},
+        ]
+        root = Path(self.tmp)
+        (root / "stream.jsonl").write_text("".join(json.dumps(record) + "\n" for record in records))
+        fake_bin = root / "bin"
+        fake_bin.mkdir()
+        (fake_bin / "claude").write_text(f"#!/bin/sh\ncat > /dev/null\ncat '{root}/stream.jsonl'\n")
+        (fake_bin / "claude").chmod(0o755)
+        env = {"PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}", "HOME": str(root)}
+        with mock.patch.dict(os.environ, env):
+            for key in ("SPECULAR_SANDBOX", "CLAUDE_CONFIG_DIR", "CLAUDE_ALIAS"):
+                os.environ.pop(key, None)
+            rc = C.run_parallel_confirmation(self.cfg(ws, "T", adapter=CLAUDE_CODE_ADAPTER))
+        self.assertEqual(rc, 0)
+        published = (ws.work_dir("T") / ".confirmed-bugs.md").read_text()
+        self.assertIn("A lease is granted twice.", published)
+        self.assertNotIn(note, published)
+        self.assertNotIn("grep -rn lease", published)
+        log = (ws.work_dir("T") / "confirmation" / "MC-1" / "turn01_A.log").read_text()
+        self.assertIn(note, log)
+        self.assertIn("grep -rn lease", log)
+
+    def test_turn_threads_codex_profile(self) -> None:
+        ws = Workspace(["T"])
+        cfg = C.ConfirmConfig("T", ws, Path("/x/codex.sh"), worktree=False, model="glm-5.3", codex_profile="glm")
+        finding = C.Finding({"id": "MC-1"}, ws.work_dir("T") / "confirmation" / "MC-1")
+        with mock.patch.object(C, "run_agent_blocking", return_value=(0, "VERDICT: FALSE POSITIVE")) as run:
+            C.run_turn(cfg, finding, "A", 1, "prompt", cwd="/repo-worktree")
+        self.assertEqual(run.call_args.kwargs["model"], "glm-5.3")
+        self.assertEqual(run.call_args.kwargs["codex_profile"], "glm")
 
     def test_repair_flags_require_parallel_mode_round_and_durable_token(self) -> None:
         phase = PhaseLib.BugConfirmationPhase()
@@ -737,6 +903,11 @@ class TestConfirmConfigCompatibility(ConfirmCase):
             "--repair-round requires --repair-token",
             str(phase.validate_options({"repair_round": "2"})),
         )
+        self.assertIsNone(phase.validate_options({**valid, "reconfirm_all": True}))
+        self.assertIn(
+            "--reconfirm-all requires --repair-round",
+            str(phase.validate_options({"reconfirm_all": True})),
+        )
 
     def test_phase_prompts_route_repair_results_without_reconfirming_everything(self) -> None:
         repair_ws = Workspace(["T"], opts={"repair": True})
@@ -754,7 +925,7 @@ class TestConfirmConfigCompatibility(ConfirmCase):
     def test_finding_turn_starts_in_clean_dispatcher_cwd_not_untrusted_repo(self) -> None:
         ws = Workspace(["T"])
         repo = Path(self.tmp) / "repo"
-        for relative in (".specula/sandbox.json", ".codex/hooks.json", ".claude/settings.json"):
+        for relative in (".specular/sandbox.json", ".codex/hooks.json", ".claude/settings.json"):
             path = repo / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("{}\n")
@@ -791,7 +962,7 @@ class TestConfirmConfigCompatibility(ConfirmCase):
         old_cwd = Path.cwd()
         os.chdir(base)
         self.addCleanup(os.chdir, old_cwd)
-        os.environ["SPECULA_RUN_DIR"] = "runs/demo"
+        os.environ["SPECULAR_RUN_DIR"] = "runs/demo"
         ws = Workspace(["T"])
         spec = ws.work_dir("T") / "spec"
         spec.mkdir(parents=True)
@@ -802,7 +973,7 @@ class TestConfirmConfigCompatibility(ConfirmCase):
         repo, _cleanup = C.setup_repo(cfg, finding)
         prompt = C.prompt_reproduce(cfg, finding, repo)
 
-        expected_work = (base / "runs" / "demo" / "T" / ".specula-output").absolute()
+        expected_work = (base / "runs" / "demo" / "T" / ".specular-output").absolute()
         self.assertEqual(finding.fdir, expected_work / "confirmation" / "MC-1")
         self.assertIn(f"Source repo (build/run here): {base / 'repo'}", prompt)
         self.assertIn(f"Spec dir (counterexamples, bug-report): {expected_work / 'spec'}", prompt)
@@ -883,7 +1054,163 @@ class TestValidateCandidates(ConfirmCase):
         self.assertTrue(any("source not in" in e for e in errs))
 
 
+class TestDefectLedger(ConfirmCase):
+    LEDGER = {"defects": [{"id": "D-1", "location": ["a.c:1"]}, {"id": "D-2", "location": ["b.c:2"]}]}
+
+    def _setup(self) -> tuple[Workspace, Path, Path]:
+        ws = Workspace(["T"])
+        wd = ws.work_dir("T")
+        spec = wd / "spec"
+        spec.mkdir(parents=True)
+        (wd / "defect-ledger.json").write_text(json.dumps(self.LEDGER))
+        return ws, wd, spec
+
+    @staticmethod
+    def _cands(*ids: str, dispositions: list[dict[str, Any]] | None = None) -> str:
+        findings = [{"id": f"CR-{i}", "source": "code-review", "ledger_ids": [i]} for i in ids]
+        return json.dumps(
+            {"generated_by": "consolidate", "findings": findings, "ledger_dispositions": dispositions or []}
+        )
+
+    def _run(self, ws: Workspace, spec: Path, outputs: list[str]) -> list[str]:
+        prompts: list[str] = []
+
+        def run(_adapter: Path, prompt: str, *_args: object, **_kw: object) -> tuple[int, str]:
+            prompts.append(prompt)
+            target = "candidates.json" if len(prompts) == 1 else ".candidates-ledger-fix.json"
+            (spec / target).write_text(outputs[min(len(prompts), len(outputs)) - 1])
+            return (0, "")
+
+        with mock.patch.object(C, "run_agent_blocking", run):
+            C.consolidate(self.cfg(ws, "T"))
+        return prompts
+
+    def test_prompt_points_at_the_ledger_and_complete_list_needs_no_round(self) -> None:
+        ws, wd, spec = self._setup()
+        prompts = self._run(ws, spec, [self._cands("D-1", "D-2")])
+        self.assertEqual(len(prompts), 1)
+        self.assertIn(str(wd / "defect-ledger.json"), prompts[0])
+        self.assertIn("CR-<row id>", prompts[0])
+        report = json.loads((spec / "ledger-coverage.json").read_text())
+        self.assertEqual(report, {"ledger_rows": 2, "missing": [], "completion_rounds": 0})
+
+    def test_missing_row_goes_back_to_the_agent(self) -> None:
+        ws, _wd, spec = self._setup()
+        prompts = self._run(ws, spec, [self._cands("D-1"), self._cands("D-1", "D-2")])
+        self.assertEqual(len(prompts), 2)
+        self.assertIn("D-2", prompts[1])
+        self.assertNotIn("D-1,", prompts[1])
+        final = json.loads((spec / "candidates.json").read_text())
+        self.assertEqual([f["id"] for f in final["findings"]], ["CR-D-1", "CR-D-2"])
+        self.assertEqual(json.loads((spec / "ledger-coverage.json").read_text())["missing"], [])
+
+    def test_disposition_with_reason_covers_the_row(self) -> None:
+        ws, _wd, spec = self._setup()
+        dup = {"id": "D-2", "disposition": "removed", "into": None, "reason": "duplicate of D-1"}
+        self.assertEqual(len(self._run(ws, spec, [self._cands("D-1", dispositions=[dup])])), 1)
+
+    def test_disposition_without_reason_does_not_cover_the_row(self) -> None:
+        ws, _wd, spec = self._setup()
+        silent = {"id": "D-2", "disposition": "removed", "into": None, "reason": ""}
+        self.assertEqual(len(self._run(ws, spec, [self._cands("D-1", dispositions=[silent])] * 3)), 3)
+
+    def test_still_missing_after_two_rounds_warns_and_proceeds(self) -> None:
+        ws, _wd, spec = self._setup()
+        prompts = self._run(ws, spec, [self._cands("D-1")] * 3)
+        self.assertEqual(len(prompts), 3)
+        report = json.loads((spec / "ledger-coverage.json").read_text())
+        self.assertEqual(report, {"ledger_rows": 2, "missing": ["D-2"], "completion_rounds": 2})
+        self.assertTrue((spec / "candidates.json").is_file())
+        self.assertTrue((spec / C._CANDIDATE_CACHE).is_file())
+
+    def test_row_listed_only_by_a_scenario_candidate_goes_back_to_the_agent(self) -> None:
+        ws, _wd, spec = self._setup()
+        scenario = {"id": "CR-1", "source": "code-review", "ledger_ids": ["D-1", "D-2"]}
+        first = json.loads(self._cands("D-1"))
+        first["findings"].append(scenario)
+        fixed = json.loads(self._cands("D-1", "D-2"))
+        fixed["findings"].append(scenario)
+        prompts = self._run(ws, spec, [json.dumps(first), json.dumps(fixed)])
+        self.assertEqual(len(prompts), 2)
+        self.assertIn("D-2", prompts[1])
+        final = json.loads((spec / "candidates.json").read_text())
+        self.assertEqual([f["id"] for f in final["findings"]], ["CR-D-1", "CR-D-2", "CR-1"])
+
+    def test_row_absorbed_into_a_model_checking_candidate_is_covered(self) -> None:
+        ws, _wd, spec = self._setup()
+        doc = json.loads(self._cands("D-1"))
+        doc["findings"].insert(0, {"id": "MC-1", "source": "model-checking", "ledger_ids": ["D-2"]})
+        self.assertEqual(len(self._run(ws, spec, [json.dumps(doc)])), 1)
+        self.assertEqual(json.loads((spec / "ledger-coverage.json").read_text())["missing"], [])
+
+    def test_completion_round_that_drops_a_candidate_is_rejected(self) -> None:
+        ws, _wd, spec = self._setup()
+        first = json.loads(self._cands("D-1"))
+        first["findings"].insert(0, {"id": "MC-1", "source": "model-checking", "ledger_ids": []})
+        with mock.patch.object(C, "_log") as log:
+            prompts = self._run(ws, spec, [json.dumps(first), self._cands("D-1", "D-2")])
+        self.assertEqual(len(prompts), 3)
+        self.assertEqual(json.loads((spec / "candidates.json").read_text()), first)
+        self.assertFalse((spec / ".candidates-ledger-fix.json").exists())
+        self.assertIn("dropped existing candidate(s) MC-1", str(log.call_args_list))
+        report = json.loads((spec / "ledger-coverage.json").read_text())
+        self.assertEqual(report, {"ledger_rows": 2, "missing": ["D-2"], "completion_rounds": 2})
+
+    def test_no_ledger_file_skips_the_check(self) -> None:
+        ws = Workspace(["T"])
+        spec = ws.work_dir("T") / "spec"
+        spec.mkdir(parents=True)
+        prompts = self._run(ws, spec, ['{"generated_by":"consolidate","findings":[]}'])
+        self.assertEqual(len(prompts), 1)
+        self.assertIn("none written", prompts[0])
+        self.assertFalse((spec / "ledger-coverage.json").exists())
+
+
 class TestDriver(ConfirmCase):
+    def test_blocked_consolidation_preserves_prior_output(self) -> None:
+        root = Path(self.tmp)
+        ws = self.seed("T", [])
+        out = ws.work_dir("T") / "spec/candidates.json"
+        before = out.read_bytes()
+        cfg = self.cfg(ws, "T", adapter=root / "codex.sh")
+        resumelib.initialize_run(root)
+        os.environ[resumelib.INVOCATION_ENV] = "first"
+        with (
+            mock.patch("specular.phaselib.materialize_skill_refs", side_effect=ValueError("disabled")),
+            self.assertRaises(C.ConsolidateFailed),
+        ):
+            C._run_consolidate_agent(cfg, "test", out, ("confirm", "T", "consolidate"))
+        self.assertEqual(out.read_bytes(), before)
+        self.assertFalse(resumelib.active_entries(root))
+        self.assertEqual(resumelib.blocked_launches(root)[0]["phase"], "bug_confirmation")
+
+    def test_blocked_confirmation_can_retry_without_a_provider_session(self) -> None:
+        root = Path(self.tmp)
+        ws = self.seed(
+            "T", [{"id": f"MC-{n}", "source": "model-checking", "title": "t", "summary": "s"} for n in (1, 2)]
+        )
+        adapter = root / "codex.sh"
+        adapter.write_text(
+            '#!/bin/sh\nfor arg do case "$arg" in --log=*) log=${arg#*=};; esac; done\n'
+            'echo "$ADAPTER_SUCCESS_TEXT" > "${log%.log}.last-message.txt"\n'
+            'echo "$ADAPTER_SUCCESS_TEXT" > "$log"\n'
+        )
+        adapter.chmod(0o755)
+        resumelib.initialize_run(root)
+        os.environ.update(CODEX_HOME=str(root), ADAPTER_SUCCESS_TEXT=_response("FALSE POSITIVE"))
+        os.environ[resumelib.INVOCATION_ENV] = "first"
+        config = root / "config.toml"
+        config.write_text('[[skills.config]]\nname="bug-confirmation"\nenabled=false\n')
+        with mock.patch("specular.skill_refs.codex_plugin_status", return_value="absent"):
+            self.assertEqual(C.run_parallel_confirmation(self.cfg(ws, "T", adapter=adapter, max_parallel=2)), 1)
+            self.assertFalse(resumelib.active_entries(root))
+            self.assertEqual(len(resumelib.blocked_launches(root)), 2)
+            config.unlink()
+            os.environ[resumelib.INVOCATION_ENV] = "second"
+            os.environ[resumelib.MANUAL_ENV] = "1"
+            self.assertEqual(C.run_parallel_confirmation(self.cfg(ws, "T", adapter=adapter)), 0)
+            self.assertFalse(resumelib.blocked_launches(root))
+
     def test_dry_run_no_candidates_returns_zero(self) -> None:
         ws = Workspace(["T"])  # no candidates.json seeded
         rc = C.run_parallel_confirmation(self.cfg(ws, "T", dry_run=True))
@@ -979,7 +1306,7 @@ class TestDriver(ConfirmCase):
 
         self.assertEqual(rc, 75)
         self.assertEqual(calls, ["MC-1"])
-        report = (ws.work_dir("T") / "confirmed-bugs.md").read_text()
+        report = (ws.work_dir("T") / ".confirmed-bugs.md").read_text()
         self.assertIn("| 2 | MC-2 | INCOMPLETE |", report)
         self.assertIn("not started because another finding was rate-limited", report)
         self.assertIn("| 3 | MC-3 | NEEDS MORE INFO |", report)
@@ -1025,18 +1352,62 @@ class TestDriver(ConfirmCase):
 
         with (
             mock.patch.object(C, "run_finding_safe", side_effect=worker),
-            mock.patch("specula.confirmlib.wait", side_effect=observe_rate_future_first),
+            mock.patch("specular.confirmlib.wait", side_effect=observe_rate_future_first),
         ):
             rc = C.run_parallel_confirmation(self.cfg(ws, "T", max_parallel=2))
 
         self.assertEqual(rc, 75)
         self.assertEqual(set(calls), {"MC-1", "MC-2"})
-        report = (ws.work_dir("T") / "confirmed-bugs.md").read_text()
+        report = (ws.work_dir("T") / ".confirmed-bugs.md").read_text()
         self.assertIn("| 2 | MC-2 | NEEDS MORE INFO |", report)
         self.assertIn("| 3 | MC-3 | INCOMPLETE |", report)
         self.assertIn("| 4 | MC-4 | INCOMPLETE |", report)
         self.assertFalse((ws.work_dir("T") / "confirmation" / "MC-3" / "verdict.json").exists())
         self.assertFalse((ws.work_dir("T") / "confirmation" / "MC-4" / "verdict.json").exists())
+
+    def test_interrupt_ends_a_workers_policy_tlc_wait_before_the_pool_joins(self) -> None:
+        ws = self.seed("T", [{"id": "MC-1", "source": "model-checking", "title": "t", "summary": "s"}])
+        work = ws.work_dir("T")
+        log = work / "turn.log"
+        job = work / ".tlc-tasks/jobs" / ("a" * 32)
+        job.mkdir(parents=True)
+        (job / "request.json").write_text(json.dumps({"owner": str(log.resolve()), "created_at": time.time()}))
+        lock = tlc_tasks._hold_lock(job / "worker.lock")
+        self.addCleanup(os.close, lock)
+        (job / "worker.json").write_text("{}")
+        # Only the cancellation can end this wait promptly.
+        for module, attr in ((PhaseLib, "POLICY_TLC_WAIT_SECONDS"), (tlc_tasks, "OWNED_WAIT_POLL_SECONDS")):
+            patcher = mock.patch.object(module, attr, 60)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.addCleanup(PhaseLib._POLICY_TLC_WAIT_CANCEL.clear)
+        entered = threading.Event()
+        cancelled: list[BaseException] = []
+
+        def worker(_cfg: C.ConfirmConfig, finding: C.Finding) -> C.Outcome:
+            entered.set()
+            try:
+                PhaseLib._wait_policy_tlc(finding.id, work, log)
+            except BaseException as exc:
+                cancelled.append(exc)
+                raise
+            return C.Outcome(finding, "NEEDS MORE INFO", True, 0, EVIDENCE)
+
+        def interrupt(*_args: Any, **_kwargs: Any) -> Any:
+            entered.wait(5)
+            time.sleep(0.2)
+            raise KeyboardInterrupt
+
+        started = time.monotonic()
+        with (
+            mock.patch.object(C, "run_finding_safe", side_effect=worker),
+            mock.patch("specular.confirmlib.wait", side_effect=interrupt),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            C.run_parallel_confirmation(self.cfg(ws, "T"))
+
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual([type(exc) for exc in cancelled], [PhaseLib.PolicyTlcWaitCancelled])
 
     def test_rate_limit_finding_is_incomplete_delivers(self) -> None:
         # A rate-limited finding no longer withholds the whole target: it becomes an
@@ -1046,7 +1417,7 @@ class TestDriver(ConfirmCase):
         with mock.patch.object(C, "run_agent_blocking", _fake_turn("", rc=75)):
             rc = C.run_parallel_confirmation(self.cfg(ws, "T"))
         self.assertEqual(rc, 75)
-        cb = ws.work_dir("T") / "confirmed-bugs.md"
+        cb = ws.work_dir("T") / ".confirmed-bugs.md"
         self.assertTrue(cb.is_file())  # delivered, not withheld
         self.assertIn("INCOMPLETE", cb.read_text())
         self.assertFalse((ws.work_dir("T") / "confirmation" / "MC-1" / "verdict.json").is_file())  # not cached
@@ -1071,7 +1442,7 @@ class TestDriver(ConfirmCase):
         self.assertEqual(rc, 75)
         text = stale.read_text()
         self.assertNotIn("STALE REPORT", text)  # overwritten, not left stale
-        self.assertIn("INCOMPLETE", text)
+        self.assertIn("INCOMPLETE", stale.with_name(".confirmed-bugs.md").read_text())
 
     def test_rate_limit_retry_preserves_finding_policy_budget(self) -> None:
         ws = self.seed("T", [{"id": "MC-1", "source": "model-checking", "title": "t", "summary": "s"}])
@@ -1189,16 +1560,16 @@ class TestDriver(ConfirmCase):
             "HOME": str(home),
             "FAKE_CLAUDE_DIR": str(root),
             "FAKE_CLAUDE_SESSION": session_id,
-            "SPECULA_PROGRESS": "off",
+            "SPECULAR_PROGRESS": "off",
         }
         cfg = self.cfg(ws, "T", adapter=CLAUDE_CODE_ADAPTER, max_parallel=1)
 
         with mock.patch.dict(os.environ, env, clear=False):
             for key in (
-                "SPECULA_SANDBOX",
-                "SPECULA_ACTIVITY_LOG",
-                "SPECULA_MODEL",
-                "SPECULA_EFFORT",
+                "SPECULAR_SANDBOX",
+                "SPECULAR_ACTIVITY_LOG",
+                "SPECULAR_MODEL",
+                "SPECULAR_EFFORT",
                 "CLAUDE_CONFIG_DIR",
                 "CLAUDE_ALIAS",
                 "CLAUDE_MODEL",
@@ -1214,7 +1585,9 @@ class TestDriver(ConfirmCase):
         self.assertNotIn("--resume", first_argv)
         self.assertEqual(resumed_argv[resumed_argv.index("--resume") + 1], session_id)
         self.assertEqual((root / "stdin-2.md").read_text().strip(), PhaseLib._POLICY_SESSION_RESUME_PROMPT)
-        report = (ws.work_dir("T") / "confirmed-bugs.md").read_text()
+        for argv in (first_argv, resumed_argv):
+            self.assertEqual("--append-system-prompt-file" in argv, bool(rules.rules_block()))
+        report = (ws.work_dir("T") / ".confirmed-bugs.md").read_text()
         self.assertNotIn("INCOMPLETE", report)
         self.assertIn("FALSE POSITIVE", report)
         self.assertEqual(cfg._policy_states, {})
@@ -1236,14 +1609,20 @@ class TestDriver(ConfirmCase):
             'case "$(basename "$prompt")" in\n'
             "  turn01_A.prompt.md)\n"
             '    printf x >> "$CAPTURE/a-count"\n'
+            '    printf exact-a-session > "$resume"\n'
+            '    printf \'Investigating read-only; need writable checkout.\\nWORKTREE: REQUEST\\n\' | tee "$log" > "${log%.log}.last-message.txt"\n'
+            "    ;;\n"
+            "  turn01_A-worktree.prompt.md)\n"
+            '    printf x >> "$CAPTURE/a-wt-count"\n'
+            '    test "$(cat "$resume")" = exact-a-session\n'
             "    repo=$(sed -n 's/^- Source repo (build\\/run here): //p' \"$prompt\" | head -n 1)\n"
             '    printf \'%s\\n\' "$repo" > "$CAPTURE/repo-path"\n'
             '    printf retained > "$repo/lease-marker"\n'
-            '    printf \'%s\\n\' "$ADAPTER_SUCCESS_TEXT" > "$log"\n'
+            '    printf \'%s\\n\' "$ADAPTER_SUCCESS_TEXT" | tee "$log" > "${log%.log}.last-message.txt"\n'
             "    ;;\n"
             "  turn02_B.prompt.md)\n"
             '    printf x >> "$CAPTURE/b-count"\n'
-            '    attempt=$(wc -c < "$CAPTURE/b-count")\n'
+            '    attempt=$(wc -c < "$CAPTURE/b-count" | tr -d " ")\n'
             '    pwd >> "$CAPTURE/b-cwds"\n'
             '    repo=$(cat "$CAPTURE/repo-path")\n'
             '    test -f "$repo/lease-marker"\n'
@@ -1257,7 +1636,7 @@ class TestDriver(ConfirmCase):
             "    test -f cwd-marker\n"
             '    cp "$prompt" "$CAPTURE/b-resume-prompt"\n'
             '    printf passed > "$CAPTURE/resume-check"\n'
-            '    printf \'%s\\n\' "$ADAPTER_SUCCESS_TEXT" > "$log"\n'
+            '    printf \'%s\\n\' "$ADAPTER_SUCCESS_TEXT" | tee "$log" > "${log%.log}.last-message.txt"\n'
             "    ;;\n"
             "  *) exit 97 ;;\n"
             "esac\n"
@@ -1285,7 +1664,10 @@ class TestDriver(ConfirmCase):
             self.assertEqual(C.run_parallel_confirmation(cfg), 0)
 
         self.assertEqual((root / "a-count").read_text(), "x")
+        self.assertEqual((root / "a-wt-count").read_text(), "x")
         self.assertEqual((root / "b-count").read_text(), "xx")
+        self.assertNotEqual(leased_repo.resolve(), repo.resolve())
+        self.assertFalse((repo / "lease-marker").exists())
         self.assertEqual(len(set((root / "b-cwds").read_text().splitlines())), 1)
         self.assertEqual((root / "b-resume-prompt").read_text(), PhaseLib._SESSION_RESUME_PROMPT)
         self.assertEqual((root / "resume-check").read_text(), "passed")
@@ -1311,14 +1693,20 @@ class TestDriver(ConfirmCase):
             'case "$(basename "$prompt")" in\n'
             "  turn01_A.prompt.md)\n"
             '    printf x >> "$CAPTURE/a-count"\n'
+            '    printf exact-a-session > "$resume"\n'
+            '    printf \'Investigating read-only; need writable checkout.\\nWORKTREE: REQUEST\\n\' | tee "$log" > "${log%.log}.last-message.txt"\n'
+            "    ;;\n"
+            "  turn01_A-worktree.prompt.md)\n"
+            '    printf x >> "$CAPTURE/a-wt-count"\n'
+            '    test "$(cat "$resume")" = exact-a-session\n'
             "    repo=$(sed -n 's/^- Source repo (build\\/run here): //p' \"$prompt\" | head -n 1)\n"
             '    printf \'%s\\n\' "$repo" > "$CAPTURE/repo-path"\n'
             '    printf retained > "$repo/lease-marker"\n'
-            '    printf \'%s\\n\' "$ADAPTER_SUCCESS_TEXT" > "$log"\n'
+            '    printf \'%s\\n\' "$ADAPTER_SUCCESS_TEXT" | tee "$log" > "${log%.log}.last-message.txt"\n'
             "    ;;\n"
             "  turn02_B.prompt.md)\n"
             '    printf x >> "$CAPTURE/b-count"\n'
-            '    attempt=$(wc -c < "$CAPTURE/b-count")\n'
+            '    attempt=$(wc -c < "$CAPTURE/b-count" | tr -d " ")\n'
             '    pwd >> "$CAPTURE/b-cwds"\n'
             '    repo=$(cat "$CAPTURE/repo-path")\n'
             '    test -f "$repo/lease-marker"\n'
@@ -1332,7 +1720,7 @@ class TestDriver(ConfirmCase):
             "    test -f cwd-marker\n"
             '    cp "$prompt" "$CAPTURE/b-resume-prompt"\n'
             '    printf passed > "$CAPTURE/resume-check"\n'
-            '    printf \'%s\\n\' "$ADAPTER_SUCCESS_TEXT" > "$log"\n'
+            '    printf \'%s\\n\' "$ADAPTER_SUCCESS_TEXT" | tee "$log" > "${log%.log}.last-message.txt"\n'
             "    ;;\n"
             "  *) exit 97 ;;\n"
             "esac\n"
@@ -1369,6 +1757,7 @@ class TestDriver(ConfirmCase):
             self.assertEqual(cfg._finding_leases, {})
 
             os.environ[resumelib.INVOCATION_ENV] = "invocation-2"
+            _start_new_process(self)
             os.environ[resumelib.MANUAL_ENV] = "1"
             resumed_cfg = C.ConfirmConfig(
                 name="T",
@@ -1383,7 +1772,10 @@ class TestDriver(ConfirmCase):
             self.assertEqual(C.run_parallel_confirmation(resumed_cfg), 0)
 
         self.assertEqual((root / "a-count").read_text(), "x")
+        self.assertEqual((root / "a-wt-count").read_text(), "x")
         self.assertEqual((root / "b-count").read_text(), "xx")
+        self.assertNotEqual(leased_repo.resolve(), repo.resolve())
+        self.assertFalse((repo / "lease-marker").exists())
         self.assertEqual(len(set((root / "b-cwds").read_text().splitlines())), 1)
         self.assertEqual((root / "b-resume-prompt").read_text(), PhaseLib._MANUAL_SESSION_RESUME_PROMPT)
         self.assertEqual((root / "resume-check").read_text(), "passed")
@@ -1411,17 +1803,17 @@ class TestDriver(ConfirmCase):
             "esac; done\n"
             'stem=$(basename "$prompt")\n'
             'printf "%s\\n" "$stem" >> "$CAPTURE/calls"\n'
-            'fdir="$SPECULA_WORK_DIR/confirmation/MC-1"\n'
+            'fdir="$SPECULAR_WORK_DIR/confirmation/MC-1"\n'
             'case "$stem" in\n'
-            '  turn01_A.prompt.md) printf \'%s\\n\' "$REPRODUCED" > "$log" ;;\n'
-            '  turn02_B.prompt.md) printf \'%s\\n\' "$FALSE_POSITIVE" > "$log" ;;\n'
+            '  turn01_A.prompt.md) printf \'%s\\n\' "$REPRODUCED" | tee "$log" > "${log%.log}.last-message.txt" ;;\n'
+            '  turn02_B.prompt.md) printf \'%s\\n\' "$FALSE_POSITIVE" | tee "$log" > "${log%.log}.last-message.txt" ;;\n'
             "  turn03_A.prompt.md)\n"
             '    cp "$VALID_DRAFT" "$fdir/repair-request.body.md"\n'
-            '    printf \'%s\\n\' "$PENDING_REPAIR" > "$log"\n'
+            '    printf \'%s\\n\' "$PENDING_REPAIR" | tee "$log" > "${log%.log}.last-message.txt"\n'
             "    ;;\n"
             "  turn04_B.prompt.md)\n"
             '    printf x >> "$CAPTURE/b-count"\n'
-            '    attempt=$(wc -c < "$CAPTURE/b-count")\n'
+            '    attempt=$(wc -c < "$CAPTURE/b-count" | tr -d " ")\n'
             '    pwd >> "$CAPTURE/b-cwds"\n'
             '    if [ "$attempt" -eq 1 ]; then\n'
             '      printf "damaged by interrupted B\\n" > "$fdir/repair-request.body.md"\n'
@@ -1435,7 +1827,7 @@ class TestDriver(ConfirmCase):
             '    cp "$prompt" "$CAPTURE/b-resume-prompt"\n'
             '    cp "$VALID_DRAFT" "$fdir/repair-request.body.md"\n'
             '    printf passed > "$CAPTURE/resume-check"\n'
-            '    printf \'%s\\n\' "$PENDING_REPAIR" > "$log"\n'
+            '    printf \'%s\\n\' "$PENDING_REPAIR" | tee "$log" > "${log%.log}.last-message.txt"\n'
             "    ;;\n"
             "  *) exit 97 ;;\n"
             "esac\n"
@@ -1499,6 +1891,7 @@ class TestDriver(ConfirmCase):
 
             self.assertEqual(cfg._finding_leases, {})
             os.environ[resumelib.INVOCATION_ENV] = "invocation-2"
+            _start_new_process(self)
             os.environ[resumelib.MANUAL_ENV] = "1"
             resumed_cfg = C.ConfirmConfig(
                 name="T",
@@ -1702,10 +2095,10 @@ class TestDriver(ConfirmCase):
 
         self.assertEqual(len(prompts), 1)
         self.assertEqual(retry_budgets, [100])
-        self.assertIn("installed Specula skill **validation-workflow**", prompts[0])
+        self.assertIn("installed Specular skill **validation-workflow**", prompts[0])
         self.assertIn("Each `Scenario N` is a mechanism hypothesis", prompts[0])
         self.assertIn("`scenario`", prompts[0])
-        self.assertIn("<!-- specula-skill:", prompts[0])
+        self.assertIn("<!-- specular-skill:", prompts[0])
         self.assertIn(":validation-workflow -->", prompts[0])
         self.assertNotIn("$validation-workflow", prompts[0])
         self.assertNotIn("/skills/", prompts[0])
@@ -1762,7 +2155,7 @@ class TestDriver(ConfirmCase):
             "  --resume-state=*) resume=${arg#*=} ;;\n"
             "esac; done\n"
             'printf x >> "$COUNT"\n'
-            'attempt=$(wc -c < "$COUNT")\n'
+            'attempt=$(wc -c < "$COUNT" | tr -d " ")\n'
             '{ pwd -P; printf "%s\\n" "$PWD"; } > "$CAPTURE/cwd-$attempt"\n'
             'printf "%s\\n" "$attempt" >> relative-touch\n'
             'case "$attempt" in\n'
@@ -1772,7 +2165,7 @@ class TestDriver(ConfirmCase):
             "  *) exit 99 ;;\n"
             "esac\n"
             'printf \'{"generated_by":"consolidate","findings":[]}\\n\' > "$CANDIDATES"\n'
-            'printf "continued\\n" > "$log"\n'
+            'printf "continued\\n" | tee "$log" > "${log%.log}.last-message.txt"\n'
         )
         adapter.chmod(0o755)
         cfg = self.cfg(ws, "T", adapter=adapter, policy_retries=1)
@@ -1781,7 +2174,7 @@ class TestDriver(ConfirmCase):
             "CAPTURE": str(root),
             "COUNT": str(root / "consolidate-count"),
             "CANDIDATES": str(spec / "candidates.json"),
-            "SPECULA_SOURCE_SNAPSHOT": "1",
+            "SPECULAR_SOURCE_SNAPSHOT": "1",
             "GIT_DIR": str(original / ".git"),
             "GIT_WORK_TREE": str(original),
         }
@@ -1840,7 +2233,7 @@ class TestDriver(ConfirmCase):
             "  --resume-state=*) resume=${arg#*=} ;;\n"
             "esac; done\n"
             'printf x >> "$CAPTURE/consolidate-count"\n'
-            'attempt=$(wc -c < "$CAPTURE/consolidate-count")\n'
+            'attempt=$(wc -c < "$CAPTURE/consolidate-count" | tr -d " ")\n'
             'cp "$prompt" "$CAPTURE/consolidate-prompt-$attempt"\n'
             'if [ "$attempt" -eq 1 ]; then\n'
             '  printf PARTIAL-CANDIDATES > "$CANDIDATES"\n'
@@ -1851,7 +2244,7 @@ class TestDriver(ConfirmCase):
             'test "$(cat "$CANDIDATES")" = PARTIAL-CANDIDATES\n'
             'test "$(cat "$resume")" = consolidate-session\n'
             'printf \'{"generated_by":"consolidate","findings":[]}\\n\' > "$CANDIDATES"\n'
-            "printf 'continued\\n' > \"$log\"\n"
+            'printf \'continued\\n\' | tee "$log" > "${log%.log}.last-message.txt"\n'
         )
         adapter.chmod(0o755)
         cfg = self.cfg(ws, "T", adapter=adapter)
@@ -1887,7 +2280,7 @@ class TestDriver(ConfirmCase):
             "  --resume-state=*) resume=${arg#*=} ;;\n"
             "esac; done\n"
             'printf x >> "$CAPTURE/consolidate-count"\n'
-            'attempt=$(wc -c < "$CAPTURE/consolidate-count")\n'
+            'attempt=$(wc -c < "$CAPTURE/consolidate-count" | tr -d " ")\n'
             'cp "$prompt" "$CAPTURE/consolidate-prompt-$attempt"\n'
             'if [ "$attempt" -eq 1 ]; then\n'
             '  printf PARTIAL-CANDIDATES > "$CANDIDATES"\n'
@@ -1898,7 +2291,7 @@ class TestDriver(ConfirmCase):
             'test "$(cat "$CANDIDATES")" = PARTIAL-CANDIDATES\n'
             'test "$(cat "$resume")" = consolidate-session\n'
             'printf \'{"generated_by":"consolidate","findings":[]}\\n\' > "$CANDIDATES"\n'
-            'printf "continued\n" > "$log"\n'
+            'printf "continued\n" | tee "$log" > "${log%.log}.last-message.txt"\n'
         )
         adapter.chmod(0o755)
         resumelib.initialize_run(root)
@@ -1916,6 +2309,7 @@ class TestDriver(ConfirmCase):
             self.assertEqual([entry["kind"] for entry in resumelib.active_entries(root)], ["consolidate"])
 
             os.environ[resumelib.INVOCATION_ENV] = "invocation-2"
+            _start_new_process(self)
             os.environ[resumelib.MANUAL_ENV] = "1"
             resumed_cfg = self.cfg(ws, "T", adapter=adapter)
             self.assertEqual(C.run_parallel_confirmation(resumed_cfg), 0)
@@ -1950,10 +2344,336 @@ class TestDriver(ConfirmCase):
 
         with mock.patch.object(C, "run_agent_blocking", agent):
             rc = C.run_parallel_confirmation(self.cfg(ws, "T"))
-        self.assertEqual(rc, 1)  # permanent failure wins over the simultaneous rate limit
-        cb = ws.work_dir("T") / "confirmed-bugs.md"
+        # No caller replay is armed, so nothing would retry the rate-limited
+        # finding: the permanent failure wins and is not reported as 75.
+        self.assertEqual(rc, 1)
+        cb = ws.work_dir("T") / ".confirmed-bugs.md"
         self.assertTrue(cb.is_file())
         self.assertIn("2 incomplete", cb.read_text())  # both marked in the disposition summary
+
+    def _mixed_batch(self) -> tuple[Workspace, C.ConfirmConfig, dict[str, list[int]], list[str]]:
+        """MC-1 fails permanently, MC-2 is rate-limited, MC-3 is never started, MC-4 is cached."""
+        findings = [
+            {"id": fid, "source": "model-checking", "title": fid, "summary": "s"}
+            for fid in ("MC-1", "MC-2", "MC-3", "MC-4")
+        ]
+        ws = self.seed("T", findings)
+        cfg = self.cfg(ws, "T", max_parallel=1)
+        cached = C.load_findings(cfg)[3]
+        C._save_verdict(C.Outcome(cached, "NEEDS MORE INFO", True, 0, EVIDENCE), cfg)
+        plan: dict[str, list[int]] = {"MC-1": [9], "MC-2": [75], "MC-3": []}
+        calls: list[str] = []
+        return ws, cfg, plan, calls
+
+    @staticmethod
+    def _planned_agent(plan: dict[str, list[int]], calls: list[str]) -> Callable[..., tuple[int, str]]:
+        def agent(*args: object, **_kwargs: object) -> tuple[int, str]:
+            fid = Path(str(args[2])).parent.name
+            calls.append(fid)
+            rc = plan[fid].pop(0) if plan[fid] else 0
+            return (rc, _response("FALSE POSITIVE") if rc == 0 else "")
+
+        return agent
+
+    def test_armed_replay_retries_rate_limited_findings_beside_a_permanent_failure(self) -> None:
+        ws, cfg, plan, calls = self._mixed_batch()
+        report = ws.work_dir("T") / ".confirmed-bugs.md"
+        agent = self._planned_agent(plan, calls)
+
+        with mock.patch.object(C, "run_agent_blocking", agent):
+            first_rc = C.run_parallel_confirmation(cfg, retain_rate_limited_state=True)
+        # MC-1's permanent failure does not cancel the wait-and-retry of MC-2/MC-3.
+        self.assertEqual(first_rc, 75)
+        self.assertEqual(calls, ["MC-1", "MC-2"])
+        text = report.read_text()
+        self.assertIn("| 1 | MC-1 | INCOMPLETE |", text)
+        self.assertIn("| 2 | MC-2 | INCOMPLETE |", text)
+        self.assertIn("| 3 | MC-3 | INCOMPLETE |", text)
+        self.assertIn("not started because another finding was rate-limited", text)
+        self.assertIn("| 4 | MC-4 | NEEDS MORE INFO |", text)
+        # Only the rate-limited finding keeps a runtime lease for the replay.
+        self.assertEqual(set(cfg._finding_leases), {"MC-2"})
+
+        # The replay keeps the cached verdict and re-attempts every uncached
+        # finding, including the one that failed permanently.
+        plan["MC-1"].append(9)
+        calls.clear()
+        with mock.patch.object(C, "run_agent_blocking", agent):
+            second_rc = C.run_parallel_confirmation(cfg, retain_rate_limited_state=True)
+        self.assertEqual(calls, ["MC-1", "MC-2", "MC-3"])
+        # No rate-limited finding remains, so the persisting failure is reported.
+        self.assertEqual(second_rc, 1)
+        self.assertEqual(cfg._finding_leases, {})
+        text = report.read_text()
+        self.assertIn("| 1 | MC-1 | INCOMPLETE |", text)
+        self.assertIn("| 2 | MC-2 | FALSE POSITIVE |", text)
+        self.assertIn("| 3 | MC-3 | FALSE POSITIVE |", text)
+        self.assertIn("| 4 | MC-4 | NEEDS MORE INFO |", text)
+
+        # A later run re-attempts only the still-uncached finding.
+        calls.clear()
+        with mock.patch.object(C, "run_agent_blocking", agent):
+            self.assertEqual(C.run_parallel_confirmation(cfg), 0)
+        self.assertEqual(calls, ["MC-1"])
+
+    def test_permanent_failure_wins_when_no_replay_follows(self) -> None:
+        ws, cfg, plan, calls = self._mixed_batch()
+        agent = self._planned_agent(plan, calls)
+
+        with mock.patch.object(C, "run_agent_blocking", agent):
+            self.assertEqual(C.run_parallel_confirmation(cfg, retain_rate_limited_state=True), 75)
+        # The last permitted replay hits the limit again: with no further replay
+        # armed, the permanent failure is reported instead of 75.
+        plan["MC-1"].append(9)
+        plan["MC-2"].append(75)
+        calls.clear()
+        with mock.patch.object(C, "run_agent_blocking", agent):
+            self.assertEqual(C.run_parallel_confirmation(cfg), 1)
+        self.assertEqual(calls, ["MC-1", "MC-2"])
+        self.assertEqual(cfg._finding_leases, {})
+        text = (ws.work_dir("T") / ".confirmed-bugs.md").read_text()
+        for row in ("| 1 | MC-1 | INCOMPLETE |", "| 2 | MC-2 | INCOMPLETE |", "| 3 | MC-3 | INCOMPLETE |"):
+            self.assertIn(row, text)
+        self.assertIn("| 4 | MC-4 | NEEDS MORE INFO |", text)
+        for fid in ("MC-1", "MC-2", "MC-3"):
+            self.assertFalse((ws.work_dir("T") / "confirmation" / fid / "verdict.json").exists())
+
+    def test_armed_replay_with_resume_ledger_retries_the_permanent_failure_fresh(self) -> None:
+        findings = [{"id": fid, "source": "model-checking", "title": fid, "summary": "s"} for fid in ("MC-1", "MC-2")]
+        ws = self.seed("T", findings)
+        root = Path(self.tmp)
+        adapter = root / "mixed-adapter.sh"
+        adapter.write_text(
+            "#!/bin/sh\n"
+            "set -eu\n"
+            "prompt= log= resume=\n"
+            'for arg do case "$arg" in\n'
+            "  --prompt-file=*) prompt=${arg#*=} ;;\n"
+            "  --log=*) log=${arg#*=} ;;\n"
+            "  --resume-state=*) resume=${arg#*=} ;;\n"
+            "esac; done\n"
+            'fid=$(basename "$(dirname "$prompt")")\n'
+            'printf x >> "$CAPTURE/$fid.count"\n'
+            'attempt=$(wc -c < "$CAPTURE/$fid.count" | tr -d " ")\n'
+            'cp "$prompt" "$CAPTURE/$fid-prompt-$attempt"\n'
+            'if [ -f "$resume" ]; then cp "$resume" "$CAPTURE/$fid-resume-$attempt"; fi\n'
+            'if [ "$attempt" -eq 1 ]; then\n'
+            '  printf "session-%s" "$fid" > "$resume"\n'
+            '  printf "failed\\n" > "$log"\n'
+            '  if [ "$fid" = MC-1 ]; then exit 9; fi\n'
+            "  exit 75\n"
+            "fi\n"
+            'printf \'%s\\n\' "$FALSE_POSITIVE" | tee "$log" > "${log%.log}.last-message.txt"\n'
+        )
+        adapter.chmod(0o755)
+        resumelib.initialize_run(root)
+        resumelib.save_configuration(root, {"agent": adapter.stem})
+        cfg = self.cfg(ws, "T", adapter=adapter, max_parallel=1)
+        env = {
+            "CAPTURE": str(root),
+            "FALSE_POSITIVE": _response("FALSE POSITIVE"),
+            resumelib.INVOCATION_ENV: "invocation-1",
+        }
+        with mock.patch.dict(os.environ, env, clear=False):
+            os.environ.pop(resumelib.MANUAL_ENV, None)
+            os.environ.pop(resumelib.FRESH_ENV, None)
+            self.assertEqual(C.run_parallel_confirmation(cfg, retain_rate_limited_state=True), 75)
+            self.assertEqual(
+                sorted(entry["finding_id"] for entry in resumelib.active_entries(root)),
+                ["MC-1", "MC-2"],
+            )
+            self.assertEqual(C.run_parallel_confirmation(cfg, retain_rate_limited_state=True), 0)
+            self.assertEqual(resumelib.active_entries(root), [])
+
+        self.assertEqual((root / "MC-1.count").read_text(), "xx")
+        self.assertEqual((root / "MC-2.count").read_text(), "xx")
+        # The failed finding starts over with its original request; the
+        # rate-limited one continues its exact session.
+        self.assertEqual((root / "MC-1-prompt-2").read_text(), (root / "MC-1-prompt-1").read_text())
+        self.assertFalse((root / "MC-1-resume-2").exists())
+        self.assertEqual((root / "MC-2-prompt-2").read_text(), PhaseLib._SESSION_RESUME_PROMPT)
+        self.assertEqual((root / "MC-2-resume-2").read_text(), "session-MC-2")
+        text = (ws.work_dir("T") / ".confirmed-bugs.md").read_text()
+        self.assertIn("| 1 | MC-1 | FALSE POSITIVE |", text)
+        self.assertIn("| 2 | MC-2 | FALSE POSITIVE |", text)
+
+    def _run_confirmation_phase(
+        self, retries: int, plan: dict[str, list[int]]
+    ) -> tuple[Workspace, int, int, list[str]]:
+        """Drive the real phase retry loop over the real driver.
+
+        Returns the workspace, the phase code, the number of quota waits, and
+        the finding turns started, in order (max_parallel=1).
+        """
+        findings = [{"id": fid, "source": "model-checking", "title": fid, "summary": "s"} for fid in plan]
+        ws = self.seed("T", findings)
+        work = ws.work_dir("T")
+        candidates = (work / "spec" / "candidates.json").read_text()
+        (work / "spec" / "bug-report.md").write_text("# Bug report\n")
+        (work / "modeling-brief.md").write_text("# Brief\n")
+        repo = _git_repo(Path(self.tmp) / "artifact")
+        calls: list[str] = []
+
+        def agent(*args: object, **_kwargs: object) -> tuple[int, str]:
+            fid = Path(str(args[2])).parent.name
+            if fid == "spec":  # step 0 rewrites the same candidates
+                (work / "spec" / "candidates.json").write_text(candidates)
+                return (0, "")
+            calls.append(fid)
+            rc = plan[fid].pop(0) if plan[fid] else 0
+            return (rc, _response("FALSE POSITIVE") if rc == 0 else "")
+
+        waits: list[int] = []
+        env = {"SPECULAR_RATE_LIMIT_REACTIVE": "1", "SPECULAR_RATE_LIMIT_RETRIES": str(retries)}
+        with (
+            mock.patch.dict(os.environ, env, clear=False),
+            mock.patch.object(C, "run_agent_blocking", agent),
+            mock.patch.object(PhaseLib.Phase, "_wait_for_rate_limit", lambda _self: waits.append(1)),
+            mock.patch.object(PhaseLib.Phase, "_acceptance", lambda _self, _ws, _names: None),
+        ):
+            code = PhaseLib.BugConfirmationPhase().run([f"--artifact={repo}", "--max-parallel=1", "T"])
+        return ws, code, len(waits), calls
+
+    def test_phase_replays_rate_limited_findings_beside_a_permanent_failure(self) -> None:
+        # MC-1 fails permanently, MC-2 completes, MC-3 hits the limit, and
+        # MC-4 is never started.
+        plan = {"MC-1": [9, 9], "MC-2": [0], "MC-3": [75], "MC-4": []}
+
+        ws, code, waits, calls = self._run_confirmation_phase(2, plan)
+
+        self.assertEqual(waits, 1)
+        # The replay re-attempts MC-1 and keeps MC-2's verdict from the first pass.
+        self.assertEqual(calls, ["MC-1", "MC-2", "MC-3", "MC-1", "MC-3", "MC-4"])
+        self.assertEqual(code, 1)
+        text = (ws.work_dir("T") / ".confirmed-bugs.md").read_text()
+        self.assertIn("| 1 | MC-1 | INCOMPLETE |", text)
+        for row in ("| 2 | MC-2 | FALSE POSITIVE |", "| 3 | MC-3 | FALSE POSITIVE |", "| 4 | MC-4 | FALSE POSITIVE |"):
+            self.assertIn(row, text)
+
+    def test_phase_reports_permanent_failure_once_rate_limit_retries_are_exhausted(self) -> None:
+        plan = {"MC-1": [9, 9], "MC-2": [75, 75], "MC-3": []}
+
+        ws, code, waits, calls = self._run_confirmation_phase(1, plan)
+
+        self.assertEqual(waits, 1)
+        self.assertEqual(calls, ["MC-1", "MC-2", "MC-1", "MC-2"])
+        self.assertEqual(code, 1)
+        text = (ws.work_dir("T") / ".confirmed-bugs.md").read_text()
+        for row in ("| 1 | MC-1 | INCOMPLETE |", "| 2 | MC-2 | INCOMPLETE |", "| 3 | MC-3 | INCOMPLETE |"):
+            self.assertIn(row, text)
+
+    def test_armed_replay_still_reports_an_exclusively_permanent_failure(self) -> None:
+        findings = [{"id": fid, "source": "model-checking", "title": fid, "summary": "s"} for fid in ("MC-1", "MC-2")]
+        ws = self.seed("T", findings)
+        plan: dict[str, list[int]] = {"MC-1": [9], "MC-2": []}
+        calls: list[str] = []
+        with mock.patch.object(C, "run_agent_blocking", self._planned_agent(plan, calls)):
+            rc = C.run_parallel_confirmation(self.cfg(ws, "T"), retain_rate_limited_state=True)
+        self.assertEqual(rc, 1)
+        self.assertEqual(sorted(calls), ["MC-1", "MC-2"])
+
+    def _interrupted_batch(self) -> tuple[Workspace, Path, Callable[[str], int]]:
+        """Leave MC-1..MC-3 with interrupted conversations and MC-4 unstarted.
+
+        The returned callable runs the next invocation of the same run; each
+        finding's adapter exit codes come from ``plan-<id>``, one per attempt.
+        """
+        fids = ("MC-1", "MC-2", "MC-3", "MC-4")
+        ws = self.seed("T", [{"id": fid, "source": "model-checking", "title": fid, "summary": "s"} for fid in fids])
+        root = Path(self.tmp)
+        adapter = root / "planned-adapter.sh"
+        adapter.write_text(
+            "#!/bin/sh\n"
+            "set -eu\n"
+            "prompt= log= resume=\n"
+            'for arg do case "$arg" in\n'
+            "  --prompt-file=*) prompt=${arg#*=} ;;\n"
+            "  --log=*) log=${arg#*=} ;;\n"
+            "  --resume-state=*) resume=${arg#*=} ;;\n"
+            "esac; done\n"
+            'fid=$(basename "$(dirname "$prompt")")\n'
+            'printf \'%s\\n\' "$fid" >> "$CAPTURE/calls"\n'
+            'printf x >> "$CAPTURE/$fid.count"\n'
+            'attempt=$(wc -c < "$CAPTURE/$fid.count" | tr -d " ")\n'
+            'code=$(sed -n "${attempt}p" "$CAPTURE/plan-$fid")\n'
+            'if [ "${code:-0}" -ne 0 ]; then\n'
+            '  if [ -n "$resume" ]; then printf "session-%s" "$fid" > "$resume"; fi\n'
+            '  printf "failed\\n" > "$log"\n'
+            '  exit "$code"\n'
+            "fi\n"
+            'printf \'%s\\n\' "$FALSE_POSITIVE" | tee "$log" > "${log%.log}.last-message.txt"\n'
+        )
+        adapter.chmod(0o755)
+        resumelib.initialize_run(root)
+        resumelib.save_configuration(root, {"agent": adapter.stem})
+        # First invocation: MC-1 and MC-2 fail permanently, MC-3 hits the rate
+        # limit, and MC-4 is never started. All three conversations stay open.
+        for fid, plan in (("MC-1", "9"), ("MC-2", "9"), ("MC-3", "75"), ("MC-4", "")):
+            (root / f"plan-{fid}").write_text(plan + "\n")
+
+        def invoke(invocation: str, *, attach: bool = True) -> int:
+            env = {
+                "CAPTURE": str(root),
+                "FALSE_POSITIVE": _response("FALSE POSITIVE"),
+                resumelib.INVOCATION_ENV: invocation,
+            }
+            with mock.patch.dict(os.environ, env, clear=False):
+                os.environ.pop(resumelib.MANUAL_ENV, None)
+                os.environ.pop(resumelib.FRESH_ENV, None)
+                if attach:  # `specular run --run-id` on the same run
+                    os.environ[resumelib.MANUAL_ENV] = "1"
+                return C.run_parallel_confirmation(self.cfg(ws, "T", adapter=adapter, max_parallel=1))
+
+        self.assertEqual(invoke("invocation-1", attach=False), 1)
+        self.assertEqual(
+            [entry["finding_id"] for entry in resumelib.active_entries(root)],
+            ["MC-1", "MC-2", "MC-3"],
+        )
+        (root / "calls").unlink()
+        return ws, root, invoke
+
+    def test_permanent_restore_failure_does_not_block_other_findings(self) -> None:
+        ws, root, invoke = self._interrupted_batch()
+        # MC-1 fails again when restored; everything else would now succeed.
+        (root / "plan-MC-1").write_text("9\n9\n")
+
+        self.assertEqual(invoke("invocation-2"), 1)
+
+        # MC-1 is restored first, but its failure no longer keeps the other
+        # restorations and the unstarted MC-4 from running.
+        self.assertEqual((root / "calls").read_text().split(), ["MC-1", "MC-2", "MC-3", "MC-4"])
+        text = (ws.work_dir("T") / ".confirmed-bugs.md").read_text()
+        self.assertIn("| 1 | MC-1 | INCOMPLETE |", text)
+        for row in ("| 2 | MC-2 | FALSE POSITIVE |", "| 3 | MC-3 | FALSE POSITIVE |", "| 4 | MC-4 | FALSE POSITIVE |"):
+            self.assertIn(row, text)
+        self.assertEqual([entry["finding_id"] for entry in resumelib.active_entries(root)], ["MC-1"])
+
+    def test_rate_limited_restore_still_stops_the_batch(self) -> None:
+        ws, root, invoke = self._interrupted_batch()
+        # MC-1 fails again and MC-2 hits the limit while being restored.
+        (root / "plan-MC-1").write_text("9\n9\n")
+        (root / "plan-MC-2").write_text("9\n75\n")
+        reported: list[C.Outcome] = []
+
+        def capture(cfg: C.ConfirmConfig, outcomes: list[C.Outcome]) -> None:
+            reported.extend(outcomes)
+            real_aggregate(cfg, outcomes)
+
+        real_aggregate = C.aggregate
+        with mock.patch.object(C, "aggregate", capture):
+            self.assertEqual(invoke("invocation-2"), 1)
+
+        # The permanent failure does not stop restoration; the rate limit does.
+        self.assertEqual((root / "calls").read_text().split(), ["MC-1", "MC-2"])
+        # Only MC-1 failed; the findings stopped by the rate limit stay retryable.
+        self.assertEqual(
+            {outcome.finding.id: outcome.failure_code for outcome in reported},
+            {"MC-1": 1, "MC-2": 75, "MC-3": 75, "MC-4": 75},
+        )
+        text = (ws.work_dir("T") / ".confirmed-bugs.md").read_text()
+        for fid in ("MC-1", "MC-2", "MC-3", "MC-4"):
+            self.assertIn(f"| {fid[-1]} | {fid} | INCOMPLETE |", text)
+        self.assertIn("not started while an interrupted conversation was being restored", text)
 
     def test_cache_write_failure_is_incomplete_delivers(self) -> None:
         # A _save_verdict failure (disk full) makes the finding INCOMPLETE and still
@@ -1968,7 +2688,7 @@ class TestDriver(ConfirmCase):
             rc = C.run_parallel_confirmation(self.cfg(ws, "T"))
         self.assertEqual(rc, 1)
         self.assertTrue(report.is_file())
-        self.assertIn("INCOMPLETE", report.read_text())
+        self.assertIn("INCOMPLETE", report.with_name(".confirmed-bugs.md").read_text())
 
     def test_pending_repair_without_body_is_incomplete_and_not_allocated(self) -> None:
         data = {"id": "MC-1", "source": "model-checking", "title": "t", "summary": "s"}
@@ -1993,7 +2713,7 @@ class TestDriver(ConfirmCase):
         self.assertFalse((fdir / "repair-request.body.md").exists())
         rr = ws.work_dir("T") / "spec" / "repair-requests" / "RR-001.md"
         self.assertFalse(rr.exists())
-        self.assertIn("INCOMPLETE", (ws.work_dir("T") / "confirmed-bugs.md").read_text())
+        self.assertIn("INCOMPLETE", (ws.work_dir("T") / ".confirmed-bugs.md").read_text())
         self.assertFalse((fdir / "verdict.json").exists())
 
     def test_empty_pending_repair_draft_retries_once_then_is_incomplete(self) -> None:
@@ -2138,7 +2858,7 @@ class TestDriver(ConfirmCase):
             calls,
             ["# Confirm ONE finding: MC-1", "# Best-effort repair-draft correction: MC-1"],
         )
-        report = (ws.work_dir("T") / "confirmed-bugs.md").read_text()
+        report = (ws.work_dir("T") / ".confirmed-bugs.md").read_text()
         self.assertIn("| 1 | MC-1 | INCOMPLETE |", report)
         self.assertIn("| 2 | MC-2 | INCOMPLETE |", report)
         self.assertIn("not started because another finding was rate-limited", report)
@@ -2219,7 +2939,7 @@ class TestDriver(ConfirmCase):
         with mock.patch.object(C, "run_agent_blocking", _boom):
             self.assertEqual(C.run_parallel_confirmation(self.cfg(ws, "T")), 0)
         self.assertEqual([p.name for p in rr_dir.glob("RR-*.md")], ["RR-001.md"])
-        self.assertIn("PENDING REPAIR (RR-001)", (spec.parent / "confirmed-bugs.md").read_text())
+        self.assertIn("PENDING REPAIR (RR-001)", (spec.parent / ".confirmed-bugs.md").read_text())
 
 
 class TestRepairScopedConfirmation(ConfirmCase):
@@ -2339,7 +3059,7 @@ class TestRepairScopedConfirmation(ConfirmCase):
             self.assertEqual(C.run_parallel_confirmation(cfg), 0)
 
         self.assertEqual(calls, ["MC-2"])
-        report = (ws.work_dir(name) / "confirmed-bugs.md").read_text()
+        report = (ws.work_dir(name) / ".confirmed-bugs.md").read_text()
         self.assertIn("| 1 | MC-1 | FALSE POSITIVE |", report)
         self.assertIn("| 2 | MC-9 | NEEDS MORE INFO |", report)
         self.assertIn("| 3 | CR-1 | FALSE POSITIVE |", report)
@@ -2371,7 +3091,7 @@ class TestRepairScopedConfirmation(ConfirmCase):
         ):
             self.assertEqual(C.run_parallel_confirmation(cfg), 0)
 
-        report = (ws.work_dir(name) / "confirmed-bugs.md").read_text()
+        report = (ws.work_dir(name) / ".confirmed-bugs.md").read_text()
         self.assertIn("| 1 | MC-1 | FALSE POSITIVE |", report)
         self.assertIn("False positives: 1", report)
         self.assertNotIn("REPAIRED", report)
@@ -2422,7 +3142,7 @@ class TestRepairScopedConfirmation(ConfirmCase):
 
         with mock.patch.object(C, "run_agent_blocking", first):
             self.assertEqual(C.run_parallel_confirmation(cfg), 75)
-        first_report = (ws.work_dir(name) / "confirmed-bugs.md").read_text()
+        first_report = (ws.work_dir(name) / ".confirmed-bugs.md").read_text()
         self.assertEqual(first_calls, ["MC-2", "MC-3"])
         self.assertIn("OLD CODE REVIEW EVIDENCE", first_report)
         self.assertIn("| 4 | MC-3 | INCOMPLETE |", first_report)
@@ -2436,12 +3156,69 @@ class TestRepairScopedConfirmation(ConfirmCase):
         with mock.patch.object(C, "run_agent_blocking", retry):
             self.assertEqual(C.run_parallel_confirmation(cfg), 0)
         self.assertEqual(retry_calls, ["MC-3"])
-        report = (ws.work_dir(name) / "confirmed-bugs.md").read_text()
+        report = (ws.work_dir(name) / ".confirmed-bugs.md").read_text()
         self.assertIn("OLD CODE REVIEW EVIDENCE", report)
         self.assertIn("COMPLETED CURRENT EVIDENCE", report)
         self.assertIn("RETRIED CURRENT EVIDENCE", report)
         mc2_body = json.loads((ws.work_dir(name) / "confirmation" / "MC-2" / "verdict.json").read_text())["body"]
         self.assertEqual(mc2_body.count("## Repair round 1 evidence"), 1)
+
+    def test_exit_code_ignores_carried_incomplete_rows_and_judges_current_violations(self) -> None:
+        name = "T"
+        ws = Workspace([name])
+        old_mc = self.mc(ws, name, "MC-1", "old artifact")
+        code_review = {
+            "id": "CR-1",
+            "source": "code-review",
+            "title": "review finding",
+            "summary": "review analysis",
+        }
+        spec = ws.work_dir(name) / "spec"
+        spec.mkdir(parents=True, exist_ok=True)
+        (spec / "candidates.json").write_text(json.dumps({"findings": [old_mc, code_review]}))
+        initial_cfg = self.cfg(ws, name)
+        mc_finding = C.Finding(old_mc, ws.work_dir(name) / "confirmation" / "MC-1")
+        mc_finding.fdir.mkdir(parents=True, exist_ok=True)
+        (mc_finding.fdir / "repair-request.body.md").write_text(TestMergeRR.AGENT_BODY)
+        pending = C.Outcome(mc_finding, "PENDING REPAIR", True, 0, "ORIGINAL PENDING EVIDENCE", bug_no=1)
+        pending.rr = C.allocate_rr(initial_cfg, pending)
+        C._save_verdict(pending, initial_cfg)
+        # The ordinary pass left CR-1 INCOMPLETE (uncached) after a rate limit.
+        review_finding = C.Finding(code_review, ws.work_dir(name) / "confirmation" / "CR-1")
+        unfinished = C.Outcome(review_finding, C.INCOMPLETE, False, 0, "RATE-LIMITED BEFORE A VERDICT", bug_no=2)
+        C.aggregate(initial_cfg, [pending, unfinished])
+        request = spec / "repair-requests" / f"{pending.rr}.md"
+        request.write_text(
+            request.read_text().replace("status: OPEN", "status: CONSUMED", 1)
+            + "- r1 (phase3-repair): fixed the model; MC-2 remains\n"
+        )
+        cfg = self.commit(ws, name, [self.mc(ws, name, "MC-2")], [str(pending.rr)])
+        calls: list[str] = []
+
+        def agent(rc: int, text: str = "") -> Callable[..., tuple[int, str]]:
+            def run(*args: object, **_kwargs: object) -> tuple[int, str]:
+                calls.append(Path(str(args[2])).parent.name)
+                return (rc, text)
+
+            return run
+
+        # An unfinished current violation still decides the code.
+        with mock.patch.object(C, "run_agent_blocking", agent(75)):
+            self.assertEqual(C.run_parallel_confirmation(cfg), 75)
+        with mock.patch.object(C, "run_agent_blocking", agent(2)):
+            self.assertEqual(C.run_parallel_confirmation(cfg), 1)
+        # Once it has a verdict, the carried INCOMPLETE row does not fail the pass,
+        # neither now nor on a resume that finds the verdict cached.
+        with mock.patch.object(C, "run_agent_blocking", agent(0, _response("FALSE POSITIVE"))):
+            self.assertEqual(C.run_parallel_confirmation(cfg), 0)
+        with mock.patch.object(C, "run_agent_blocking", _boom):
+            self.assertEqual(C.run_parallel_confirmation(cfg), 0)
+
+        self.assertEqual(calls, ["MC-2", "MC-2", "MC-2"])
+        report = (ws.work_dir(name) / ".confirmed-bugs.md").read_text()
+        self.assertIn("| 2 | CR-1 | INCOMPLETE |", report)
+        self.assertIn("RATE-LIMITED BEFORE A VERDICT", report)
+        self.assertIn("| 3 | MC-2 | FALSE POSITIVE |", report)
 
     def test_reused_id_still_runs_and_continues_evidence_without_global_generation(self) -> None:
         name = "T"
@@ -2485,6 +3262,253 @@ class TestRepairScopedConfirmation(ConfirmCase):
         with mock.patch.object(C, "run_agent_blocking", _boom):
             self.assertEqual(C.run_parallel_confirmation(cfg), 0)
         self.assertEqual(json.loads(verdict_path.read_text())["body"].count("## Repair round 1 evidence"), 1)
+
+    def settled(self, ws: Workspace, name: str, fid: str, status: str, **marker: object) -> dict[str, Any]:
+        """A current violation that already has ``status``, optionally marked by the repair."""
+        data: dict[str, Any] = self.mc(ws, name, fid)
+        if status == "REPRODUCED":
+            repro = ws.work_dir(name) / "repro" / f"test_bug{fid}_x.py"
+            repro.parent.mkdir(parents=True, exist_ok=True)
+            repro.write_text("assert bug\n")
+        self.save_terminal(ws, name, data, status, f"EARLIER {fid} EVIDENCE")
+        return {**data, **marker}
+
+    def run_repair_pass(self, cfg: C.ConfirmConfig, verdict: str = "MASKED") -> tuple[list[str], dict[str, str]]:
+        calls: list[str] = []
+        prompts: dict[str, str] = {}
+
+        def agent(*args: object, **_kwargs: object) -> tuple[int, str]:
+            fid = Path(str(args[2])).parent.name
+            calls.append(fid)
+            prompts[fid] = str(args[1])
+            return (0, _response(verdict, f"NEW {fid} ANALYSIS"))
+
+        with mock.patch.object(C, "run_agent_blocking", agent):
+            self.assertEqual(C.run_parallel_confirmation(cfg), 0)
+        return calls, prompts
+
+    def test_settled_violations_keep_their_verdict_and_only_new_ones_run(self) -> None:
+        name = "T"
+        ws = Workspace([name])
+        old_mc = self.mc(ws, name, "MC-1", "old artifact")
+        spec = ws.work_dir(name) / "spec"
+        spec.mkdir(parents=True, exist_ok=True)
+        (spec / "candidates.json").write_text(json.dumps({"findings": [old_mc]}))
+        rr = self.consume_pending(ws, name, old_mc)
+        statuses = {"MC-2": "REPRODUCED", "MC-3": "MASKED", "MC-4": "ENV_LIMITED", "MC-5": "NEEDS MORE INFO"}
+        current = [self.settled(ws, name, fid, status) for fid, status in statuses.items()]
+        current.append(self.mc(ws, name, "MC-6", "new violation"))
+        verdicts = {fid: ws.work_dir(name) / "confirmation" / fid / "verdict.json" for fid in statuses}
+        before = {fid: path.read_bytes() for fid, path in verdicts.items()}
+        cfg = self.commit(ws, name, current, [rr])
+
+        self.assertEqual(C.repair_confirmation_ids(ws.work_dir(name), self.committed(ws, name)), ["MC-6"])
+        calls, _prompts = self.run_repair_pass(cfg)
+
+        self.assertEqual(calls, ["MC-6"])
+        self.assertEqual({fid: path.read_bytes() for fid, path in verdicts.items()}, before)
+        report = (ws.work_dir(name) / ".confirmed-bugs.md").read_text()
+        for fid, status in statuses.items():
+            self.assertIn(f"| {fid} | {status} |", report)
+            self.assertIn(f"EARLIER {fid} EVIDENCE", report)
+        self.assertIn("| MC-6 | MASKED |", report)
+        log = (ws.work_dir(name) / "bug-confirmation.log").read_text()
+        self.assertIn("4 current violation(s) keep their verdict", log)
+        self.assertIn("1 of 5 current repair violations", log)
+
+    def committed(self, ws: Workspace, name: str) -> dict[str, Any]:
+        doc = json.loads((ws.work_dir(name) / "spec" / ".repair-phase3-commit.json").read_text())
+        assert isinstance(doc, dict)
+        return doc
+
+    def test_violation_marked_by_this_repair_runs_again_unless_reproduced(self) -> None:
+        name = "T"
+        ws = Workspace([name])
+        old_mc = self.mc(ws, name, "MC-1", "old artifact")
+        spec = ws.work_dir(name) / "spec"
+        spec.mkdir(parents=True, exist_ok=True)
+        (spec / "candidates.json").write_text(json.dumps({"findings": [old_mc]}))
+        rr = self.consume_pending(ws, name, old_mc)
+        current = [
+            self.settled(ws, name, "MC-2", "REPRODUCED", affected_by_repair=[rr]),
+            self.settled(ws, name, "MC-3", "MASKED", affected_by_repair=[rr]),
+            # A marker left over from an earlier round does not run the finding again.
+            self.settled(ws, name, "MC-4", "MASKED", affected_by_repair=["RR-900"]),
+            # A marker that names no request cannot be dated, so it counts.
+            self.settled(ws, name, "MC-5", "ENV_LIMITED", affected_by_repair=True),
+            self.settled(ws, name, "MC-7", "MASKED"),
+        ]
+        cfg = self.commit(ws, name, current, [rr])
+
+        self.assertEqual(C.repair_confirmation_ids(ws.work_dir(name), self.committed(ws, name)), ["MC-3", "MC-5"])
+        calls, prompts = self.run_repair_pass(cfg, "NEEDS MORE INFO")
+
+        self.assertEqual(calls, ["MC-3", "MC-5"])
+        request = str((spec / "repair-requests" / f"{rr}.md").absolute())
+        self.assertIn("This is not a fresh confirmation", prompts["MC-3"])
+        self.assertIn(f"Changed by the repair of another finding**: `{request}`", prompts["MC-3"])
+        self.assertIn("fixed the model; original CE is gone", prompts["MC-3"])
+        self.assertNotIn("Changed by the repair of another finding", prompts["MC-5"])
+        report = (ws.work_dir(name) / ".confirmed-bugs.md").read_text()
+        self.assertIn("| MC-2 | REPRODUCED |", report)
+        self.assertIn("| MC-3 | NEEDS MORE INFO |", report)
+        self.assertIn("EARLIER MC-3 EVIDENCE", report)
+        self.assertIn("NEW MC-3 ANALYSIS", report)
+        self.assertIn("| MC-4 | MASKED |", report)
+        self.assertIn("| MC-5 | NEEDS MORE INFO |", report)
+        self.assertIn("| MC-7 | MASKED |", report)
+
+        # A retry of the same committed pass starts no agent again.
+        with mock.patch.object(C, "run_agent_blocking", _boom):
+            self.assertEqual(C.run_parallel_confirmation(cfg), 0)
+
+    def test_reconfirm_all_runs_every_current_violation(self) -> None:
+        name = "T"
+        ws = Workspace([name])
+        old_mc = self.mc(ws, name, "MC-1", "old artifact")
+        spec = ws.work_dir(name) / "spec"
+        spec.mkdir(parents=True, exist_ok=True)
+        (spec / "candidates.json").write_text(json.dumps({"findings": [old_mc]}))
+        rr = self.consume_pending(ws, name, old_mc)
+        current = [self.settled(ws, name, "MC-2", "REPRODUCED"), self.settled(ws, name, "MC-3", "MASKED")]
+        cfg = self.commit(ws, name, current, [rr])
+        cfg.reconfirm_all = True
+
+        calls, _prompts = self.run_repair_pass(cfg)
+
+        self.assertEqual(calls, ["MC-2", "MC-3"])
+        self.assertNotIn("keep their verdict", (ws.work_dir(name) / "bug-confirmation.log").read_text())
+
+    def test_interrupted_reconfirmation_finishes_instead_of_keeping_the_old_verdict(self) -> None:
+        name = "T"
+        ws = Workspace([name])
+        old_mc = self.mc(ws, name, "MC-1", "old artifact")
+        spec = ws.work_dir(name) / "spec"
+        spec.mkdir(parents=True, exist_ok=True)
+        (spec / "candidates.json").write_text(json.dumps({"findings": [old_mc]}))
+        rr = self.consume_pending(ws, name, old_mc)
+        current = [self.settled(ws, name, "MC-2", "MASKED"), self.settled(ws, name, "MC-3", "MASKED")]
+        cfg = self.commit(ws, name, current, [rr])
+
+        with mock.patch.object(C, "_interrupted_finding_ids", return_value=["MC-3"]):
+            calls, _prompts = self.run_repair_pass(cfg)
+
+        self.assertEqual(calls, ["MC-3"])
+
+    def test_kept_finding_whose_issue_proposal_the_repair_broke_keeps_its_verdict(self) -> None:
+        name = "T"
+        ws = Workspace([name])
+        work = ws.work_dir(name)
+        old_mc = self.mc(ws, name, "MC-1", "old artifact")
+        spec = work / "spec"
+        (spec / "candidates.json").write_text(json.dumps({"findings": [old_mc]}))
+        source = Path(self.tmp) / "source"
+        source.mkdir()
+        (source / "logic.txt").write_text("BUG\n")
+        persistent_findings.configure(work, source, "fixture-run")
+        rr = self.consume_pending(ws, name, old_mc)
+        kept = self.settled(ws, name, "MC-2", "REPRODUCED")
+        (spec / "MC_hunt_old.cfg").write_text("INVARIANT Inv\n")
+        proposal = {
+            "id": "MC-2",
+            "status": "REPRODUCED",
+            "source": "model-checking",
+            "title": "Surviving defect",
+            "cause": "Fixture cause",
+            "trigger": "Fixture trigger",
+            "consequence": "Fixture consequence",
+            "sites": ["logic.txt"],
+            "actions": [],
+            "invariants": ["Inv"],
+            "premises": ["Fixture premise"],
+            "dependencies": [{"root": "source", "path": "logic.txt"}, {"root": "work", "path": "spec/MC_hunt_old.cfg"}],
+            "evidence": ["repro/test_bugMC-2_x.py"],
+        }
+        proposal_path = work / "confirmation" / "MC-2" / "issue.json"
+        proposal_path.write_text(json.dumps(proposal))
+        self.assertIsNone(
+            C._issue_proposal_error(self.cfg(ws, name), C.Finding(kept, proposal_path.parent), "REPRODUCED")
+        )
+        (spec / "MC_hunt_old.cfg").unlink()  # the repair replaced this configuration
+        cfg = self.commit(ws, name, [kept], [rr])
+
+        with mock.patch.object(C, "run_agent_blocking", _boom):
+            self.assertEqual(C.run_parallel_confirmation(cfg), 0)
+
+        self.assertFalse(proposal_path.exists())
+        self.assertTrue((proposal_path.parent / persistent_findings.SET_ASIDE_PROPOSAL).is_file())
+        self.assertIn("**Persistence**", json.loads((proposal_path.parent / "verdict.json").read_text())["body"])
+        report = (work / ".confirmed-bugs.md").read_text()
+        self.assertIn("| MC-2 | REPRODUCED |", report)
+        self.assertIn("**Persistence**", report)
+        persistent_findings.finalize_confirmation(work)
+        self.assertFalse(persistent_findings.load(work, "MC-2")["reusable"])
+
+    def test_pipeline_keeps_reproduced_bugs_without_agents_or_a_quota_wait(self) -> None:
+        """The repaired artifacts are gone and every remaining violation is already reproduced."""
+        name = "T"
+        ws = Workspace([name])
+        old_mc = self.mc(ws, name, "MC-1", "old artifact")
+        spec = ws.work_dir(name) / "spec"
+        spec.mkdir(parents=True, exist_ok=True)
+        cfg = self.cfg(ws, name)
+        old_finding = C.Finding(old_mc, ws.work_dir(name) / "confirmation" / "MC-1")
+        old_finding.fdir.mkdir(parents=True, exist_ok=True)
+        (old_finding.fdir / "repair-request.body.md").write_text(TestMergeRR.AGENT_BODY)
+        pending = C.Outcome(old_finding, "PENDING REPAIR", True, 0, "ORIGINAL PENDING EVIDENCE", bug_no=1)
+        pending.rr = C.allocate_rr(cfg, pending)
+        C._save_verdict(pending, cfg)
+        reproduced = [self.settled(ws, name, fid, "REPRODUCED") for fid in ("MC-2", "MC-3")]
+        outcomes = [pending]
+        for number, data in enumerate(reproduced, 2):
+            finding = C.Finding(data, ws.work_dir(name) / "confirmation" / data["id"])
+            outcomes.append(C.Outcome(finding, "REPRODUCED", True, 0, f"EARLIER {data['id']} EVIDENCE", bug_no=number))
+        (spec / "candidates.json").write_text(json.dumps({"findings": [old_mc, *reproduced]}))
+        C.aggregate(cfg, outcomes)
+
+        rr = spec / "repair-requests" / f"{pending.rr}.md"
+        repo = _git_repo(Path(self.tmp) / "artifact")
+        pipeline = PL.Pipeline()
+        pipeline.targets = [name]
+        pipeline.run_dir = Path(self.tmp)
+        pipeline.max_parallel = "1"
+        pipeline.artifact = str(repo)
+        pipeline._artifact_given = True
+        waits: list[str] = []
+
+        def wait(phase: str, **_kwargs: object) -> None:
+            waits.append(phase)
+
+        pipeline.wait_for_phase_quota = wait  # type: ignore[method-assign]
+
+        def phase3(round_: int, names: list[str] | None = None) -> None:
+            PL.rr_set_status(rr, "CONSUMED", "r1 (phase3-repair): fixed the model; original CE is gone")
+            (spec / "findings.json").write_text(json.dumps({"findings": reproduced}))
+            pipeline.publish_repair_phase3_commit(round_, [name])
+
+        pipeline.run_phase3_repair = phase3  # type: ignore[method-assign]
+
+        def in_process_launcher(script: str, args: list[str]) -> None:
+            code = PhaseLib.BugConfirmationPhase().run(args)
+            if code:
+                raise SystemExit(code)
+
+        pipeline._run_launcher = in_process_launcher  # type: ignore[method-assign]
+        out = io.StringIO()
+        with mock.patch.object(C, "run_agent_blocking", _boom), contextlib.redirect_stdout(out):
+            self.assertEqual(pipeline.run_repair_loop(), {name})
+
+        self.assertEqual(waits, ["repair"])
+        self.assertIn(
+            "REPAIR ROUND 1: RESULT RECONCILIATION (2 current violation(s) keep their verdict; "
+            "no Phase 4 finding agents)",
+            out.getvalue(),
+        )
+        report = (ws.work_dir(name) / ".confirmed-bugs.md").read_text()
+        self.assertIn("| MC-1 | FALSE POSITIVE |", report)
+        self.assertIn("| MC-2 | REPRODUCED |", report)
+        self.assertIn("| MC-3 | REPRODUCED |", report)
+        self.assertFalse((spec / ".repair-phase3-commit.json").exists())
 
     def test_pipeline_repair_canary_runs_the_real_scoped_phase_and_report_merge(self) -> None:
         """Wire the real pipeline dispatcher through the real Phase-4 phase."""
@@ -2558,7 +3582,7 @@ class TestRepairScopedConfirmation(ConfirmCase):
         token_arg = next(arg for arg in phase_args if arg.startswith("--repair-token="))
         self.assertRegex(token_arg, r"^--repair-token=[0-9a-f]{32}$")
         self.assertEqual(review_verdict.read_bytes(), review_bytes)
-        report = ws.work_dir(name) / "confirmed-bugs.md"
+        report = ws.work_dir(name) / ".confirmed-bugs.md"
         report_text = report.read_text()
         self.assertIn("ORIGINAL CANARY EVIDENCE", report_text)
         self.assertIn("full conformance found MC-1", report_text)
@@ -2574,13 +3598,13 @@ class TestRepairScopedConfirmation(ConfirmCase):
         prior = C.Outcome(finding, "PENDING REPAIR", True, 0, "BASE EVIDENCE")
         first = (
             "## Repair round 1 evidence\n"
-            "<!-- specula-repair-token: 11111111111111111111111111111111 -->\n"
+            "<!-- specular-repair-token: 11111111111111111111111111111111 -->\n"
             "- **Phase 3 result**: first process result"
         )
         prior.body = C._merge_repair_evidence(prior, first, None, 1)
         second = (
             "## Repair round 1 evidence\n"
-            "<!-- specula-repair-token: 22222222222222222222222222222222 -->\n"
+            "<!-- specular-repair-token: 22222222222222222222222222222222 -->\n"
             "- **Phase 3 result**: restarted process result"
         )
 
@@ -2642,14 +3666,14 @@ class TestRepairScopedConfirmation(ConfirmCase):
         ):
             self.assertEqual(C.run_parallel_confirmation(cfg), 1)
         self.assertFalse((spec / "candidates.json").exists())
-        interrupted_report = (ws.work_dir(name) / "confirmed-bugs.md").read_text()
+        interrupted_report = (ws.work_dir(name) / ".confirmed-bugs.md").read_text()
         self.assertIn("LEGACY PENDING EVIDENCE", interrupted_report)
         self.assertIn("LEGACY CR EVIDENCE", interrupted_report)
 
         with mock.patch.object(C, "run_agent_blocking", _boom):
             self.assertEqual(C.run_parallel_confirmation(cfg), 0)
 
-        report = (ws.work_dir(name) / "confirmed-bugs.md").read_text()
+        report = (ws.work_dir(name) / ".confirmed-bugs.md").read_text()
         self.assertIn("| 1 | MC-1 | FALSE POSITIVE |", report)
         self.assertIn("| 2 | CR-1 | FALSE POSITIVE |", report)
         self.assertIn("LEGACY PENDING EVIDENCE", report)
@@ -2657,6 +3681,52 @@ class TestRepairScopedConfirmation(ConfirmCase):
         self.assertIn("full conformance found no violation", report)
         self.assertTrue((spec / "candidates.json").is_file())
         self.assertTrue((ws.work_dir(name) / "confirmation" / "MC-1" / "verdict.json").is_file())
+
+    def test_repair_keeps_a_newer_legacy_report_over_older_verdicts(self) -> None:
+        name = "T"
+        ws = Workspace([name])
+        code_review = {"id": "CR-1", "source": "code-review", "title": "review finding", "summary": "analysis"}
+        spec = ws.work_dir(name) / "spec"
+        spec.mkdir(parents=True, exist_ok=True)
+        (spec / "candidates.json").write_text(json.dumps({"findings": [code_review]}))
+        initial_cfg = self.cfg(ws, name)
+        finding = C.Finding(code_review, ws.work_dir(name) / "confirmation" / "CR-1")
+        older = C.Outcome(finding, "FALSE POSITIVE", True, 0, "OLDER PARALLEL EVIDENCE", bug_no=1)
+        C._save_verdict(older, initial_cfg)
+        C.aggregate(initial_cfg, [older])
+        C.aggregate(initial_cfg, [C.Outcome(finding, "NEEDS MORE INFO", True, 0, "NEWER LEGACY EVIDENCE", bug_no=1)])
+        C.drop_parallel_results(ws.work_dir(name))
+
+        cfg = self.commit(ws, name, [], [])
+        with mock.patch.object(C, "run_agent_blocking", _boom):
+            self.assertEqual(C.run_parallel_confirmation(cfg), 0)
+
+        report = (ws.work_dir(name) / ".confirmed-bugs.md").read_text()
+        self.assertIn("| 1 | CR-1 | NEEDS MORE INFO |", report)
+        self.assertIn("NEWER LEGACY EVIDENCE", report)
+        self.assertNotIn("OLDER PARALLEL EVIDENCE", report)
+
+    def test_legacy_report_during_an_unfinished_repair_keeps_what_the_repair_needs(self) -> None:
+        name = "T"
+        ws = Workspace([name])
+        old_mc = self.mc(ws, name, "MC-1")
+        spec = ws.work_dir(name) / "spec"
+        (spec / "candidates.json").write_text(json.dumps({"findings": [old_mc]}))
+        rr = self.consume_pending(ws, name, old_mc)
+        cfg = self.commit(ws, name, [], [rr])
+        finding = self.finding(ws, name)
+        C.aggregate(self.cfg(ws, name), [C.Outcome(finding, "MASKED", True, 0, "NEWER LEGACY EVIDENCE", bug_no=1)])
+
+        # Phase 3 was interrupted before its commit, then after it.
+        commit, snapshot = spec / ".repair-phase3-commit.json", spec / ".repair-phase3-snapshot.json"
+        commit.rename(snapshot)
+        C.drop_parallel_results(ws.work_dir(name))
+        snapshot.rename(commit)
+        C.drop_parallel_results(ws.work_dir(name))
+
+        with mock.patch.object(C, "run_agent_blocking", _boom):
+            self.assertEqual(C.run_parallel_confirmation(cfg), 0)
+        self.assertIn("| 1 | MC-1 | FALSE POSITIVE |", (ws.work_dir(name) / ".confirmed-bugs.md").read_text())
 
 
 class TestDebateGate(ConfirmCase):
@@ -2768,6 +3838,45 @@ class TestDebateGate(ConfirmCase):
         self.assertIn("turn04_A-repair.log", debate)
         self.assertEqual(C._read_repair_draft(cfg, finding).target, "SPEC_REPAIR")
 
+    def test_final_defense_replaces_superseded_public_report_and_test(self) -> None:
+        ws = self.seed("T", [])
+        work = ws.work_dir("T")
+        cfg = self.cfg(ws, "T", debate=True, rounds=2)
+        f = self.finding(ws, "T")
+        old, revised = "test_bugMC-1_a_old.sh", "test_bugMC-1_b_current.sh"
+        texts = iter(
+            (
+                "- **Title**: A write is lost\n- **Location**: old.go:1\n## Impact\nObsolete conclusion.\n"
+                f"## Reproduction\nrepro/{old}\nVERDICT: REPRODUCED",
+                _response("MASKED"),
+                "- **Title**: A retry returns stale data\n- **Location**: new.go:8\n## Impact\nStale read.\n"
+                "## Reproduction\n| Method | Reproduced |\n|---|---|\n| Controlled timing | 2/5 |\n\n"
+                f"```sh\n# Run a fresh test\n./repro/{revised}\n```\n## Suggested fix\nCheck the generation.\nVERDICT: REPRODUCED",
+                _response("REPRODUCED", "Challenger agrees with the updated report."),
+            )
+        )
+
+        def agent(*args: object, **kwargs: object) -> tuple[int, str]:
+            (work / "repro" / old).write_text("old")
+            (work / "repro" / revised).write_text("current")
+            return 0, next(texts)
+
+        with mock.patch.object(C, "run_agent_blocking", agent):
+            outcome = C.run_finding(cfg, f)
+        self.assertTrue(outcome.consensus)
+        self.assertEqual(outcome.rounds, 2)
+        C.aggregate(cfg, [outcome])
+        internal = (work / ".confirmed-bugs.md").read_text()
+        self.assertIn("Obsolete conclusion", internal)
+        self.assertIn("Challenger agrees", internal)
+        public = (work / "confirmed-bugs.md").read_text()
+        self.assertIn("## Bug 1: A retry returns stale data", public)
+        self.assertIn("new.go:8", public)
+        self.assertIn(f"[Controlled timing](<repro/{revised}>)", public)
+        self.assertEqual(public.count("### Impact"), 1)
+        for superseded in ("old.go", old, "Obsolete conclusion", "Challenger agrees"):
+            self.assertNotIn(superseded, public)
+
     def test_b_agreement_keeps_corrective_novelty_evidence_for_aggregate(self) -> None:
         ws = self.seed("T", [])
         cfg = self.cfg(ws, "T", debate=True, rounds=5)
@@ -2797,8 +3906,10 @@ class TestDebateGate(ConfirmCase):
         self.assertIn("Challenger verified the prior fix", outcome.body)
         outcome.bug_no = 1
         C.aggregate(cfg, [outcome])
-        report = (ws.work_dir("T") / "confirmed-bugs.md").read_text()
-        self.assertIn("Reproduced bugs: 1 = 0 NEW + 0 KNOWN-unfixed + 1 KNOWN-fixed + 0 UNKNOWN", report)
+        report = (ws.work_dir("T") / ".confirmed-bugs.md").read_text()
+        self.assertIn(
+            "Reproduced bugs: 1 = 0 NEW + 0 PARTIALLY KNOWN + 0 KNOWN-unfixed + 1 KNOWN-fixed + 0 UNKNOWN", report
+        )
 
 
 class TestAggregate(ConfirmCase):
@@ -2810,7 +3921,99 @@ class TestAggregate(ConfirmCase):
         )
         with mock.patch.object(C, "run_agent_blocking", runner):
             C.run_parallel_confirmation(self.cfg(ws, name))
-        return (ws.work_dir(name) / "confirmed-bugs.md").read_text()
+        return (ws.work_dir(name) / ".confirmed-bugs.md").read_text()
+
+    def test_ratings_from_candidates_and_repair_rounds_do_not_reach_final_report(self) -> None:
+        ws = self.seed("T", [])
+        cfg = self.cfg(ws, "T")
+        work = ws.work_dir("T")
+        finding = C.Finding({"id": "CR-4", "severity": "High"}, work / "confirmation/CR-4")
+        self.assertNotIn('"severity"', C.prompt_reproduce(cfg, finding, "/repo"))
+        self.assertEqual(finding.data["severity"], "High")
+        body = "- **Severity**: High\n\n## Repair round 1 evidence\n- **Severity**: Critical\nA late write persists."
+        outcome = C.Outcome(finding, "REPRODUCED", True, 0, body, bug_no=1)
+        C.aggregate(cfg, [outcome])
+        report = (work / ".confirmed-bugs.md").read_text()
+        self.assertNotIn("Severity", report)
+        self.assertIn("A late write persists.", report)
+        self.assertEqual(outcome.body, body)
+        for file in ("bug-severity.md", ".summary-findings.md"):
+            (work / file).write_text("stale")
+        outcome.status = "MASKED"
+        C.aggregate(cfg, [outcome])
+        self.assertFalse((work / "bug-severity.md").exists())
+        self.assertFalse((work / ".summary-findings.md").exists())
+
+    def test_repair_uses_the_current_worker_local_test_over_an_older_record(self) -> None:
+        ws = self.seed("T", [])
+        work = ws.work_dir("T")
+        cfg = self.cfg(ws, "T")
+        f = self.finding(ws, "T")
+        (work / "repro").mkdir()
+        (work / "repro/test_bugMC-1_old.sh").write_text("old")
+        (f.fdir / "repro").mkdir(parents=True)
+        (f.fdir / "repro/test_bugMC-1_current.sh").write_text("current")
+        (f.fdir / "issue.json").write_text('{"id":"MC-1","evidence":["repro/test_bugMC-1_old.sh"]}')
+        before = C.Outcome(f, "MASKED", True, 0, "## Reproduction\nrepro/test_bugMC-1_old.sh")
+        body = C._merge_repair_evidence(before, "repair", "## Reproduction\nrepro/test_bugMC-1_current.sh", 1)
+        C._validate_final_artifacts(cfg, f, "REPRODUCED")
+        C.aggregate(cfg, [C.Outcome(f, "REPRODUCED", True, 0, body)])
+        report = (work / "confirmed-bugs.md").read_text()
+        self.assertNotIn("old.sh", report)
+        self.assertIn("[Reproduced](<confirmation/MC-1/repro/test_bugMC-1_current.sh>)", report)
+        view = summary_view.load(work, Path.read_text, None)
+        assert view
+        self.assertEqual(view.bugs[0].tests, ("confirmation/MC-1/repro/test_bugMC-1_current.sh",))
+
+    def test_maintainer_report_after_repair_keeps_current_evidence_and_titles(self) -> None:
+        ws = self.seed("T", [])
+        cfg = self.cfg(ws, "T")
+        work = ws.work_dir("T")
+        finding = C.Finding({"id": "CR-4", "title": "candidate title"}, work / "confirmation/CR-4")
+        (work / "repro").mkdir(exist_ok=True)
+        (work / "repro/test_bugCR-4_case.sh").write_text("run")
+        earlier = "- **Novelty**: NEW\n\n## Reproduction\n\n| Method | Reproduced |\n|---|---|\n| Public API | 1/1 |"
+        current = """- **Title**: A delayed reply can roll back a write
+- **Source**: Code Review
+- **Novelty**: PARTIALLY KNOWN (cite: case-1; known: site; new: trigger)
+
+## Impact
+The caller sees stale data.
+
+## Trigger scenario
+Delay the reply.
+
+## Root cause
+A late reply overwrites the result.
+
+## Reproduction
+| Method | Reproduced |
+|---|---|
+| Controlled timing | 3/5 |
+
+## Suggested fix
+Check the generation.
+
+## Supporting evidence
+```
+- **Novelty**: NEW
+| Method | Reproduced |
+|---|---|
+| Public API | 5/5 |
+```"""
+        body = C._merge_repair_evidence(C.Outcome(finding, "REPRODUCED", True, 0, earlier), "Repair", current, 1)
+        C.aggregate(cfg, [C.Outcome(finding, "REPRODUCED", True, 0, body, bug_no=1)])
+        report = (work / ".confirmed-bugs.md").read_text()
+        self.assertIn("## Entry 1: A delayed reply can roll back a write", report)
+        self.assertNotIn("- **Title**:", report)
+        self.assertIn("0 NEW + 1 PARTIALLY KNOWN", report)
+        self.assertIn("| Public API | 5/5 |", report)
+        self.assertLess(report.index("### Suggested fix"), report.index("- **Files**:"))
+        view = summary_view.load(work, Path.read_text, None)
+        assert view
+        self.assertEqual(view.findings[0].reproduction, "Controlled timing")
+        self.assertEqual(view.findings[0].tests, ("repro/test_bugCR-4_case.sh",))
+        self.assertIn("## Partially known bugs", summary_view.render(view))
 
     def test_heading_is_entry_n_not_finding_id(self) -> None:
         cb = self._confirmed_bugs("- **Novelty**: NEW\nVERDICT: REPRODUCED")
@@ -2821,28 +4024,71 @@ class TestAggregate(ConfirmCase):
 
     def test_novelty_split_counts_known_unfixed(self) -> None:
         cb = self._confirmed_bugs("- **Novelty**: KNOWN (cite: http://x; fix-status: unfixed)\nVERDICT: REPRODUCED")
-        self.assertIn("Reproduced bugs: 1 = 0 NEW + 1 KNOWN-unfixed + 0 KNOWN-fixed + 0 UNKNOWN", cb)
+        self.assertIn(
+            "Reproduced bugs: 1 = 0 NEW + 0 PARTIALLY KNOWN + 1 KNOWN-unfixed + 0 KNOWN-fixed + 0 UNKNOWN", cb
+        )
 
     def test_novelty_known_fixed_flagged_separately(self) -> None:
         cb = self._confirmed_bugs("- **Novelty**: KNOWN (cite: http://x; fix-status: fixed)\nVERDICT: REPRODUCED")
-        self.assertIn("0 NEW + 0 KNOWN-unfixed", cb)
+        self.assertIn("0 NEW + 0 PARTIALLY KNOWN + 0 KNOWN-unfixed", cb)
         self.assertIn("+ 1 KNOWN-fixed + 0 UNKNOWN", cb)
+
+    def test_novelty_partially_known_counted_separately(self) -> None:
+        cb = self._confirmed_bugs(
+            "- **Novelty**: PARTIALLY KNOWN (cite: http://x; known: path A; new: path B)\nVERDICT: REPRODUCED"
+        )
+        self.assertIn(
+            "Reproduced bugs: 1 = 0 NEW + 1 PARTIALLY KNOWN + 0 KNOWN-unfixed + 0 KNOWN-fixed + 0 UNKNOWN", cb
+        )
+
+    def test_public_report_says_which_part_of_a_partially_known_bug_is_new(self) -> None:
+        def reports(novelty: str, name: str = "T") -> tuple[str, str]:
+            self._confirmed_bugs(f"- **Novelty**: {novelty}\nVERDICT: REPRODUCED", name)
+            work = Workspace([name]).work_dir(name)
+            view = summary_view.load(work, Path.read_text, None)
+            assert view
+            return (work / "confirmed-bugs.md").read_text(), "\n".join(summary_view.render(view))
+
+        public, summary = reports(
+            "PARTIALLY KNOWN (cite: http://x; known: path A; new: path B of MC-1 <soon> in `Map<K>`)"
+        )
+        self.assertIn(
+            "**Prior report** · [Partly reported](<http://x>)\n\n"
+            "**Already known** · path A\n\n"
+            "**New here** · path B of Bug 1 &lt;soon> in `Map<K>`\n",
+            public,
+        )
+        self.assertNotIn("path A", summary)
+        others = ("PARTIALLY KNOWN (cite: http://x)", "KNOWN (cite: http://x; fix-status: unfixed)", "NEW")
+        for number, novelty in enumerate(others):
+            with self.subTest(novelty=novelty):
+                public, _ = reports(novelty, f"T{number}")
+                self.assertIn("## Bug 1: the bug", public)
+                self.assertNotIn("**Already known**", public)
+                self.assertNotIn("**New here**", public)
+
+    def test_partially_known_without_citation_stays_unknown(self) -> None:
+        self.assertEqual(C._novelty("- **Novelty**: PARTIALLY KNOWN (known: path A; new: path B)"), "UNKNOWN")
+        self.assertEqual(C._novelty("- **Novelty**: partially-known (cite: issue-7; new: path B)"), "PARTIALLY KNOWN")
 
     def test_missing_novelty_stays_unknown(self) -> None:
         cb = self._confirmed_bugs("VERDICT: REPRODUCED")
-        self.assertIn("Reproduced bugs: 1 = 0 NEW + 0 KNOWN-unfixed + 0 KNOWN-fixed + 1 UNKNOWN", cb)
+        self.assertIn(
+            "Reproduced bugs: 1 = 0 NEW + 0 PARTIALLY KNOWN + 0 KNOWN-unfixed + 0 KNOWN-fixed + 1 UNKNOWN", cb
+        )
 
     def test_masked_is_a_finding_not_a_reproduced_bug(self) -> None:
         cb = self._confirmed_bugs("VERDICT: MASKED")
-        self.assertIn("Reproduced bugs: 0 = 0 NEW + 0 KNOWN-unfixed", cb)  # masked is NOT a bug
+        self.assertIn("Reproduced bugs: 0 = 0 NEW + 0 PARTIALLY KNOWN + 0 KNOWN-unfixed", cb)  # masked is NOT a bug
         self.assertIn("Masked live findings: 1", cb)  # it is a finding
-        self.assertIn("Env-limited findings: 0", cb)
+        self.assertNotIn("Env-limited findings", cb)  # zero counts are left out
+        self.assertIn("+ 0 env-limited + 1 masked +", cb)
         self.assertIn("| 1 | MC-1 | MASKED |", cb)
 
     def test_env_limited_counted_as_finding(self) -> None:
         cb = self._confirmed_bugs("VERDICT: ENV_LIMITED")
         self.assertIn("Env-limited findings: 1", cb)
-        self.assertIn("Masked live findings: 0", cb)
+        self.assertNotIn("Masked live findings", cb)
 
     def test_disposition_summary_is_exhaustive(self) -> None:
         ws = self.seed("T", [])
@@ -2855,7 +4101,7 @@ class TestAggregate(ConfirmCase):
             )
             outcomes.append(C.Outcome(finding, status, True, 0, EVIDENCE, bug_no=index))
         C.aggregate(self.cfg(ws, "T"), outcomes)
-        report = (ws.work_dir("T") / "confirmed-bugs.md").read_text()
+        report = (ws.work_dir("T") / ".confirmed-bugs.md").read_text()
         self.assertIn(
             "Dispositions: 7 total = 1 reproduced + 1 env-limited + 1 masked + 1 false-positive "
             "+ 1 needs-more-info + 1 dropped + 1 pending-repair + 0 incomplete + 0 deferred",
@@ -2864,6 +4110,21 @@ class TestAggregate(ConfirmCase):
 
 
 class TestPromptExtraAndLog(ConfirmCase):
+    def test_verdict_line_stays_in_english_regardless_of_body_language(self) -> None:
+        ws = self.seed("T", [])
+        cfg = self.cfg(ws, "T")
+        finding = self.finding(ws, "T")
+        for prompt in (
+            C.prompt_reproduce(cfg, finding, "/repo"),
+            C.prompt_challenge(cfg, finding, "/repo", "/debate.md"),
+            C.prompt_defend(cfg, finding, "/repo", "/debate.md"),
+        ):
+            self.assertIn("literal ASCII prefix `VERDICT: `", " ".join(prompt.splitlines()))
+            self.assertIn("Do not translate", prompt)
+            self.assertIn(" / ".join(C.CANON), prompt)
+        self.assertEqual(C.parse_verdict("中文正文\nVERDICT: REPRODUCED"), "REPRODUCED")
+        self.assertIsNone(C.parse_verdict("中文正文\n判定：已复现"))
+
     def test_confirmation_prompts_keep_source_specific_outcomes(self) -> None:
         expected = "| MC | `MASKED`, `ENV_LIMITED`, `PENDING REPAIR`, `NEEDS MORE INFO` | `FALSE POSITIVE`, `DROPPED` |"
         for template in ("reproduce", "orchestrate"):
@@ -2916,6 +4177,101 @@ class TestPromptExtraAndLog(ConfirmCase):
         f = C.Finding({"id": "MC-1", "title": "t", "summary": "s"}, ws.work_dir("T") / "confirmation" / "MC-1")
         self.assertIn("CHECK THE FOO RACE", C.prompt_reproduce(cfg, f, "/repo"))
 
+    def _isolate_notes_env(self) -> None:
+        patcher = mock.patch.dict(os.environ)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ[notes.NOTES_ENV] = "on"
+
+    def test_finding_turns_read_shared_notes_but_write_only_their_finding_dir(self) -> None:
+        self._isolate_notes_env()
+        ws = self.seed("T", [])
+        extra = "\n## Target-Specific Instructions\n\nCHECK THE FOO RACE"
+        cfg = self.cfg(ws, "T", prompt_extra=extra)
+        f = self.finding(ws, "T")
+        section = notes.worker_notes_section(ws.work_dir("T").absolute(), f.fdir.absolute())
+        self.assertIn(str(f.fdir.absolute()), section)
+        self.assertIn("Do not edit the shared notes", section)
+        for prompt in (
+            C.prompt_reproduce(cfg, f, "/repo"),
+            C.prompt_challenge(cfg, f, "/repo", "/debate.md"),
+            C.prompt_defend(cfg, f, "/repo", "/debate.md"),
+        ):
+            self.assertEqual(prompt.count("## Working Notes"), 1)
+            self.assertTrue(prompt.endswith(section + extra))
+        # A focused draft correction redoes no investigation and gets no notes.
+        retry = C.prompt_repair_draft_retry(cfg, f, "/repo", "warn", Path("/prev.log"))
+        self.assertNotIn("Working Notes", retry)
+        self.assertNotIn("Working Notes", C.prompt_issue_fix(cfg, f, "REPRODUCED", "title too long"))
+
+    def test_notes_off_restores_worker_prompts_and_verdict_fingerprint(self) -> None:
+        self._isolate_notes_env()
+        ws = self.seed("T", [])
+        cfg = self.cfg(ws, "T")
+        f = self.finding(ws, "T")
+        identities: list[dict[str, Any]] = []
+        real_digest = C._digest
+
+        def capture(value: Any) -> str:
+            if isinstance(value, dict) and "prompts" in value:
+                identities.append(value)
+            return real_digest(value)
+
+        def worker_prompts() -> list[str]:
+            return [
+                C.prompt_reproduce(cfg, f, "/repo"),
+                C.prompt_challenge(cfg, f, "/repo", "/debate.md"),
+                C.prompt_defend(cfg, f, "/repo", "/debate.md"),
+            ]
+
+        on_prompts = worker_prompts()
+        section = notes.worker_notes_section(ws.work_dir("T").absolute(), f.fdir.absolute())
+        with mock.patch.object(C, "_digest", side_effect=capture):
+            on_fingerprint = C._verdict_fingerprint(cfg, f)
+        os.environ[notes.NOTES_ENV] = "off"
+        off_prompts = worker_prompts()
+        with mock.patch.object(C, "_digest", side_effect=capture):
+            off_fingerprint = C._verdict_fingerprint(cfg, f)
+
+        for on, off in zip(on_prompts, off_prompts, strict=True):
+            self.assertNotIn("Working Notes", off)
+            self.assertEqual(on.replace(section, "", 1), off)
+        self.assertNotEqual(on_fingerprint, off_fingerprint)
+        self.assertEqual(identities[0]["notes"], (P.PROMPTS_DIR / "optional/notes-worker.md").read_text())
+        # Off omits the key entirely, so fingerprints saved before notes existed stay valid.
+        self.assertNotIn("notes", identities[1])
+        self.assertEqual({key: value for key, value in identities[0].items() if key != "notes"}, identities[1])
+
+    def test_rules_off_restores_verdict_fingerprint(self) -> None:
+        patcher = mock.patch.dict(os.environ)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ[rules.RULES_ENV] = "on"
+        ws = self.seed("T", [])
+        cfg = self.cfg(ws, "T")
+        f = self.finding(ws, "T")
+        identities: list[dict[str, Any]] = []
+        real_digest = C._digest
+
+        def capture(value: Any) -> str:
+            if isinstance(value, dict) and "prompts" in value:
+                identities.append(value)
+            return real_digest(value)
+
+        with mock.patch.object(C, "_digest", side_effect=capture):
+            on_fingerprint = C._verdict_fingerprint(cfg, f)
+        os.environ[rules.RULES_ENV] = "off"
+        with mock.patch.object(C, "_digest", side_effect=capture):
+            off_fingerprint = C._verdict_fingerprint(cfg, f)
+
+        self.assertNotEqual(on_fingerprint, off_fingerprint)
+        # The template text, never a rendered path-bearing prompt.
+        self.assertEqual(identities[0]["rules"], (P.PROMPTS_DIR / "optional/rules.md").read_text())
+        # Off omits the key entirely, so fingerprints saved before rule pinning stay valid.
+        self.assertNotIn("rules", identities[1])
+        self.assertEqual({key: value for key, value in identities[0].items() if key != "rules"}, identities[1])
+        self.assertTrue(all("issue-fix.md" in identity["prompts"] for identity in identities))
+
     def test_parallel_prompts_assign_rr_queue_only_to_dispatcher(self) -> None:
         ws = self.seed("T", [])
         cfg = self.cfg(ws, "T")
@@ -2936,8 +4292,8 @@ class TestPromptExtraAndLog(ConfirmCase):
 
         prompt = C.prompt_reproduce(cfg, f, "/repo")
 
-        self.assertIn("installed Specula skill **bug-confirmation**", prompt)
-        self.assertIn("<!-- specula-skill:", prompt)
+        self.assertIn("installed Specular skill **bug-confirmation**", prompt)
+        self.assertIn("<!-- specular-skill:", prompt)
         self.assertIn(":bug-confirmation -->", prompt)
         self.assertNotIn("$bug-confirmation", prompt)
         self.assertNotIn("/skills/", prompt)
@@ -2980,6 +4336,26 @@ class TestPromptExtraAndLog(ConfirmCase):
 
 
 class TestCacheContracts(ConfirmCase):
+    def test_accepted_verdict_from_before_format_correction_stays_cached(self) -> None:
+        ws = self.seed("T", [])
+        cfg = self.cfg(ws, "T")
+        finding = self.finding(ws, "T")
+        prompts = C._prompt_sources()
+        prompts.pop("verdict-fix.md")
+        with mock.patch.object(C, "_prompt_sources", return_value=prompts):
+            C._save_verdict(C.Outcome(finding, "FALSE POSITIVE", True, 0, EVIDENCE), cfg)
+        self.assertIsNotNone(C._load_verdict(finding, cfg))
+
+    def test_accepted_verdict_from_before_lazy_worktree_stays_cached(self) -> None:
+        ws = self.seed("T", [])
+        cfg = self.cfg(ws, "T")
+        finding = self.finding(ws, "T")
+        prompts = C._prompt_sources()
+        prompts.pop("worktree-ready.md")
+        with mock.patch.object(C, "_prompt_sources", return_value=prompts):
+            C._save_verdict(C.Outcome(finding, "FALSE POSITIVE", True, 0, EVIDENCE), cfg)
+        self.assertIsNotNone(C._load_verdict(finding, cfg))
+
     def test_candidate_reorder_invalidates_bug_number_and_rr_link_cache(self) -> None:
         first = {"id": "MC-1", "source": "model-checking", "title": "one", "summary": "s"}
         second = {"id": "MC-2", "source": "model-checking", "title": "two", "summary": "s"}
@@ -3060,7 +4436,7 @@ class TestCacheContracts(ConfirmCase):
             (spec / "confirmation-generation.json").write_text('{"generation": 1}\n')
             self.assertEqual(C.run_parallel_confirmation(cfg), 0)
 
-        report = (spec.parent / "confirmed-bugs.md").read_text()
+        report = (spec.parent / ".confirmed-bugs.md").read_text()
         self.assertIn("MC-2", report)
         self.assertNotIn("MC-1", report)
         self.assertEqual(calls, ["consolidate", "MC-1", "consolidate", "MC-2"])
@@ -3137,7 +4513,13 @@ class TestCacheContracts(ConfirmCase):
         with mock.patch.object(C, "_skill_identity", return_value={"guide": "v1"}):
             C._write_candidate_cache(cfg, candidates)
             C._save_verdict(C.Outcome(finding, "FALSE POSITIVE", True, 0, EVIDENCE), cfg)
-            for field, value in (("model", "gpt-5.5"), ("model", ""), ("effort", "high"), ("effort", "")):
+            for field, value in (
+                ("model", "gpt-5.5"),
+                ("model", ""),
+                ("effort", "high"),
+                ("effort", ""),
+                ("codex_profile", "glm"),
+            ):
                 with self.subTest(field=field, value=value):
                     setattr(cfg, field, value)
                     self.assertFalse(C._candidate_cache_valid(cfg, candidates, None))
@@ -3146,10 +4528,19 @@ class TestCacheContracts(ConfirmCase):
                     self.assertTrue(C._candidate_cache_valid(cfg, candidates, None))
                     self.assertIsNotNone(C._load_verdict(finding, cfg))
 
+    def test_tuning_identity_records_codex_profile_only_when_selected(self) -> None:
+        cfg = C.ConfirmConfig(name="T", ws=Workspace(["T"]), adapter=Path("/x/codex.sh"), worktree=False)
+        self.assertNotIn("codex_profile", C._tuning_identity(cfg))
+        cfg.codex_profile = "glm"
+        self.assertEqual(C._tuning_identity(cfg)["codex_profile"], {"source": "specular", "value": "glm"})
+
     def test_tuning_identity_records_opencode_and_pi_environment_sources(self) -> None:
         cases = (
             ("opencode", "OPENCODE_MODEL", "zai/glm-5.2", "OPENCODE_EFFORT", "high"),
             ("pi", "PI_MODEL", "openai/gpt-5.5", "PI_EFFORT", "xhigh"),
+            ("agy", "AGY_MODEL", "gemini-4-neon-high", "AGY_EFFORT", "high"),
+            ("cursor-cli", "CURSOR_MODEL", "grok-4.7-low", "CURSOR_EFFORT", "low"),
+            ("kiro-cli", "KIRO_MODEL", "claude-sonnet-5.5", "KIRO_EFFORT", "high"),
         )
         for adapter, model_source, model_value, effort_source, effort_value in cases:
             with (
@@ -3264,7 +4655,7 @@ class TestCacheContracts(ConfirmCase):
 
         self.assertFalse(active.exists())
         self.assertEqual(list(rr_dir.rglob("RR-*.md")), [deferred])
-        report = (ws.work_dir("T") / "confirmed-bugs.md").read_text()
+        report = (ws.work_dir("T") / ".confirmed-bugs.md").read_text()
         self.assertIn("| 1 | MC-1 | DEFERRED (repair loop exhausted; RR-001 in deferred/) |", report)
         self.assertNotIn("- **Status**: PENDING REPAIR", report)
         self.assertIn("+ 0 pending-repair + 0 incomplete + 1 deferred", report)
@@ -3413,6 +4804,26 @@ class TestValidationContracts(ConfirmCase):
             f"- **Status**: {status}{detail_statuses}\n"
         )
 
+    @staticmethod
+    def _write_report_with_evidence_table(spec: Path) -> None:
+        """Entry 1's evidence quotes a table whose numeric rows look like disposition rows."""
+        (spec.parent / "confirmed-bugs.md").write_text(
+            "| Entry | Finding | Status | Counts as final bug? |\n"
+            "|---|---|---|---|\n"
+            "| 1 | MC-1 | PENDING REPAIR (RR-001) | no |\n"
+            "| 2 | CR-1 | REPRODUCED | yes |\n\n"
+            "## Entry 1: pending model finding\n\n"
+            "- **Finding ID**: MC-1\n"
+            "- **Status**: PENDING REPAIR (RR-001)\n\n"
+            "| Step | Action | Observation |\n"
+            "|---|---|---|\n"
+            "| 3 | `MCCancelOuter` | `task.cancel(true) returned true` |\n"
+            "| 4 | MC-1 | PENDING REPAIR (RR-009) |\n\n"
+            "## Entry 2: reproduced review finding\n\n"
+            "- **Finding ID**: CR-1\n"
+            "- **Status**: REPRODUCED\n"
+        )
+
     def test_structural_hygiene_still_enforced(self) -> None:
         # Kept (would break the per-finding fan-out): id filesystem-safe + unique,
         # source routable. Everything else was intentionally relaxed.
@@ -3482,7 +4893,7 @@ class TestValidationContracts(ConfirmCase):
     def test_expected_brief_scenarios_reads_scenario_headings(self) -> None:
         brief = Path(self.tmp) / "modeling-brief.md"
         brief.write_text("## Scenario 1: Current\n### Scenario 3: Current\n")
-        self.assertEqual(C._expected_brief_scenarios(brief), {"Scenario 1", "Scenario 3"})
+        self.assertEqual(C._expected_brief_scenarios(brief.parent), {"Scenario 1", "Scenario 3"})
 
     def test_mc_immutability_no_longer_enforced(self) -> None:
         # Relaxed: a changed source field / a missing counterexample no longer fails.
@@ -3513,6 +4924,81 @@ class TestValidationContracts(ConfirmCase):
                 self.assertEqual(C.run_parallel_confirmation(self.cfg(ws, f"T{rc}")), 1)
             verdict = ws.work_dir(f"T{rc}") / "confirmation" / "MC-1" / "verdict.json"
             self.assertFalse(verdict.exists())  # not cached
+
+    def test_empty_output_is_allowed_beside_a_test_but_output_alone_is_not_a_test(self) -> None:
+        ws = self.seed("T", [])
+        cfg = self.cfg(ws, "T")
+        finding = self.finding(ws, "T")
+        shared = ws.work_dir("T") / "repro"
+        shared.mkdir()
+        local = finding.fdir / "repro"
+        local.mkdir(parents=True)
+        for suffix in ("log", "stdout", "stderr", "out", "err", "output"):
+            (local / f"test_bugMC-1_build.{suffix}").touch()
+        (shared / "test_bugMC-1_run.log").write_text("execution output")
+        test = shared / "test_bugMC-1_case.c"
+        for missing in (True, False):
+            if not missing:
+                test.touch()
+            with self.assertRaises(C.InvalidAgentOutput):
+                C._validate_final_artifacts(cfg, finding, "REPRODUCED")
+        test.write_text("int main(void) { return 0; }")
+        outcome = C.Outcome(finding, "REPRODUCED", True, 0, EVIDENCE)
+        C._save_verdict(outcome, cfg)
+        self.assertIsNotNone(C._load_verdict(finding, cfg))
+        (local / "test_bugMC-1_build.log").write_text("changed")
+        self.assertIsNone(C._load_verdict(finding, cfg))
+
+    def test_reproduced_accepts_a_repro_written_under_the_finding_directory(self) -> None:
+        ws = self.seed("T", [{"id": "MC-1", "source": "model-checking", "title": "t", "summary": "s"}])
+        finding = self.finding(ws, "T")
+        repro = finding.fdir / "repro" / "test_bugMC-1_case.py"
+
+        def turn(*_args: object, **_kwargs: object) -> tuple[int, str]:
+            # `repro/...` resolved relative to the worker's finding directory.
+            repro.parent.mkdir(parents=True, exist_ok=True)
+            repro.write_text("assert True\n")
+            return (0, _response("REPRODUCED"))
+
+        with mock.patch.object(C, "run_agent_blocking", turn):
+            self.assertEqual(C.run_parallel_confirmation(self.cfg(ws, "T")), 0)
+        verdict = json.loads((finding.fdir / "verdict.json").read_text())
+        self.assertEqual(verdict["status"], "REPRODUCED")
+        self.assertEqual(list(verdict["artifacts"]["repro"]), [repro.name])
+        repro.write_text("")
+        with self.assertRaisesRegex(C.InvalidAgentOutput, "requires a non-empty"):
+            C._validate_final_artifacts(self.cfg(ws, "T"), finding, "REPRODUCED")
+        repro.unlink()
+        with self.assertRaisesRegex(C.InvalidAgentOutput, "requires a non-empty"):
+            C._validate_final_artifacts(self.cfg(ws, "T"), finding, "REPRODUCED")
+
+    def test_finding_does_not_own_the_repro_of_a_longer_id(self) -> None:
+        data = [{"id": fid, "source": "model-checking", "title": "t", "summary": "s"} for fid in ("MC-1", "MC-1_2")]
+        ws = self.seed("T", data)
+        cfg = self.cfg(ws, "T")
+        mc1, mc12 = C._findings_from_data(cfg, data)
+        repro = ws.work_dir("T") / "repro"
+
+        def turn(*_args: object, **kwargs: Any) -> tuple[int, str]:
+            repro.mkdir(exist_ok=True)
+            (repro / f"test_bug{kwargs['gate_work_dir'].name}_case.py").write_text("assert True\n")
+            return (0, _response("REPRODUCED"))
+
+        with mock.patch.object(C, "run_agent_blocking", turn):
+            self.assertEqual(C.run_parallel_confirmation(cfg), 0)
+        verdict = json.loads((mc1.fdir / "verdict.json").read_text())
+        self.assertEqual(list(verdict["artifacts"]["repro"]), ["test_bugMC-1_case.py"])
+
+        (mc1.fdir / "verdict.json").unlink()
+        rerun = _fake_turn_with_repro(ws, "T", "MC-1", _response("REPRODUCED"))
+        with mock.patch.object(C, "run_agent_blocking", rerun):
+            self.assertEqual(C.run_parallel_confirmation(cfg), 0)
+        self.assertTrue((repro / "test_bugMC-1_2_case.py").is_file())
+        self.assertIsNotNone(C._load_verdict(mc12, cfg))
+
+        (repro / "test_bugMC-1_2_case.py").write_text("assert 1\n")
+        self.assertIsNotNone(C._load_verdict(mc1, cfg))
+        self.assertIsNone(C._load_verdict(mc12, cfg))
 
     def test_rr_id_scans_deferred_and_never_overwrites(self) -> None:
         ws = self.seed("T", [])
@@ -3843,6 +5329,41 @@ class TestValidationContracts(ConfirmCase):
                 with self.assertRaisesRegex(C.InvalidRepairRequest, "invalid status"):
                     C.validate_report_repair_references(self.cfg(ws, rendered.replace(" ", "_")))
 
+    def test_prior_report_import_ignores_tables_inside_entry_evidence(self) -> None:
+        ws = self.seed("T", [])
+        self._write_report_with_evidence_table(ws.work_dir("T") / "spec")
+
+        catalog, outcomes = C._prior_report_catalog(self.cfg(ws, "T"))
+
+        self.assertEqual([item["id"] for item in catalog], ["MC-1", "CR-1"])
+        self.assertEqual(
+            [(o.bug_no, o.status, o.rr) for o in outcomes],
+            [(1, "PENDING REPAIR", "RR-001"), (2, "REPRODUCED", None)],
+        )
+        self.assertIn("task.cancel(true) returned true", outcomes[0].body)
+
+    def test_report_repair_readers_ignore_tables_inside_entry_evidence(self) -> None:
+        ws = self.seed("T", [])
+        spec = ws.work_dir("T") / "spec"
+        self._write_report_with_evidence_table(spec)
+        rr_dir = spec / "repair-requests"
+        rr_dir.mkdir()
+        (rr_dir / "RR-001.md").write_text(
+            C._merge_rr(
+                "RR-001",
+                "Bug 1",
+                "fallback.out",
+                TestMergeRR.AGENT_BODY,
+                finding_id="MC-1",
+                allocation_key="key",
+            )
+        )
+        cfg = self.cfg(ws, "T")
+
+        C.validate_report_repair_references(cfg)
+        self.assertEqual(C._legacy_rr_report_identity(cfg, "RR-001"), ("MC-1", "Bug 1"))
+        self.assertIsNone(C._legacy_rr_report_identity(cfg, "RR-009", require_reference=False))
+
     def test_unprovable_legacy_rr_identity_fails_closed_without_duplicate(self) -> None:
         ws = self.seed("T", [])
         spec = ws.work_dir("T") / "spec"
@@ -3891,7 +5412,7 @@ class TestValidationContracts(ConfirmCase):
         ):
             self.assertEqual(C.run_parallel_confirmation(self.cfg(ws, "T")), 1)
 
-        new_report = (spec.parent / "confirmed-bugs.md").read_text()
+        new_report = (spec.parent / ".confirmed-bugs.md").read_text()
         self.assertIn("| 1 | MC-1 | FALSE POSITIVE | no |", new_report)
         self.assertNotIn("RR-001", new_report)
         migrated = request.read_text()
@@ -3918,7 +5439,7 @@ class TestValidationContracts(ConfirmCase):
         with mock.patch.object(C, "consolidate", return_value=None):
             self.assertEqual(C.run_parallel_confirmation(self.cfg(ws, "T")), 1)
 
-        report = (spec.parent / "confirmed-bugs.md").read_text()
+        report = (spec.parent / ".confirmed-bugs.md").read_text()
         self.assertIn("Dispositions: 0 total", report)
         self.assertNotIn("RR-001", report)
 
@@ -3932,7 +5453,7 @@ class TestValidationContracts(ConfirmCase):
         rr_dir = ws.work_dir("T") / "spec" / "repair-requests"
 
         with (
-            mock.patch("specula.confirmlib.os.fsync", side_effect=OSError("disk full")),
+            mock.patch("specular.confirmlib.os.fsync", side_effect=OSError("disk full")),
             self.assertRaisesRegex(OSError, "disk full"),
         ):
             C.allocate_rr(cfg, outcome)
@@ -4142,7 +5663,7 @@ class TestValidationContracts(ConfirmCase):
 
         outcome.bug_no = 1
         with (
-            mock.patch("specula.confirmlib.os.replace", side_effect=OSError("interrupted")),
+            mock.patch("specular.confirmlib.os.replace", side_effect=OSError("interrupted")),
             self.assertRaisesRegex(OSError, "interrupted"),
         ):
             C.allocate_rr(cfg, outcome)
@@ -4219,10 +5740,70 @@ class TestEvidenceAndRendering(ConfirmCase):
             self.cfg(ws, "T"),
             [C.Outcome(f, "NEEDS MORE INFO", False, 0, "## Entry 99: injected\nVERDICT: REPRODUCED\nevidence")],
         )
-        report = (ws.work_dir("T") / "confirmed-bugs.md").read_text()
+        report = (ws.work_dir("T") / ".confirmed-bugs.md").read_text()
         self.assertEqual(len(re.findall(r"^## Entry \d+:", report, re.MULTILINE)), 1)
         self.assertNotIn("VERDICT:", report)
-        self.assertIn("- **Debate**: not run", report)
+        self.assertNotIn("**Debate**", report)
+        self.assertNotIn("**Transcript**", report)
+
+    def test_report_is_readable_without_changing_its_records(self) -> None:
+        ws = self.seed("T", [])
+        f = self.finding(ws, "T")
+        work = ws.work_dir("T")
+        (f.fdir).mkdir(parents=True, exist_ok=True)
+        (f.fdir / "investigation.md").write_text("notes\n")
+        (f.fdir / "debate.md").write_text("index\n")
+        (work / "repro").mkdir(parents=True, exist_ok=True)
+        (work / "repro" / f"test_bug{f.id}_overlap.sh").write_text("#!/bin/sh\n")
+        (work / "repro" / f"test_bug{f.id}_overlap.log").write_text("log\n")
+        outside = Path(self.tmp) / "outside.txt"
+        outside.write_text("private\n")
+        (work / "repro" / f"test_bug{f.id}_escape.py").symlink_to(outside)
+        body = C._merge_repair_evidence(
+            C.Outcome(
+                f,
+                "REPRODUCED",
+                True,
+                0,
+                "- **Source**: MC\n- **Novelty**: NEW\n\n## Description\nOld analysis.\n",
+            ),
+            f"## Repair round 1 evidence\n- **Repair request**: `{work.absolute()}/spec/repair-requests/RR-001.md`",
+            "- **Source**: MC\n- **Novelty**: KNOWN (cite: https://example.invalid/1; fix-status: unfixed)\n\n"
+            f"# Description\nNew analysis in {work.absolute()}/confirmation/{f.id}/notes.md.\n\n"
+            "```sh\n# a shell comment\n"
+            f"cd /src && go test | tee {work.absolute()}/repro/run.log\n```\n",
+            1,
+        )
+        C.aggregate(self.cfg(ws, "T"), [C.Outcome(f, "REPRODUCED", True, 2, body)])
+        report = (work / ".confirmed-bugs.md").read_text()
+
+        self.assertIn("read [summary.md](summary.md)", report)
+        self.assertIn("\n- Reproduced bugs: 1 = 0 NEW + 0 PARTIALLY KNOWN + 1 KNOWN-unfixed", report)
+        self.assertIn("\n- Dispositions: 1 total = 1 reproduced", report)
+        self.assertIn("- **Debate**: consensus in 2 round(s)", report)
+        self.assertIn(
+            f"- **Files**: [investigation](<confirmation/{f.id}/investigation.md>) · "
+            f"[overlap.sh](<repro/test_bug{f.id}_overlap.sh>) · [overlap.log](<repro/test_bug{f.id}_overlap.log>) · "
+            f"[debate](<confirmation/{f.id}/debate.md>)",
+            report,
+        )
+        self.assertNotIn("escape.py", report)
+        self.assertIn(f"New analysis in confirmation/{f.id}/notes.md.", report)
+        # Code keeps its absolute paths: a command there may run from another folder.
+        self.assertIn(f"`{work.absolute()}/spec/repair-requests/RR-001.md`", report)
+        self.assertIn(f"| tee {work.absolute()}/repro/run.log\n", report)
+        rendered = re.split(r"(?m)^## Entry \d+:.*$", report, maxsplit=1)[1]
+        prose = re.sub(r"(?ms)^```.*?^```", "", rendered)
+        self.assertEqual(re.findall(r"(?m)^#{1,2} .*", prose), [])
+        self.assertIn("### Description\nNew analysis", report)
+        self.assertIn("### Description\nOld analysis.", report)
+        self.assertIn("```sh\n# a shell comment\ncd /src", report)
+        earlier = report.index("Earlier investigation and repair evidence, before repair round 1:\n")
+        self.assertLess(earlier, report.index("Old analysis."))
+        self.assertLess(report.index("Old analysis."), report.index("Result after repair round 1:"))
+        self.assertLess(report.index("Result after repair round 1:"), report.index("New analysis"))
+        self.assertEqual(C._novelty(report), "KNOWN-unfixed")
+        self.assertEqual(C._nested_headings(rendered), rendered)
 
     def test_renderer_does_not_expand_placeholders_inside_values(self) -> None:
         root = Path(self.tmp) / "prompts"
@@ -4262,7 +5843,7 @@ class TestRepoIsolation(ConfirmCase):
 
     def _repo_cfg(self, repo: Path, *, worktree: bool) -> tuple[C.ConfirmConfig, mock.Mock]:
         ws = mock.Mock()
-        ws.work_dir.return_value = repo / ".specula-output"
+        ws.work_dir.return_value = repo / ".specular-output"
         cfg = C.ConfirmConfig(name="T", ws=ws, adapter=Path("/x"), repo_dir=str(repo), worktree=worktree)
         return cfg, ws
 
@@ -4308,7 +5889,7 @@ class TestRepoIsolation(ConfirmCase):
             ws.work_dir("T") / "confirmation" / "MC-1",
         )
         ambient = {
-            "SPECULA_SOURCE_SNAPSHOT": "1",
+            "SPECULAR_SOURCE_SNAPSHOT": "1",
             "GIT_DIR": str(external / ".git"),
             "GIT_WORK_TREE": str(external),
         }
@@ -4327,6 +5908,62 @@ class TestRepoIsolation(ConfirmCase):
             capture_output=True,
         ).stdout
         self.assertEqual(worktrees_after, worktrees_before)
+
+    def test_local_skill_links_are_not_confirmation_inputs(self) -> None:
+        from specular import registrations
+
+        repo = self._repo()
+        cfg, ws = self._repo_cfg(repo, worktree=True)
+        before = C._repo_cache_identity(cfg)
+        skills = repo / ".claude/skills"
+        skills.mkdir(parents=True)
+        link = skills / "code-analysis"
+        link.symlink_to(registrations.ROOT / "skills/code_analysis")
+        with mock.patch.object(registrations, "receipt", return_value=repo / "tracked.txt"):
+            self.assertEqual(before, C._repo_cache_identity(cfg))
+            f = C.Finding({"id": "MC-1", "source": "model-checking"}, ws.work_dir("T") / "confirmation" / "MC-1")
+            path, cleanup = C.setup_repo(cfg, f)
+            try:
+                self.assertFalse((Path(path) / link.relative_to(repo)).is_symlink())
+            finally:
+                cleanup()
+            self.assertTrue(link.is_symlink())
+            (skills / "other").symlink_to(link.readlink())
+            with self.assertRaisesRegex(C.ConfirmationFailed, "escapes"):
+                C._repo_cache_identity(cfg)
+
+    def test_nested_local_skills_are_not_confirmation_inputs(self) -> None:
+        from specular import registrations
+
+        repo = self._repo()
+        backend = repo / "services/backend"
+        backend.mkdir(parents=True)
+        (backend / "logic.py").write_text("pass\n")
+        self._commit(repo, "services/backend/logic.py")
+        cfg, ws = self._repo_cfg(backend, worktree=True)
+        skills = backend / ".agents/skills"
+        skills.mkdir(parents=True)
+        (skills / "custom.txt").write_text("mine")
+        before = C._repo_cache_identity(cfg)
+        link = skills / "code-analysis"
+        link.symlink_to(registrations.ROOT / "skills/code_analysis")
+        with self.assertRaisesRegex(C.ConfirmationFailed, "escapes"):
+            C._repo_cache_identity(cfg)
+        with mock.patch("specular.layout.state_dir", return_value=Path(self.tmp) / "state"):
+            registrations.remember(registrations.ROOT, skills)
+            self.assertEqual(before, C._repo_cache_identity(cfg))
+            finding = C.Finding({"id": "MC-1", "source": "model-checking"}, ws.work_dir("T") / "confirmation/MC-1")
+            path, cleanup = C.setup_repo(cfg, finding)
+            try:
+                copied = Path(path) / skills.relative_to(repo)
+                self.assertFalse((copied / link.name).is_symlink())
+                self.assertEqual((copied / "custom.txt").read_text(), "mine")
+            finally:
+                cleanup()
+            self.assertTrue(link.is_symlink())
+            (skills / "other").symlink_to(link.readlink())
+            with self.assertRaisesRegex(C.ConfirmationFailed, "escapes"):
+                C._repo_cache_identity(cfg)
 
     def test_local_cache_ignores_own_output_but_hashes_untracked_contents(self) -> None:
         repo = self._repo()
@@ -4499,6 +6136,7 @@ class TestRepoIsolation(ConfirmCase):
             self.assertEqual(first.status, "FALSE POSITIVE")
             self.assertEqual(json.loads((f.fdir / "verdict.json").read_text())["fingerprint"], original)
             self.assertIsNone(C._load_verdict(f, cfg))
+            cfg.clear_retry_runtime()  # the rerun below is a new Phase 4 run
             # Later bookkeeping and reloads must not rebind the old result.
             stored = C._load_stored_verdict(f)
             assert stored is not None
@@ -4523,15 +6161,15 @@ class TestRepoIsolation(ConfirmCase):
         repo = self._repo()
         cfg, ws = self._repo_cfg(repo, worktree=True)
         f = C.Finding({"id": "MC-1", "source": "model-checking"}, ws.work_dir("T") / "confirmation" / "MC-1")
-        setup = C.setup_repo
+        setup = C._setup_worktree
 
-        def changed(config: C.ConfirmConfig, finding: C.Finding) -> tuple[str, Callable[[], None]]:
-            result = setup(config, finding)
+        def changed(*args: Any, **kwargs: Any) -> tuple[str, Callable[[], None]]:
+            result = setup(*args, **kwargs)
             (repo / "tracked.txt").write_text("changed during setup\n")
             return result
 
         with (
-            mock.patch.object(C, "setup_repo", side_effect=changed),
+            mock.patch.object(C, "_setup_worktree", side_effect=changed),
             mock.patch.object(C, "run_agent_blocking") as agent,
         ):
             outcome = C.run_finding_safe(cfg, f)
@@ -4539,6 +6177,7 @@ class TestRepoIsolation(ConfirmCase):
         self.assertEqual(outcome.status, C.INCOMPLETE)
         self.assertFalse((f.fdir / "verdict.json").exists())
         self.assertFalse((f.fdir / "worktree").exists())
+        self.assertFalse(C._shared_worktree_base(cfg).exists())
 
     def test_resume_checkpoint_preserves_original_input_identity(self) -> None:
         repo = self._repo()
@@ -4556,6 +6195,57 @@ class TestRepoIsolation(ConfirmCase):
             (repo / "tracked.txt").write_text("changed while interrupted\n")
             C._persist_lease(cfg, f, restored)
             self.assertEqual(json.loads(C._lease_file(f).read_text())["fingerprint"], original)
+            with self.assertRaisesRegex(C.ConfirmationFailed, "inputs changed"):
+                C._load_lease(cfg, f)
+
+    def _abbreviated_index_fingerprint(self, cfg: C.ConfirmConfig, f: C.Finding) -> str:
+        """The fingerprint as computed before diff index names were hashed in full."""
+        run = subprocess.run
+
+        def abbreviated(args: list[str], *rest: Any, **kwargs: Any) -> Any:
+            return run([arg for arg in args if arg != "--full-index"], *rest, **kwargs)
+
+        with mock.patch("specular.confirmlib.subprocess.run", side_effect=abbreviated):
+            return C._verdict_fingerprint(cfg, f)
+
+    def test_cache_survives_longer_default_abbreviation(self) -> None:
+        repo = self._repo()
+        (repo / "tracked.txt").write_text("instrumented\n")
+        cfg, ws = self._repo_cfg(repo, worktree=True)
+        f = C.Finding({"id": "MC-1", "source": "model-checking"}, ws.work_dir("T") / "confirmation" / "MC-1")
+        C._save_verdict(C.Outcome(f, "FALSE POSITIVE", True, 0, EVIDENCE), cfg)
+        legacy = self._abbreviated_index_fingerprint(cfg, f)
+
+        # A fetch into the shared object store lengthens git's default abbreviation.
+        subprocess.run(["git", "-C", str(repo), "config", "core.abbrev", "12"], check=True)
+        self.assertNotEqual(self._abbreviated_index_fingerprint(cfg, f), legacy)
+        self.assertIsNotNone(C._load_verdict(f, cfg))
+
+    def test_fingerprint_with_abbreviated_index_names_stays_valid(self) -> None:
+        repo = self._repo()
+        (repo / "tracked.txt").write_text("instrumented\n")
+        cfg, ws = self._repo_cfg(repo, worktree=True)
+        f = C.Finding({"id": "MC-1", "source": "model-checking"}, ws.work_dir("T") / "confirmation" / "MC-1")
+        legacy = self._abbreviated_index_fingerprint(cfg, f)
+        self.assertNotEqual(legacy, C._verdict_fingerprint(cfg, f))
+        C._save_verdict(C.Outcome(f, "FALSE POSITIVE", True, 0, EVIDENCE, fingerprint=legacy), cfg)
+        root = Path(self.tmp)
+        resumelib.initialize_run(root)
+        resumelib.save_configuration(root, {"agent": "x"})
+        with mock.patch.dict(os.environ, {resumelib.INVOCATION_ENV: "first"}):
+            lease = cfg.acquire_finding_lease(f)
+            self.addCleanup(lease.cleanup)
+            lease.fingerprint = legacy
+            C._persist_lease(cfg, f, lease)
+
+            subprocess.run(["git", "-C", str(repo), "config", "core.abbrev", "9"], check=True)
+            cached = C._load_verdict(f, cfg)
+            assert cached is not None
+            self.assertEqual(cached.fingerprint, legacy)
+            self.assertEqual(C._load_lease(cfg, f).fingerprint, legacy)
+
+            (repo / "tracked.txt").write_text("changed\n")
+            self.assertIsNone(C._load_verdict(f, cfg))
             with self.assertRaisesRegex(C.ConfirmationFailed, "inputs changed"):
                 C._load_lease(cfg, f)
 
@@ -4588,19 +6278,229 @@ class TestRepoIsolation(ConfirmCase):
         self.assertFalse((f.fdir / "verdict.json").exists())
         self.assertEqual((repo / "tracked.txt").read_text(), "base\n")
 
-    def test_non_git_repo_never_falls_back_to_running_agent(self) -> None:
+    def _outside_commit_source(self, layout: str) -> tuple[Path, Path | None]:
+        """Return a source that no Git commit contains, and the repository around it if any."""
+        base = Path(self.tmp) / layout
+        repo: Path | None = None
+        if layout in ("ignored", "ignored-parent"):
+            repo = _git_repo(base)
+            (repo / ".gitignore").write_text("component/\nthird_party/\n")
+            source = repo / ("component" if layout == "ignored" else "third_party/component")
+            source.mkdir(parents=True)
+        else:
+            source = base
+            source.mkdir()
+            if layout == "uncommitted":
+                subprocess.run(["git", "init", "-q", str(source)], check=True)
+                repo = source
+        (source / "main.c").write_text("int main(void) { return 0; }\n")
+        (source / ".gitignore").write_text("build/\n")
+        (source / "build").mkdir()
+        (source / "build" / "main.o").write_text("object\n")
+        (source / "run.sh").write_text("#!/bin/sh\n")
+        (source / "run.sh").chmod(0o755)
+        (source / "sysinc").symlink_to("/usr/include")
+        (source / "alias.c").symlink_to("main.c")
+        dep = source / "vendor" / "dep"
+        dep.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(dep)], check=True)
+        (dep / "dep.c").write_text("committed dependency\n")
+        self._commit(dep, "dep.c")
+        fresh = source / "vendor" / "fresh"
+        fresh.mkdir()
+        subprocess.run(["git", "init", "-q", str(fresh)], check=True)
+        (fresh / "fresh.c").write_text("uncommitted dependency\n")
+        return source, repo
+
+    @staticmethod
+    def _worktree_list(repo: Path) -> bytes:
+        return subprocess.run(
+            ["git", "-C", str(repo), "worktree", "list", "--porcelain"], check=True, capture_output=True
+        ).stdout
+
+    def test_non_git_source_runs_agent_in_a_snapshot_worktree(self) -> None:
         repo = Path(self.tmp) / "not-git"
         repo.mkdir()
         source = repo / "source.c"
         source.write_text("original\n")
         cfg, ws = self._repo_cfg(repo, worktree=True)
         f = C.Finding({"id": "MC-1", "source": "model-checking"}, ws.work_dir("T") / "confirmation" / "MC-1")
-        with mock.patch.object(C, "run_agent_blocking") as run_agent:
+        seen: list[tuple[Path, str]] = []
+
+        def agent(_adapter: Path, prompt: str, *_args: object, **_kwargs: object) -> tuple[int, str]:
+            tree = Path(cfg._finding_leases[f.id].repo_for_agent)
+            seen.append((tree, prompt))
+            if len(seen) == 1:
+                return 0, "Need writable checkout to patch source.c.\nWORKTREE: REQUEST\n"
+            (tree / "source.c").write_text("patched by the agent\n")
+            return 0, _response("NEEDS MORE INFO")
+
+        with mock.patch.object(C, "run_agent_blocking", side_effect=agent):
             outcome = C.run_finding_safe(cfg, f)
-        run_agent.assert_not_called()
-        self.assertEqual((outcome.status, outcome.failure_code), (C.INCOMPLETE, 1))
-        self.assertIn("not a git checkout", (f.fdir / "error.txt").read_text())
+        self.assertEqual(outcome.status, "NEEDS MORE INFO")
+        [(initial_tree, initial_prompt), (tree, prompt)] = seen
+        self.assertTrue(C._is_shared_worktree_path(cfg, initial_tree))
+        self.assertIn("Specular snapshot of the source", initial_prompt)
+        self.assertIn(C.WORKTREE_REQUEST, initial_prompt)
+        self.assertTrue(tree.is_relative_to(f.fdir.absolute()))
+        self.assertIn("Specular snapshot of the source", prompt)
         self.assertEqual(source.read_text(), "original\n")
+        self.assertFalse((repo / ".git").exists())
+        self.assertTrue(initial_tree.is_dir())  # kept for reproduction scripts
+
+    def test_source_outside_a_commit_gets_isolated_snapshot_worktrees(self) -> None:
+        for layout in ("plain", "uncommitted", "ignored", "ignored-parent"):
+            with self.subTest(layout=layout):
+                source, repo = self._outside_commit_source(layout)
+                cfg, ws = self._repo_cfg(source, worktree=True)
+                ws.work_dir("T").mkdir()
+                (ws.work_dir("T") / "own-output.log").write_text("dispatcher output\n")
+                worktrees_before = self._worktree_list(repo) if repo else b""
+                trees: list[Path] = []
+                with contextlib.ExitStack() as stack:
+                    for fid in ("MC-1", "MC-2"):
+                        f = C.Finding({"id": fid, "source": "model-checking"}, ws.work_dir("T") / "confirmation" / fid)
+                        path, cleanup = C.setup_repo(cfg, f)
+                        stack.callback(cleanup)
+                        trees.append(Path(path))
+                    for tree in trees:
+                        self.assertTrue(C._is_snapshot_worktree(cfg, tree))
+                        self.assertEqual((tree / "main.c").read_text(), "int main(void) { return 0; }\n")
+                        self.assertTrue(os.access(tree / "run.sh", os.X_OK))
+                        self.assertEqual(os.readlink(tree / "sysinc"), "/usr/include")
+                        self.assertEqual(os.readlink(tree / "alias.c"), "main.c")
+                        self.assertEqual((tree / "vendor/dep/dep.c").read_text(), "committed dependency\n")
+                        self.assertEqual((tree / "vendor/fresh/fresh.c").read_text(), "uncommitted dependency\n")
+                        self.assertFalse((tree / "vendor/dep/.git").exists())
+                        self.assertFalse((tree / "build").exists())
+                        self.assertFalse((tree / ".specular-output").exists())
+                        self.assertFalse((tree / "tracked.txt").exists())
+                    (trees[0] / "main.c").write_text("finding one mutation\n")
+                    self.assertEqual((trees[1] / "main.c").read_text(), "int main(void) { return 0; }\n")
+                    self.assertEqual((source / "main.c").read_text(), "int main(void) { return 0; }\n")
+                self.assertFalse(any(tree.exists() for tree in trees))
+                if repo:
+                    self.assertEqual(self._worktree_list(repo), worktrees_before)
+                if layout == "plain":
+                    self.assertFalse((source / ".git").exists())
+                if layout == "uncommitted":
+                    head = subprocess.run(["git", "-C", str(source), "rev-parse", "--verify", "-q", "HEAD"])
+                    self.assertNotEqual(head.returncode, 0)
+
+    def test_snapshot_identity_follows_visible_source_content(self) -> None:
+        source, _repo = self._outside_commit_source("plain")
+        cfg, ws = self._repo_cfg(source, worktree=True)
+        ws.work_dir("T").mkdir()
+        f = C.Finding({"id": "MC-1", "source": "model-checking"}, ws.work_dir("T") / "confirmation" / "MC-1")
+        first = C._repo_cache_identity(cfg)
+        C._save_verdict(C.Outcome(f, "NEEDS MORE INFO", True, 0, EVIDENCE), cfg)
+        (ws.work_dir("T") / "own-output.log").write_text("dispatcher output\n")
+        (source / "build" / "main.o").write_text("rebuilt but ignored\n")
+        self.assertEqual(C._repo_cache_identity(cfg), first)
+        self.assertIsNotNone(C._load_verdict(f, cfg))
+
+        (source / "main.c").write_text("changed\n")
+        self.assertIsNone(C._load_verdict(f, cfg))
+        (source / "main.c").write_text("int main(void) { return 0; }\n")
+        self.assertEqual(C._repo_cache_identity(cfg), first)
+        self.assertIsNotNone(C._load_verdict(f, cfg))
+
+        seen = {first["head"]}
+        for change in (
+            lambda: (source / "run.sh").chmod(0o644),
+            lambda: (source / "new.c").write_text("added\n"),
+            lambda: (source / "alias.c").unlink(),
+            lambda: (source / "vendor" / "fresh" / "fresh.c").write_text("changed dependency\n"),
+        ):
+            change()
+            head = C._repo_cache_identity(cfg)["head"]
+            self.assertNotIn(head, seen)
+            seen.add(head)
+
+    def test_snapshot_repository_recovers_from_interrupted_writes(self) -> None:
+        source, _repo = self._outside_commit_source("plain")
+        cfg, _ws = self._repo_cfg(source, worktree=True)
+        store = C._snapshot_repo(cfg)
+        # Initialization interrupted after writing HEAD.
+        store.mkdir(parents=True)
+        (store / "HEAD").write_text("ref: refs/heads/master\n")
+        first = C._repo_cache_identity(cfg)
+        # An index write interrupted before its rename, and an unreadable index.
+        (store / "index.lock").write_text("")
+        self.assertEqual(C._repo_cache_identity(cfg), first)
+        (store / "index").write_bytes((store / "index").read_bytes()[:20])
+        self.assertEqual(C._repo_cache_identity(cfg), first)
+        # A config write interrupted in a valid repository.
+        (store / "config.lock").write_text("")
+        self.assertEqual(C._repo_cache_identity(cfg), first)
+
+    def test_unreadable_repository_state_is_reported_instead_of_snapshotted(self) -> None:
+        repo = _git_repo(Path(self.tmp) / "monorepo")
+        source = repo / "component"
+        source.mkdir()
+        (source / "Makefile").write_text("all:\n")
+        (repo / ".git" / "index").write_bytes(b"not an index")
+        cfg, ws = self._repo_cfg(source, worktree=True)
+        f = C.Finding({"id": "MC-1", "source": "model-checking"}, ws.work_dir("T") / "confirmation" / "MC-1")
+        with self.assertRaisesRegex(C.ConfirmationFailed, "repository state"):
+            C.setup_repo(cfg, f)
+        self.assertFalse(C._snapshot_repo(cfg).exists())
+
+    def test_untracked_directory_in_a_repository_keeps_the_repository_worktree(self) -> None:
+        repo = _git_repo(Path(self.tmp) / "monorepo")
+        source = repo / "component"
+        source.mkdir()
+        (source / "Makefile").write_text("include ../tracked.txt\n")
+        cfg, _ws = self._repo_cfg(source, worktree=True)
+        f = C.Finding({"id": "MC-1", "source": "model-checking"}, _ws.work_dir("T") / "confirmation" / "MC-1")
+        path, cleanup = C.setup_repo(cfg, f)
+        try:
+            tree = Path(path)
+            self.assertFalse(C._is_snapshot_worktree(cfg, tree))
+            self.assertEqual((tree / "tracked.txt").read_text(), "base\n")
+            self.assertEqual((tree / "component" / "Makefile").read_text(), "include ../tracked.txt\n")
+        finally:
+            cleanup()
+
+    def test_snapshot_worktree_resumes_and_is_removed_through_the_snapshot_repository(self) -> None:
+        source, _repo = self._outside_commit_source("plain")
+        cfg, ws = self._repo_cfg(source, worktree=True)
+        f = C.Finding({"id": "MC-1", "source": "model-checking"}, ws.work_dir("T") / "confirmation" / "MC-1")
+        root = Path(self.tmp)
+        resumelib.initialize_run(root)
+        resumelib.save_configuration(root, {"agent": "x"})
+        with mock.patch.dict(os.environ, {resumelib.INVOCATION_ENV: "first"}):
+            lease = cfg.acquire_finding_lease(f)
+            C._ensure_worktree(cfg, f, lease)
+            C._persist_lease(cfg, f, lease)
+            restored = C._load_lease(cfg, f)
+        tree = Path(restored.repo_for_agent)
+        self.assertEqual(tree, Path(lease.repo_for_agent))
+        store = C._snapshot_repo(cfg)
+        self.assertIn(os.fsencode(tree), self._worktree_list(store))
+        restored.cleanup()
+        self.assertFalse(tree.exists())
+        self.assertNotIn(os.fsencode(tree), self._worktree_list(store))
+
+        # A worktree retained from an earlier attempt is replaced.
+        _path, cleanup = C.setup_repo(cfg, f)
+        (source / "main.c").write_text("changed before the retry\n")
+        path, cleanup = C.setup_repo(cfg, f)
+        try:
+            self.assertEqual((Path(path) / "main.c").read_text(), "changed before the retry\n")
+        finally:
+            cleanup()
+
+    def test_worktree_from_a_commit_gets_no_snapshot_note(self) -> None:
+        repo = self._repo()
+        cfg, ws = self._repo_cfg(repo, worktree=True)
+        f = C.Finding({"id": "MC-1", "source": "model-checking"}, ws.work_dir("T") / "confirmation" / "MC-1")
+        path, cleanup = C.setup_repo(cfg, f)
+        try:
+            self.assertFalse(C._is_snapshot_worktree(cfg, Path(path)))
+            self.assertNotIn("Specular snapshot", C._context(cfg, f, path))
+        finally:
+            cleanup()
 
     def test_cleanup_failure_does_not_replace_active_rate_limit(self) -> None:
         repo = self._repo()
@@ -4613,7 +6513,7 @@ class TestRepoIsolation(ConfirmCase):
                     raise C.RateLimited("quota")
                 finally:
                     failed_remove = mock.Mock(returncode=1, stderr="remove failed")
-                    with mock.patch("specula.confirmlib.subprocess.run", return_value=failed_remove):
+                    with mock.patch("specular.confirmlib.subprocess.run", return_value=failed_remove):
                         cleanup()
         finally:
             subprocess.run(["git", "-C", str(repo), "worktree", "remove", "--force", str(f.fdir / "worktree")])
@@ -4632,7 +6532,7 @@ class TestRepoIsolation(ConfirmCase):
                 raise PermissionError("denied")
             real_rmtree(path, *args, **kwargs)
 
-        with mock.patch("specula.confirmlib.shutil.rmtree", side_effect=fail_stale):
+        with mock.patch("specular.confirmlib.shutil.rmtree", side_effect=fail_stale):
             path, cleanup = C.setup_repo(cfg, f)
         try:
             wt = Path(path)
@@ -4657,6 +6557,761 @@ class TestRepoIsolation(ConfirmCase):
             self.assertTrue((Path(second_path) / "tracked.txt").is_file())
         finally:
             cleanup()
+
+    def test_read_only_finding_uses_shared_worktree_without_per_finding_worktree(self) -> None:
+        repo = self._repo()
+        worktrees_before = self._worktree_list(repo)
+        cfg, ws = self._repo_cfg(repo, worktree=True)
+        f = C.Finding({"id": "MC-1", "source": "model-checking"}, ws.work_dir("T") / "confirmation" / "MC-1")
+        seen: list[tuple[Path, str]] = []
+
+        def agent(_adapter: Path, prompt: str, *_args: object, **_kwargs: object) -> tuple[int, str]:
+            seen.append((Path(cfg._finding_leases[f.id].repo_for_agent), prompt))
+            return 0, _response("ENV_LIMITED")
+
+        with mock.patch.object(C, "run_agent_blocking", side_effect=agent):
+            outcome = C.run_finding_safe(cfg, f)
+        self.assertEqual(outcome.status, "ENV_LIMITED")
+        [(seen_repo, prompt)] = seen
+        self.assertTrue(C._is_shared_worktree_path(cfg, seen_repo))
+        self.assertIn(C.WORKTREE_REQUEST, prompt)
+        self.assertFalse((f.fdir / "worktree").exists())
+        # Kept after the verdict: reproduction scripts may depend on it.
+        self.assertTrue(seen_repo.is_dir())
+        added = self._worktree_list(repo).removeprefix(worktrees_before)
+        self.assertEqual(added.count(b"worktree "), 1)
+        self.assertIn(os.fsencode(seen_repo), added)
+
+    def test_worktree_created_on_demand_and_resumes_native_session(self) -> None:
+        repo = self._repo()
+        cfg, ws = self._repo_cfg(repo, worktree=True)
+        f = C.Finding({"id": "MC-1", "source": "model-checking"}, ws.work_dir("T") / "confirmation" / "MC-1")
+        calls: list[tuple[str, Path | None, Path]] = []
+
+        def agent(
+            _adapter: Path,
+            prompt: str,
+            _prompt_file: Path,
+            log_file: Path,
+            *,
+            resume_from: Path | None = None,
+            **_kwargs: object,
+        ) -> tuple[int, str]:
+            lease = cfg._finding_leases[f.id]
+            calls.append((prompt, resume_from, Path(lease.repo_for_agent)))
+            if len(calls) == 1:
+                log_file.with_suffix(".resume.json").write_text('{"session": "s1"}\n')
+                return 0, "Need to patch source to trigger race.\nWORKTREE: REQUEST\n"
+            (Path(lease.repo_for_agent) / "tracked.txt").write_text("patched in worktree\n")
+            return 0, _response("ENV_LIMITED")
+
+        with mock.patch.object(C, "run_agent_blocking", side_effect=agent):
+            outcome = C.run_finding_safe(cfg, f)
+        self.assertEqual(outcome.status, "ENV_LIMITED")
+        self.assertEqual(len(calls), 2)
+        first_prompt, first_resume, first_repo = calls[0]
+        second_prompt, second_resume, second_repo = calls[1]
+        self.assertIsNone(first_resume)
+        self.assertTrue(C._is_shared_worktree_path(cfg, first_repo))
+        self.assertIn(C.WORKTREE_REQUEST, first_prompt)
+        self.assertEqual(second_resume, f.fdir / "turn01_A.resume.json")
+        self.assertTrue(second_repo.is_relative_to(f.fdir.absolute()))
+        self.assertNotIn(C.WORKTREE_REQUEST, second_prompt)
+        self.assertNotIn("Previous read-only turn log:", second_prompt)
+        self.assertEqual((repo / "tracked.txt").read_text(), "base\n")
+        self.assertEqual((second_repo / "tracked.txt").read_text(), "patched in worktree\n")
+        self.assertTrue(first_repo.is_dir())
+        self.assertEqual((first_repo / "tracked.txt").read_text(), "base\n")
+
+    def test_worktree_continuation_without_native_session_includes_fallback_context(self) -> None:
+        repo = self._repo()
+        cfg, ws = self._repo_cfg(repo, worktree=True)
+        f = C.Finding({"id": "MC-1", "source": "model-checking"}, ws.work_dir("T") / "confirmation" / "MC-1")
+        prompts: list[str] = []
+
+        def agent(
+            _adapter: Path, prompt: str, *_args: object, resume_from: Path | None = None, **_kwargs: object
+        ) -> tuple[int, str]:
+            prompts.append(prompt)
+            if len(prompts) == 1:
+                self.assertIsNone(resume_from)
+                return 0, "WORKTREE: REQUEST\n"
+            self.assertIsNone(resume_from)
+            return 0, _response("ENV_LIMITED")
+
+        with mock.patch.object(C, "run_agent_blocking", side_effect=agent):
+            outcome = C.run_finding_safe(cfg, f)
+        self.assertEqual(outcome.status, "ENV_LIMITED")
+        self.assertEqual(len(prompts), 2)
+        self.assertIn("Previous read-only turn log:", prompts[1])
+        self.assertIn("## This finding", prompts[1])
+
+    def test_manual_resume_mid_worktree_continuation_reuses_provisioned_worktree(self) -> None:
+        ws = self.seed("T", [{"id": "MC-1", "source": "model-checking", "title": "t", "summary": "s"}])
+        root = Path(self.tmp)
+        repo = _git_repo(root / "repo")
+        adapter = root / "lazy-wt-resume.sh"
+        adapter.write_text(
+            "#!/bin/sh\n"
+            "set -eu\n"
+            "prompt= log= resume=\n"
+            'for arg do case "$arg" in\n'
+            "  --prompt-file=*) prompt=${arg#*=} ;;\n"
+            "  --log=*) log=${arg#*=} ;;\n"
+            "  --resume-state=*) resume=${arg#*=} ;;\n"
+            "esac; done\n"
+            'case "$(basename "$prompt")" in\n'
+            "  turn01_A.prompt.md)\n"
+            '    printf x >> "$CAPTURE/a-count"\n'
+            '    printf s1 > "$resume"\n'
+            '    printf \'Need writable tree.\\nWORKTREE: REQUEST\\n\' | tee "$log" > "${log%.log}.last-message.txt"\n'
+            "    ;;\n"
+            "  turn01_A-worktree.prompt.md)\n"
+            '    printf x >> "$CAPTURE/wt-count"\n'
+            '    attempt=$(wc -c < "$CAPTURE/wt-count" | tr -d " ")\n'
+            '    if [ "$attempt" -eq 1 ]; then\n'
+            "      repo=$(sed -n 's/^- Source repo (build\\/run here): //p' \"$prompt\" | head -n 1)\n"
+            '      printf \'%s\\n\' "$repo" > "$CAPTURE/wt-repo"\n'
+            '      printf partial > "$repo/wip-marker"\n'
+            '      printf s1-wt > "$resume"\n'
+            '      printf "rate limited\\n" > "$log"\n'
+            "      exit 75\n"
+            "    fi\n"
+            '    test "$(cat "$resume")" = s1-wt\n'
+            '    repo=$(cat "$CAPTURE/wt-repo")\n'
+            '    test -f "$repo/wip-marker"\n'
+            '    printf \'%s\\n\' "$ADAPTER_SUCCESS_TEXT" | tee "$log" > "${log%.log}.last-message.txt"\n'
+            "    ;;\n"
+            "  *) exit 97 ;;\n"
+            "esac\n"
+        )
+        adapter.chmod(0o755)
+        resumelib.initialize_run(root)
+        resumelib.save_configuration(root, {"agent": adapter.stem})
+        cfg = C.ConfirmConfig(name="T", ws=ws, adapter=adapter, repo_dir=str(repo), worktree=True, max_parallel=1)
+        with mock.patch.dict(
+            os.environ,
+            {
+                "CAPTURE": str(root),
+                "ADAPTER_SUCCESS_TEXT": _response("ENV_LIMITED"),
+                resumelib.INVOCATION_ENV: "invocation-1",
+            },
+            clear=False,
+        ):
+            os.environ.pop(resumelib.MANUAL_ENV, None)
+            os.environ.pop(resumelib.FRESH_ENV, None)
+            self.assertEqual(C.run_parallel_confirmation(cfg), 75)
+            lease_checkpoint = ws.work_dir("T") / "confirmation" / "MC-1" / ".resume-lease.json"
+            doc = json.loads(lease_checkpoint.read_text())
+            self.assertTrue(doc["worktree"])
+            self.assertIsNotNone(doc["worktree_continuation"])
+
+            os.environ[resumelib.INVOCATION_ENV] = "invocation-2"
+            _start_new_process(self)
+            os.environ[resumelib.MANUAL_ENV] = "1"
+            resumed_cfg = C.ConfirmConfig(
+                name="T", ws=ws, adapter=adapter, repo_dir=str(repo), worktree=True, max_parallel=1
+            )
+            self.assertEqual(C.run_parallel_confirmation(resumed_cfg), 0)
+
+        self.assertEqual((root / "a-count").read_text(), "x")
+        self.assertEqual((root / "wt-count").read_text(), "xx")
+        self.assertFalse((repo / "wip-marker").exists())
+
+    def test_debate_turn_can_request_worktree_lazily(self) -> None:
+        repo = self._repo()
+        cfg, ws = self._repo_cfg(repo, worktree=True)
+        cfg.debate = True
+        cfg.rounds = 1
+        f = C.Finding({"id": "MC-1", "source": "model-checking"}, ws.work_dir("T") / "confirmation" / "MC-1")
+        repos_seen: list[Path] = []
+
+        def agent(_adapter: Path, _prompt: str, *_args: object, **_kwargs: object) -> tuple[int, str]:
+            lease = cfg._finding_leases[f.id]
+            repos_seen.append(Path(lease.repo_for_agent))
+            if len(repos_seen) == 1:
+                return 0, _response("ENV_LIMITED")
+            if len(repos_seen) == 2:
+                return 0, "Need isolated build to challenge.\nWORKTREE: REQUEST\n"
+            return 0, _response("ENV_LIMITED")
+
+        with mock.patch.object(C, "run_agent_blocking", side_effect=agent):
+            outcome = C.run_finding_safe(cfg, f)
+        self.assertEqual(outcome.status, "ENV_LIMITED")
+        self.assertEqual(len(repos_seen), 3)
+        self.assertTrue(C._is_shared_worktree_path(cfg, repos_seen[0]))
+        self.assertEqual(repos_seen[1].resolve(), repos_seen[0].resolve())
+        self.assertTrue(repos_seen[2].is_relative_to(f.fdir.absolute()))
+
+    def test_repeated_worktree_request_after_provisioning_fails_without_looping(self) -> None:
+        repo = self._repo()
+        cfg, ws = self._repo_cfg(repo, worktree=True)
+        f = C.Finding({"id": "MC-1", "source": "model-checking"}, ws.work_dir("T") / "confirmation" / "MC-1")
+        with mock.patch.object(C, "run_agent_blocking", return_value=(0, "WORKTREE: REQUEST\n")) as run_agent:
+            outcome = C.run_finding_safe(cfg, f)
+        self.assertEqual(run_agent.call_count, 2)
+        self.assertEqual(outcome.status, C.INCOMPLETE)
+        self.assertIn("no canonical VERDICT", (f.fdir / "error.txt").read_text())
+
+    def test_verdict_fix_after_worktree_continuation_resumes_worktree_session(self) -> None:
+        repo = self._repo()
+        cfg, ws = self._repo_cfg(repo, worktree=True)
+        f = C.Finding({"id": "MC-1", "source": "model-checking"}, ws.work_dir("T") / "confirmation" / "MC-1")
+        resumes: list[Path | None] = []
+
+        def agent(
+            _adapter: Path,
+            _prompt: str,
+            _prompt_file: Path,
+            log_file: Path,
+            *,
+            resume_from: Path | None = None,
+            **_kwargs: object,
+        ) -> tuple[int, str]:
+            resumes.append(resume_from)
+            if len(resumes) == 1:
+                log_file.with_suffix(".resume.json").write_text('{"session": "a1"}\n')
+                return 0, "WORKTREE: REQUEST\n"
+            if len(resumes) == 2:
+                log_file.with_suffix(".resume.json").write_text('{"session": "a1-wt"}\n')
+                return 0, EVIDENCE  # substantive evidence, missing VERDICT line
+            return 0, "VERDICT: ENV_LIMITED\n"
+
+        with mock.patch.object(C, "run_agent_blocking", side_effect=agent):
+            outcome = C.run_finding_safe(cfg, f)
+        self.assertEqual(outcome.status, "ENV_LIMITED")
+        self.assertEqual(
+            resumes,
+            [
+                None,
+                f.fdir / "turn01_A.resume.json",
+                f.fdir / "turn01_A-worktree.resume.json",
+            ],
+        )
+
+    def test_parallel_findings_share_one_read_only_worktree_and_keep_it(self) -> None:
+        ws = self.seed(
+            "T",
+            [
+                {"id": "MC-1", "source": "model-checking", "title": "read-only", "summary": "s1"},
+                {"id": "MC-2", "source": "model-checking", "title": "needs-write", "summary": "s2"},
+            ],
+        )
+        repo = _git_repo(Path(self.tmp) / "repo")
+        cfg = C.ConfirmConfig(
+            name="T",
+            ws=ws,
+            adapter=Path("/x"),
+            repo_dir=str(repo),
+            worktree=True,
+            max_parallel=2,
+        )
+        seen: dict[str, list[Path]] = {"MC-1": [], "MC-2": []}
+
+        def agent(
+            _adapter: Path, _prompt: str, _prompt_file: Path, log_file: Path, **_kwargs: object
+        ) -> tuple[int, str]:
+            fid = log_file.parent.name
+            tree = Path(cfg._finding_leases[fid].repo_for_agent)
+            seen[fid].append(tree)
+            if fid == "MC-2" and len(seen[fid]) == 1:
+                return 0, "Need writable checkout.\nWORKTREE: REQUEST\n"
+            if fid == "MC-2":
+                (tree / "tracked.txt").write_text("mc2 mutation\n")
+            return 0, _response("ENV_LIMITED")
+
+        with mock.patch.object(C, "run_agent_blocking", side_effect=agent):
+            self.assertEqual(C.run_parallel_confirmation(cfg), 0)
+
+        self.assertEqual(len(seen["MC-1"]), 1)
+        self.assertEqual(len(seen["MC-2"]), 2)
+        self.assertEqual(seen["MC-1"][0].resolve(), seen["MC-2"][0].resolve())
+        self.assertTrue(C._is_shared_worktree_path(cfg, seen["MC-1"][0]))
+        self.assertTrue(seen["MC-1"][0].is_dir())
+        self.assertFalse((ws.work_dir("T") / "confirmation" / "MC-1" / "worktree").exists())
+        self.assertTrue((ws.work_dir("T") / "confirmation" / "MC-2" / "worktree").is_dir())
+        self.assertEqual(
+            (ws.work_dir("T") / "confirmation" / "MC-2" / "worktree" / "tracked.txt").read_text(), "mc2 mutation\n"
+        )
+        self.assertEqual((repo / "tracked.txt").read_text(), "base\n")
+
+    def test_user_edits_during_phase4_do_not_break_on_demand_worktree(self) -> None:
+        repo = self._repo()
+        (repo / "local.txt").write_text("original untracked\n")
+        cfg, ws = self._repo_cfg(repo, worktree=True)
+        f = C.Finding({"id": "MC-1", "source": "model-checking"}, ws.work_dir("T") / "confirmation" / "MC-1")
+        original_fp = C._verdict_fingerprint(cfg, f)
+        observed: list[tuple[str, str]] = []
+
+        def agent(_adapter: Path, _prompt: str, *_args: object, **_kwargs: object) -> tuple[int, str]:
+            tree = Path(cfg._finding_leases[f.id].repo_for_agent)
+            observed.append(((tree / "tracked.txt").read_text(), (tree / "local.txt").read_text()))
+            if len(observed) == 1:
+                # User edits and commits in their own checkout while confirmation is running.
+                (repo / "tracked.txt").write_text("user edit\n")
+                self._commit(repo, "tracked.txt")
+                (repo / "local.txt").write_text("user untracked edit\n")
+                return 0, "Need writable checkout.\nWORKTREE: REQUEST\n"
+            (tree / "tracked.txt").write_text("agent patch\n")
+            return 0, _response("ENV_LIMITED")
+
+        with mock.patch.object(C, "run_agent_blocking", side_effect=agent):
+            outcome = C.run_finding_safe(cfg, f)
+
+        self.assertEqual(outcome.status, "ENV_LIMITED")
+        self.assertEqual(observed, [("base\n", "original untracked\n"), ("base\n", "original untracked\n")])
+        self.assertEqual(json.loads((f.fdir / "verdict.json").read_text())["fingerprint"], original_fp)
+        # Later run sees the user's edits and misses the cache.
+        self.assertIsNone(C._load_verdict(f, cfg))
+        self.assertEqual((repo / "tracked.txt").read_text(), "user edit\n")
+
+    def test_user_edits_to_non_git_source_do_not_break_on_demand_snapshot_worktree(self) -> None:
+        repo = Path(self.tmp) / "plain-edit"
+        repo.mkdir()
+        (repo / "source.c").write_text("v1\n")
+        cfg, ws = self._repo_cfg(repo, worktree=True)
+        f = C.Finding({"id": "MC-1", "source": "model-checking"}, ws.work_dir("T") / "confirmation" / "MC-1")
+        seen: list[str] = []
+
+        def agent(_adapter: Path, _prompt: str, *_args: object, **_kwargs: object) -> tuple[int, str]:
+            tree = Path(cfg._finding_leases[f.id].repo_for_agent)
+            seen.append((tree / "source.c").read_text())
+            if len(seen) == 1:
+                (repo / "source.c").write_text("v2 by user\n")
+                return 0, "WORKTREE: REQUEST\n"
+            (tree / "source.c").write_text("patched\n")
+            return 0, _response("ENV_LIMITED")
+
+        with mock.patch.object(C, "run_agent_blocking", side_effect=agent):
+            outcome = C.run_finding_safe(cfg, f)
+
+        self.assertEqual(outcome.status, "ENV_LIMITED")
+        self.assertEqual(seen, ["v1\n", "v1\n"])
+        self.assertEqual((repo / "source.c").read_text(), "v2 by user\n")
+
+    def test_stale_worktree_log_is_ignored_when_rerun_stays_read_only(self) -> None:
+        repo = self._repo()
+        cfg, ws = self._repo_cfg(repo, worktree=True)
+        cfg.debate = True
+        cfg.rounds = 1
+        f = C.Finding({"id": "MC-1", "source": "model-checking"}, ws.work_dir("T") / "confirmation" / "MC-1")
+        f.fdir.mkdir(parents=True)
+        stale_log = f.fdir / "turn01_A-worktree.log"
+        stale_log.write_text("stale worktree log from an older run\n")
+        stale_resume = f.fdir / "turn01_A-worktree.resume.json"
+        stale_resume.write_text('{"session": "stale"}\n')
+
+        def agent(
+            _adapter: Path,
+            _prompt: str,
+            _prompt_file: Path,
+            log_file: Path,
+            **_kwargs: object,
+        ) -> tuple[int, str]:
+            text = _response("ENV_LIMITED")
+            log_file.write_text(text)
+            return 0, text
+
+        with mock.patch.object(C, "run_agent_blocking", side_effect=agent):
+            outcome = C.run_finding_safe(cfg, f)
+
+        self.assertEqual(outcome.status, "ENV_LIMITED")
+        debate_text = (f.fdir / "debate.md").read_text()
+        self.assertIn("turn01_A.log", debate_text)
+        self.assertNotIn("turn01_A-worktree.log", debate_text)
+
+    def test_read_only_repro_still_runs_after_confirmation_and_rerun_refreshes_snapshot(self) -> None:
+        ws = self.seed("T", [{"id": "MC-1", "source": "model-checking", "title": "t", "summary": "s"}])
+        repo = _git_repo(Path(self.tmp) / "repo")
+        (repo / "example_math.py").write_text("def add(a, b):\n    return a - b\n")
+        self._commit(repo, "example_math.py")
+        script = ws.work_dir("T") / "repro" / "test_bugMC-1_sum.py"
+        seen: list[tuple[Path, str]] = []
+
+        def replay() -> subprocess.CompletedProcess[str]:
+            return subprocess.run([sys.executable, "-B", str(script)], capture_output=True, text=True, timeout=30)
+
+        def agent(*_args: object, **_kwargs: object) -> tuple[int, str]:
+            tree = Path(cfg._finding_leases["MC-1"].repo_for_agent)
+            seen.append((tree, (tree / "example_math.py").read_text()))
+            script.parent.mkdir(parents=True, exist_ok=True)
+            script.write_text(
+                f"import sys\nsys.path.insert(0, {str(tree)!r})\nfrom example_math import add\nprint(add(3, 2))\n"
+            )
+            observed = replay()
+            return 0, _response("REPRODUCED", f"add(3, 2) printed {observed.stdout.strip()}")
+
+        cfg = C.ConfirmConfig(name="T", ws=ws, adapter=Path("/x"), repo_dir=str(repo), worktree=True, max_parallel=1)
+        with mock.patch.object(C, "run_agent_blocking", side_effect=agent):
+            self.assertEqual(C.run_parallel_confirmation(cfg), 0)
+        [(shared, _)] = seen
+        self.assertTrue(C._is_shared_worktree_path(cfg, shared))
+        observed = replay()
+        self.assertEqual(observed.returncode, 0, observed.stderr)
+        self.assertEqual(observed.stdout.strip(), "1")
+
+        # The next Phase 4 run snapshots the changed source at the same path.
+        (repo / "example_math.py").write_text("def add(a, b):\n    return a + b\n")
+        self._commit(repo, "example_math.py")
+        cfg = C.ConfirmConfig(name="T", ws=ws, adapter=Path("/x"), repo_dir=str(repo), worktree=True, max_parallel=1)
+        with mock.patch.object(C, "run_agent_blocking", side_effect=agent):
+            self.assertEqual(C.run_parallel_confirmation(cfg), 0)
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(seen[1][0].resolve(), shared.resolve())
+        self.assertIn("a + b", seen[1][1])
+        self.assertEqual(self._worktree_list(repo).count(b"worktree "), 2)  # the checkout + one shared tree
+
+    def test_force_added_ignored_file_reaches_on_demand_worktree(self) -> None:
+        ws = self.seed("T", [{"id": "MC-1", "source": "model-checking", "title": "t", "summary": "s"}])
+        repo = _git_repo(Path(self.tmp) / "repo")
+        (repo / ".gitignore").write_text("generated/\n")
+        self._commit(repo, ".gitignore")
+        (repo / "generated").mkdir()
+        (repo / "generated" / "bindings.py").write_text("N = 4\n")
+        subprocess.run(["git", "-C", str(repo), "add", "-f", "generated/bindings.py"], check=True)
+        seen: list[tuple[Path, str | None]] = []
+
+        def agent(*_args: object, **_kwargs: object) -> tuple[int, str]:
+            tree = Path(cfg._finding_leases["MC-1"].repo_for_agent)
+            target = tree / "generated" / "bindings.py"
+            seen.append((tree, target.read_text() if target.exists() else None))
+            if len(seen) == 1:
+                return 0, "Need to build in tree.\nWORKTREE: REQUEST\n"
+            return 0, _response("ENV_LIMITED")
+
+        cfg = C.ConfirmConfig(name="T", ws=ws, adapter=Path("/x"), repo_dir=str(repo), worktree=True, max_parallel=1)
+        with mock.patch.object(C, "run_agent_blocking", side_effect=agent):
+            self.assertEqual(C.run_parallel_confirmation(cfg), 0)
+        [(shared, in_shared), (writable, in_writable)] = seen
+        self.assertTrue(C._is_shared_worktree_path(cfg, shared))
+        self.assertTrue(writable.is_relative_to(ws.work_dir("T").absolute() / "confirmation" / "MC-1"))
+        self.assertEqual([in_shared, in_writable], ["N = 4\n", "N = 4\n"])
+
+    def test_writable_worktree_ignores_stray_edits_in_shared_worktree(self) -> None:
+        ws = self.seed(
+            "T",
+            [
+                {"id": "MC-1", "source": "model-checking", "title": "stray", "summary": "s1"},
+                {"id": "MC-2", "source": "model-checking", "title": "writer", "summary": "s2"},
+            ],
+        )
+        repo = _git_repo(Path(self.tmp) / "repo")
+        (repo / "tracked.txt").write_text("user local edit\n")
+        (repo / "untracked.txt").write_text("user untracked file\n")
+        trees: list[Path] = []
+
+        def agent(
+            _adapter: Path, _prompt: str, _prompt_file: Path, log_file: Path, **_kwargs: object
+        ) -> tuple[int, str]:
+            fid = log_file.parent.name
+            tree = Path(cfg._finding_leases[fid].repo_for_agent)
+            if fid == "MC-1":  # a read-only turn that does not stay read-only
+                subprocess.run(["git", "-C", str(tree), "stash"], check=True, capture_output=True)
+                (tree / "scratch.py").write_text("print('scratch')\n")
+                return 0, _response("ENV_LIMITED")
+            trees.append(tree)
+            if len(trees) == 1:
+                return 0, "Need writable checkout.\nWORKTREE: REQUEST\n"
+            return 0, _response("ENV_LIMITED")
+
+        cfg = C.ConfirmConfig(name="T", ws=ws, adapter=Path("/x"), repo_dir=str(repo), worktree=True, max_parallel=1)
+        with mock.patch.object(C, "run_agent_blocking", side_effect=agent):
+            self.assertEqual(C.run_parallel_confirmation(cfg), 0)
+        [shared, writable] = trees
+        self.assertTrue(C._is_shared_worktree_path(cfg, shared))
+        self.assertEqual((writable / "tracked.txt").read_text(), "user local edit\n")
+        self.assertEqual((writable / "untracked.txt").read_text(), "user untracked file\n")
+        self.assertFalse((writable / "scratch.py").exists())
+
+    def test_nested_checkout_file_matching_gitignore_reaches_on_demand_worktree(self) -> None:
+        ws = self.seed("T", [{"id": "MC-1", "source": "model-checking", "title": "t", "summary": "s"}])
+        repo = _git_repo(Path(self.tmp) / "repo")
+        nested = repo / "vendor"
+        subprocess.run(["git", "init", "-q", str(nested)], check=True)
+        (nested / ".gitignore").write_text("*.gen\n")
+        (nested / "lib.c").write_text("int x;\n")
+        (nested / "table.gen").write_text("generated but tracked\n")
+        subprocess.run(["git", "-C", str(nested), "add", ".gitignore", "lib.c"], check=True)
+        subprocess.run(["git", "-C", str(nested), "add", "-f", "table.gen"], check=True)
+        self._commit(nested, ".gitignore")
+        seen: list[bool] = []
+
+        def agent(*_args: object, **_kwargs: object) -> tuple[int, str]:
+            tree = Path(cfg._finding_leases["MC-1"].repo_for_agent)
+            seen.append((tree / "vendor" / "table.gen").is_file())
+            if len(seen) == 1:
+                return 0, "Need writable checkout.\nWORKTREE: REQUEST\n"
+            return 0, _response("ENV_LIMITED")
+
+        cfg = C.ConfirmConfig(name="T", ws=ws, adapter=Path("/x"), repo_dir=str(repo), worktree=True, max_parallel=1)
+        with mock.patch.object(C, "run_agent_blocking", side_effect=agent):
+            self.assertEqual(C.run_parallel_confirmation(cfg), 0)
+        self.assertEqual(seen, [True, True])
+
+    def test_writable_worktree_without_snapshot_record_copies_shared_state(self) -> None:
+        ws = self.seed("T", [{"id": "MC-1", "source": "model-checking", "title": "t", "summary": "s"}])
+        repo = _git_repo(Path(self.tmp) / "repo")
+        (repo / "tracked.txt").write_text("user local edit\n")
+        trees: list[Path] = []
+
+        def agent(*_args: object, **_kwargs: object) -> tuple[int, str]:
+            tree = Path(cfg._finding_leases["MC-1"].repo_for_agent)
+            trees.append(tree)
+            if len(trees) == 1:
+                self.assertIsNotNone(C._load_shared_record(tree))
+                shutil.rmtree(C._shared_record_dir(tree))  # e.g. a record lost before a resume
+                return 0, "Need writable checkout.\nWORKTREE: REQUEST\n"
+            return 0, _response("ENV_LIMITED")
+
+        cfg = C.ConfirmConfig(name="T", ws=ws, adapter=Path("/x"), repo_dir=str(repo), worktree=True, max_parallel=1)
+        with mock.patch.object(C, "run_agent_blocking", side_effect=agent):
+            self.assertEqual(C.run_parallel_confirmation(cfg), 0)
+        self.assertEqual((trees[1] / "tracked.txt").read_text(), "user local edit\n")
+
+    def test_manual_resume_after_unaccepted_worktree_turn_resumes_worktree_session(self) -> None:
+        ws = self.seed("T", [{"id": "MC-1", "source": "model-checking", "title": "t", "summary": "s"}])
+        root = Path(self.tmp)
+        repo = _git_repo(root / "repo")
+        adapter = root / "worktree-turn-resume.sh"
+        adapter.write_text(
+            "#!/bin/sh\n"
+            "set -eu\n"
+            "prompt= log= resume=\n"
+            'for arg do case "$arg" in\n'
+            "  --prompt-file=*) prompt=${arg#*=} ;;\n"
+            "  --log=*) log=${arg#*=} ;;\n"
+            "  --resume-state=*) resume=${arg#*=} ;;\n"
+            "esac; done\n"
+            'old=$(cat "$resume" 2>/dev/null || echo none)\n'
+            'printf "%s resume=%s\\n" "$(basename "$prompt")" "$old" >> "$CAPTURE/calls"\n'
+            'case "$(basename "$prompt")" in\n'
+            "  turn01_A.prompt.md)\n"
+            '    printf s1 > "$resume"\n'
+            '    printf "Need writable checkout.\\nWORKTREE: REQUEST\\n" | tee "$log" > "${log%.log}.last-message.txt"\n'
+            "    ;;\n"
+            "  turn01_A-worktree.prompt.md)\n"
+            '    if [ "$old" = s1 ]; then\n'
+            '      printf s1-wt > "$resume"\n'
+            "      # REPRODUCED without a reproduction script: the turn is not accepted.\n"
+            '      printf "%s\\n" "$ADAPTER_REPRO_TEXT" | tee "$log" > "${log%.log}.last-message.txt"\n'
+            "    else\n"
+            '      printf "%s\\n" "$ADAPTER_SUCCESS_TEXT" | tee "$log" > "${log%.log}.last-message.txt"\n'
+            "    fi\n"
+            "    ;;\n"
+            "  *) exit 97 ;;\n"
+            "esac\n"
+        )
+        adapter.chmod(0o755)
+        resumelib.initialize_run(root)
+        resumelib.save_configuration(root, {"agent": adapter.stem})
+        cfg = C.ConfirmConfig(name="T", ws=ws, adapter=adapter, repo_dir=str(repo), worktree=True, max_parallel=1)
+        with mock.patch.dict(
+            os.environ,
+            {
+                "CAPTURE": str(root),
+                "ADAPTER_SUCCESS_TEXT": _response("ENV_LIMITED"),
+                "ADAPTER_REPRO_TEXT": _response("REPRODUCED"),
+                resumelib.INVOCATION_ENV: "invocation-1",
+            },
+            clear=False,
+        ):
+            os.environ.pop(resumelib.MANUAL_ENV, None)
+            os.environ.pop(resumelib.FRESH_ENV, None)
+            self.assertEqual(C.run_parallel_confirmation(cfg), 1)
+
+            os.environ[resumelib.INVOCATION_ENV] = "invocation-2"
+            _start_new_process(self)
+            os.environ[resumelib.MANUAL_ENV] = "1"
+            resumed_cfg = C.ConfirmConfig(
+                name="T", ws=ws, adapter=adapter, repo_dir=str(repo), worktree=True, max_parallel=1
+            )
+            self.assertEqual(C.run_parallel_confirmation(resumed_cfg), 0)
+
+        self.assertEqual(
+            (root / "calls").read_text().splitlines(),
+            [
+                "turn01_A.prompt.md resume=none",
+                "turn01_A-worktree.prompt.md resume=s1",
+                "turn01_A-worktree.prompt.md resume=s1-wt",
+            ],
+        )
+        resumed_prompt = (ws.work_dir("T") / "confirmation" / "MC-1" / "turn01_A-worktree.prompt.md").read_text()
+        self.assertIn("The previous run ended before this work was accepted", resumed_prompt)
+        self.assertNotIn("is ready", resumed_prompt)
+
+    def test_resume_rejects_shared_worktree_rebuilt_from_other_source(self) -> None:
+        ws = self.seed(
+            "T",
+            [
+                {"id": "MC-1", "source": "model-checking", "title": "a", "summary": "s1"},
+                {"id": "MC-2", "source": "model-checking", "title": "b", "summary": "s2"},
+            ],
+        )
+        root = Path(self.tmp)
+        repo = _git_repo(root / "repo")
+        shared = ws.work_dir("T").absolute() / "confirmation" / "shared-worktree"
+        adapter = root / "rebuilt-shared.sh"
+        adapter.write_text(
+            "#!/bin/sh\n"
+            "set -eu\n"
+            "prompt= log= resume=\n"
+            'for arg do case "$arg" in\n'
+            "  --prompt-file=*) prompt=${arg#*=} ;;\n"
+            "  --log=*) log=${arg#*=} ;;\n"
+            "  --resume-state=*) resume=${arg#*=} ;;\n"
+            "esac; done\n"
+            'fid=$(basename "$(dirname "$log")")\n'
+            'printf "%s sees=%s\\n" "$fid" "$(cat "$SHARED/tracked.txt")" >> "$CAPTURE/calls"\n'
+            'if [ "$fid" = MC-1 ] && [ ! -e "$CAPTURE/limited" ]; then\n'
+            '  touch "$CAPTURE/limited"; printf s1 > "$resume"; printf "rate limited\\n" > "$log"; exit 75\n'
+            "fi\n"
+            'printf s > "$resume"\n'
+            'printf "%s\\n" "$ADAPTER_SUCCESS_TEXT" | tee "$log" > "${log%.log}.last-message.txt"\n'
+        )
+        adapter.chmod(0o755)
+        resumelib.initialize_run(root)
+        resumelib.save_configuration(root, {"agent": adapter.stem})
+
+        def config() -> C.ConfirmConfig:
+            return C.ConfirmConfig(name="T", ws=ws, adapter=adapter, repo_dir=str(repo), worktree=True, max_parallel=1)
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "CAPTURE": str(root),
+                "SHARED": str(shared),
+                "ADAPTER_SUCCESS_TEXT": _response("FALSE POSITIVE"),
+                resumelib.INVOCATION_ENV: "invocation-1",
+            },
+            clear=False,
+        ):
+            os.environ.pop(resumelib.MANUAL_ENV, None)
+            os.environ.pop(resumelib.FRESH_ENV, None)
+            self.assertEqual(C.run_parallel_confirmation(config()), 75)  # MC-1 interrupted on "base"
+            # An edited resume rejects MC-1, while MC-2 rebuilds the shared worktree from the edit.
+            (repo / "tracked.txt").write_text("user edit\n")
+            os.environ[resumelib.INVOCATION_ENV] = "invocation-2"
+            _start_new_process(self)
+            os.environ[resumelib.MANUAL_ENV] = "1"
+            self.assertEqual(C.run_parallel_confirmation(config()), 1)
+            # After a revert MC-1's checkpoint matches the source again, not the rebuilt worktree.
+            (repo / "tracked.txt").write_text("base\n")
+            os.environ[resumelib.INVOCATION_ENV] = "invocation-3"
+            self.assertEqual(C.run_parallel_confirmation(config()), 1)
+
+        calls = (root / "calls").read_text().splitlines()
+        self.assertEqual(calls, ["MC-1 sees=base", "MC-2 sees=user edit", "MC-2 sees=base"])
+        error = (ws.work_dir("T") / "confirmation" / "MC-1" / "error.txt").read_text()
+        self.assertIn("different source snapshot", error)
+
+    def test_snapshot_source_writable_worktree_ignores_commits_in_shared_worktree(self) -> None:
+        ws = self.seed(
+            "T",
+            [
+                {"id": "MC-1", "source": "model-checking", "title": "stray", "summary": "s1"},
+                {"id": "MC-2", "source": "model-checking", "title": "writer", "summary": "s2"},
+            ],
+        )
+        source = Path(self.tmp) / "plain"
+        source.mkdir()
+        (source / "source.c").write_text("v1\n")
+        trees: list[Path] = []
+
+        def agent(
+            _adapter: Path, _prompt: str, _prompt_file: Path, log_file: Path, **_kwargs: object
+        ) -> tuple[int, str]:
+            fid = log_file.parent.name
+            tree = Path(cfg._finding_leases[fid].repo_for_agent)
+            if fid == "MC-1":  # a read-only turn that commits in the shared worktree
+                (tree / "source.c").write_text("MC-1 experiment\n")
+                subprocess.run(
+                    ["git", "-C", str(tree), "-c", "user.name=T", "-c", "user.email=t@e", "commit", "-qam", "try"],
+                    check=True,
+                    capture_output=True,
+                )
+                return 0, _response("ENV_LIMITED")
+            trees.append(tree)
+            if len(trees) == 1:
+                return 0, "Need writable checkout.\nWORKTREE: REQUEST\n"
+            return 0, _response("ENV_LIMITED")
+
+        cfg = C.ConfirmConfig(name="T", ws=ws, adapter=Path("/x"), repo_dir=str(source), worktree=True, max_parallel=1)
+        with mock.patch.object(C, "run_agent_blocking", side_effect=agent):
+            self.assertEqual(C.run_parallel_confirmation(cfg), 0)
+        self.assertEqual((trees[1] / "source.c").read_text(), "v1\n")
+
+    def test_manual_resume_on_shared_worktree_then_escalates_on_demand(self) -> None:
+        ws = self.seed("T", [{"id": "MC-1", "source": "model-checking", "title": "t", "summary": "s"}])
+        root = Path(self.tmp)
+        repo = _git_repo(root / "repo")
+        adapter = root / "shared-wt-resume.sh"
+        adapter.write_text(
+            "#!/bin/sh\n"
+            "set -eu\n"
+            "prompt= log= resume=\n"
+            'for arg do case "$arg" in\n'
+            "  --prompt-file=*) prompt=${arg#*=} ;;\n"
+            "  --log=*) log=${arg#*=} ;;\n"
+            "  --resume-state=*) resume=${arg#*=} ;;\n"
+            "esac; done\n"
+            'case "$(basename "$prompt")" in\n'
+            "  turn01_A.prompt.md)\n"
+            '    printf x >> "$CAPTURE/a-count"\n'
+            '    attempt=$(wc -c < "$CAPTURE/a-count" | tr -d " ")\n'
+            '    if [ "$attempt" -eq 1 ]; then\n'
+            "      repo=$(sed -n 's/^- Source repo (build\\/run here): //p' \"$prompt\" | head -n 1)\n"
+            '      printf \'%s\\n\' "$repo" > "$CAPTURE/shared-repo"\n'
+            '      printf s1 > "$resume"\n'
+            '      printf "rate limited\\n" > "$log"\n'
+            "      exit 75\n"
+            "    fi\n"
+            '    test "$(cat "$resume")" = s1\n'
+            '    printf "Need writable checkout.\\nWORKTREE: REQUEST\\n" | tee "$log" > "${log%.log}.last-message.txt"\n'
+            "    ;;\n"
+            "  turn01_A-worktree.prompt.md)\n"
+            '    test "$(cat "$resume")" = s1\n'
+            "    repo=$(sed -n 's/^- Source repo (build\\/run here): //p' \"$prompt\" | head -n 1)\n"
+            '    printf \'%s\\n\' "$repo" > "$CAPTURE/wt-repo"\n'
+            '    printf patched > "$repo/tracked.txt"\n'
+            '    printf \'%s\\n\' "$ADAPTER_SUCCESS_TEXT" | tee "$log" > "${log%.log}.last-message.txt"\n'
+            "    ;;\n"
+            "  *) exit 97 ;;\n"
+            "esac\n"
+        )
+        adapter.chmod(0o755)
+        resumelib.initialize_run(root)
+        resumelib.save_configuration(root, {"agent": adapter.stem})
+        cfg = C.ConfirmConfig(name="T", ws=ws, adapter=adapter, repo_dir=str(repo), worktree=True, max_parallel=1)
+        with mock.patch.dict(
+            os.environ,
+            {
+                "CAPTURE": str(root),
+                "ADAPTER_SUCCESS_TEXT": _response("ENV_LIMITED"),
+                resumelib.INVOCATION_ENV: "invocation-1",
+            },
+            clear=False,
+        ):
+            os.environ.pop(resumelib.MANUAL_ENV, None)
+            os.environ.pop(resumelib.FRESH_ENV, None)
+            self.assertEqual(C.run_parallel_confirmation(cfg), 75)
+            shared_repo = Path((root / "shared-repo").read_text().strip())
+            self.assertTrue(shared_repo.is_dir())
+
+            os.environ[resumelib.INVOCATION_ENV] = "invocation-2"
+            _start_new_process(self)
+            os.environ[resumelib.MANUAL_ENV] = "1"
+            resumed_cfg = C.ConfirmConfig(
+                name="T", ws=ws, adapter=adapter, repo_dir=str(repo), worktree=True, max_parallel=1
+            )
+            self.assertEqual(C.run_parallel_confirmation(resumed_cfg), 0)
+
+        wt_repo = Path((root / "wt-repo").read_text().strip())
+        self.assertEqual((root / "a-count").read_text(), "xx")
+        self.assertNotEqual(wt_repo.resolve(), shared_repo.resolve())
+        self.assertTrue(shared_repo.is_dir())
+        self.assertTrue(wt_repo.is_dir())
+        self.assertEqual((wt_repo / "tracked.txt").read_text(), "patched")
+        self.assertEqual((repo / "tracked.txt").read_text(), "base\n")
 
 
 if __name__ == "__main__":

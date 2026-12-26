@@ -1,6 +1,6 @@
 """--confirm-first: confirm the Phase 1 Scenarios before modeling.
 
-Pins the sealed Scenario record (``specula.confirm_first``), the Scenario-only
+Pins the sealed Scenario record (``specular.confirm_first``), the Scenario-only
 and after-Scenario consolidation modes, carried verdicts and covered
 model-checking findings in the dispatcher (including repair rounds), the
 confirmation phase options, and the pipeline's phase order and resume rules.
@@ -11,6 +11,7 @@ confirmation phase options, and the pipeline's phase order and resume rules.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -21,12 +22,12 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from specula import confirm_first as CF
-from specula import confirmlib as C
-from specula import phaselib as PhaseLib
-from specula import pipelinelib as PL
-from specula import resumelib
-from specula.phaselib import Workspace
+from specular import confirm_first as CF
+from specular import confirmlib as C
+from specular import phaselib as PhaseLib
+from specular import pipelinelib as PL
+from specular import resumelib
+from specular.phaselib import Workspace
 
 EVIDENCE = "The investigation inspected the real call path and captured concrete observed behavior."
 TOKEN = "0123456789abcdef0123456789abcdef"
@@ -61,7 +62,7 @@ class Case(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp, True)
-        patcher = mock.patch.dict(os.environ, {"SPECULA_RUN_DIR": self.tmp})
+        patcher = mock.patch.dict(os.environ, {"SPECULAR_RUN_DIR": self.tmp})
         patcher.start()
         self.addCleanup(patcher.stop)
         self.ws = Workspace([self.name])
@@ -90,7 +91,9 @@ class Case(unittest.TestCase):
         (self.work / "spec" / ".candidates-cache.json").write_text("{}")
         for candidate in candidates:
             self.save(candidate, statuses[candidate["id"]], f"{EVIDENCE} ({candidate['id']} evidence)")
-        (self.work / "confirmed-bugs.md").write_text("# Scenario report\n")
+        (self.work / "confirmed-bugs.md").write_text(
+            "# Scenario report\n\n- **Files**: [record](<confirmation/CR-1/issue.json>)\n"
+        )
         return candidates
 
     def incomplete_pass(self) -> None:
@@ -131,12 +134,31 @@ class TestSeal(Case):
         for gone in ("spec/candidates.json", "spec/.candidates-cache.json", "confirmed-bugs.md"):
             self.assertFalse((self.work / gone).exists(), gone)
         self.assertTrue((self.work / CF.REPORT).is_file())
+        # The sealed copy sits below the output folder, so its links point back into it.
+        self.assertIn(
+            f"[record](<{self.work.absolute().as_posix()}/confirmation/CR-1/issue.json>)",
+            (self.work / CF.REPORT).read_text(),
+        )
         self.assertTrue((self.work / "confirmation" / "CR-1" / "verdict.json").is_file())
         self.assertTrue(CF.is_current(self.work))
         self.assertEqual(CF.seal(self.work).ids, sealed.ids)
 
+    def test_seal_uses_private_statuses_and_binds_both_copies(self) -> None:
+        self.incomplete_pass()
+        (self.work / "confirmed-bugs.md").rename(self.work / ".confirmed-bugs.md")
+        (self.work / "confirmed-bugs.md").write_text("# Confirmed bugs\n\nOne bug confirmed.\n")
+        self.assertEqual(CF.unfinished(self.work), ["CR-2"])
+        self.assertEqual(CF.seal(self.work).incomplete, ["CR-2"])
+        self.assertFalse((self.work / ".confirmed-bugs.md").exists())
+        self.assertNotIn("CR-2", (self.work / CF.REPORT).read_text())
+        record = self.work / CF.DIRECTORY / ".confirmed-bugs.md"
+        self.assertIn("CR-2", record.read_text())
+        record.write_text("changed")
+        with self.assertRaises(CF.SealError):
+            CF.load(self.work)
+
     def test_target_index_links_the_scenario_report(self) -> None:
-        from specula.output_index import render_target_index
+        from specular.output_index import render_target_index
 
         self.assertNotIn("Scenario confirmation report", render_target_index(self.name, self.work))
         self.scenario_pass()
@@ -163,6 +185,32 @@ class TestSeal(Case):
         self.assertIn("1 incomplete and confirmed again after modeling", CF.summary(self.work) or "")
         self.save(scenario("CR-2", 2), "FALSE POSITIVE")  # the late pass may confirm it
         self.assertEqual(CF.load(self.work).statuses["CR-2"], "INCOMPLETE")
+
+    def test_newer_legacy_report_keeps_only_the_sealed_verdicts(self) -> None:
+        self.incomplete_pass()
+        CF.seal(self.work)
+        # The late pass confirms the incomplete candidate and a model-checking finding.
+        self.save(scenario("CR-2", 2), "FALSE POSITIVE")
+        self.save(self.mc("MC-1"), "MASKED")
+        C.drop_parallel_results(self.work)
+        kept = [path.parent.name for path in (self.work / "confirmation").glob("*/verdict.json")]
+        self.assertEqual(kept, ["CR-1"])
+        self.assertTrue(CF.is_current(self.work))
+
+    def test_changed_seal_does_not_stop_a_newer_legacy_report(self) -> None:
+        self.scenario_pass()
+        CF.seal(self.work)
+        (self.work / CF.REPORT).write_text("changed")
+        C.drop_parallel_results(self.work)
+        self.assertEqual(list((self.work / "confirmation").glob("*/verdict.json")), [])
+
+    def test_rows_quoted_in_entry_evidence_are_not_dispositions(self) -> None:
+        self.scenario_pass()
+        report = self.work / "confirmed-bugs.md"
+        quoted = "\n## Entry 1: CR-1\n\nAn earlier run reported:\n\n| 7 | CR-2 | INCOMPLETE | no |\n"
+        report.write_text(report.read_text() + quoted)
+        self.assertEqual(CF.unfinished(self.work), [])
+        self.assertEqual(CF.seal(self.work).statuses, {"CR-1": "REPRODUCED", "CR-2": "FALSE POSITIVE"})
 
     def test_interrupted_seal_is_completed(self) -> None:
         self.scenario_pass()
@@ -194,6 +242,18 @@ class TestSeal(Case):
         self.assertFalse(CF.is_current(self.work))
         CF.discard(self.work)
         self.assertFalse(CF.sealed_exists(self.work))
+
+    def test_companion_change_makes_the_seal_stale(self) -> None:
+        brief_only = CF._brief_digest(self.work)
+        self.assertEqual(brief_only, hashlib.sha256(BRIEF.encode()).hexdigest())  # unchanged without companions
+        companion = self.work / "modeling-brief-components.md"
+        companion.write_text("### Scenario 3: Cleanup after cancel\n")
+        self.assertNotEqual(CF._brief_digest(self.work), brief_only)
+        self.scenario_pass()
+        CF.seal(self.work)
+        self.assertTrue(CF.is_current(self.work))
+        companion.write_text("### Scenario 3: Cleanup after cancel\n\nrevised\n")
+        self.assertFalse(CF.is_current(self.work))
 
 
 class TestMerge(Case):
@@ -253,6 +313,26 @@ class TestScenarioOnlyConsolidation(Case):
         self.assertIn("none. This pass confirms the Scenarios before any model exists", prompts[0])
         self.assertNotIn("findings.json", prompts[0])
 
+    def test_companion_documents_reach_the_prompt_and_bind_the_cache(self) -> None:
+        before = C._candidate_fingerprint(self.cfg())
+        companion = self.work / "modeling-brief-components.md"
+        companion.write_text("### Scenario 3: Cleanup after cancel\n")
+        with_companion = C._candidate_fingerprint(self.cfg())
+        self.assertNotEqual(before, with_companion)
+        companion.write_text("### Scenario 3: Recovery replays a stale epoch\n")
+        self.assertNotEqual(with_companion, C._candidate_fingerprint(self.cfg()))
+        self.assertEqual(C._expected_brief_scenarios(self.work), {"Scenario 1", "Scenario 2", "Scenario 3"})
+        prompts: list[str] = []
+
+        def run(_adapter: Path, prompt: str, *_args: object, **_kwargs: object) -> tuple[int, str]:
+            prompts.append(prompt)
+            (self.work / "spec" / "candidates.json").write_text(json.dumps({"findings": [scenario("CR-1", 1)]}))
+            return (0, "")
+
+        with mock.patch.object(C, "run_agent_blocking", run):
+            C.consolidate(self.cfg(scenarios_only=True))
+        self.assertIn(f"`{self.work / 'modeling-brief.md'}`, `{companion}`", prompts[0])
+
     def test_candidate_cache_is_bound_to_the_mode(self) -> None:
         default = C._candidate_fingerprint(self.cfg())
         self.assertNotEqual(default, C._candidate_fingerprint(self.cfg(scenarios_only=True)))
@@ -271,6 +351,7 @@ class TestAfterScenarios(Case):
         def run(_adapter: Path, prompt: str, prompt_file: Path, *_args: object, **_kwargs: object) -> tuple[int, str]:
             if Path(prompt_file).name == ".consolidate-after-scenarios.prompt.md":
                 self.assertIn(str(self.work / CF.REPORT), prompt)
+                self.assertIn(f"Paths inside that report are relative to `{self.work}`", prompt)
                 findings = [{**self.mc(fid), CF.MATCH_KEY: ids} for fid, ids in matches.items()]
                 (self.work / CF.MODEL_CANDIDATES).write_text(json.dumps({"findings": findings}))
                 return (0, "")
@@ -281,7 +362,7 @@ class TestAfterScenarios(Case):
         return run
 
     def report(self) -> str:
-        return (self.work / "confirmed-bugs.md").read_text()
+        return (self.work / ".confirmed-bugs.md").read_text()
 
     def test_repeats_reuse_verdicts_and_others_are_confirmed(self) -> None:
         verdict = (self.work / "confirmation" / "CR-1" / "verdict.json").read_bytes()
@@ -331,7 +412,8 @@ class TestAfterScenarios(Case):
         agent = self.agent({"MC-1": ["CR-1"], "MC-2": [], "MC-3": []})
         with mock.patch.object(C, "run_agent_blocking", agent):
             quiet(C.run_parallel_confirmation, self.cfg(after_scenarios=True))
-        findings = [self.mc("MC-1"), self.mc("MC-2")]
+        # MC-1 repeats a confirmed Scenario defect, MC-2 already has a verdict, MC-4 is new.
+        findings = [self.mc("MC-1"), self.mc("MC-2"), self.mc("MC-4")]
         findings_json = json.dumps({"findings": findings})
         (self.work / "spec" / "findings.json").write_text(findings_json)
         (self.work / "spec" / ".repair-phase3-commit.json").write_text(
@@ -341,7 +423,7 @@ class TestAfterScenarios(Case):
                     "repair_round": 1,
                     "commit_token": TOKEN,
                     "request_ids": [],
-                    "violation_ids": ["MC-1", "MC-2"],
+                    "violation_ids": ["MC-1", "MC-2", "MC-4"],
                     "findings_json": findings_json,
                 }
             )
@@ -351,9 +433,11 @@ class TestAfterScenarios(Case):
         with mock.patch.object(C, "run_agent_blocking", self.agent({})):
             rc, _ = quiet(C.run_parallel_confirmation, cfg)
         self.assertEqual(rc, 0)
-        self.assertEqual(self.confirmed, ["MC-2"])
+        self.assertEqual(self.confirmed, ["MC-4"])
         report = self.report()
         self.assertNotIn("| MC-1 |", report)
+        self.assertIn("| MC-2 | NEEDS MORE INFO |", report)
+        self.assertIn("| MC-4 | NEEDS MORE INFO |", report)
         self.assertIn("| CR-1 | REPRODUCED |", report)
         self.assertIn("Same defect; this earlier verdict is reused.", report)
         candidates = json.loads((self.work / "spec" / "candidates.json").read_text())
@@ -380,7 +464,7 @@ class TestIncompleteScenario(Case):
             rc, _ = quiet(C.run_parallel_confirmation, self.cfg(after_scenarios=True))
         self.assertEqual(rc, 0)
         self.assertEqual(sorted(confirmed), ["CR-2", "MC-1"])
-        report = (self.work / "confirmed-bugs.md").read_text()
+        report = (self.work / ".confirmed-bugs.md").read_text()
         self.assertIn("| CR-1 | REPRODUCED |", report)
         self.assertIn("| CR-2 | NEEDS MORE INFO |", report)
         self.assertNotIn("| MC-2 |", report)
@@ -599,7 +683,7 @@ class TestPipeline(unittest.TestCase):
         self.assertTrue(p.skip_analysis)
         self.assertFalse(p.skip_specgen or p.skip_harness or p.skip_validation)
 
-        work = run_dir / "a" / ".specula-output"
+        work = run_dir / "a" / ".specular-output"
         (work / "spec").mkdir(parents=True)
         (work / "modeling-brief.md").write_text(BRIEF)
         (work / "spec" / "candidates.json").write_text('{"findings": []}')

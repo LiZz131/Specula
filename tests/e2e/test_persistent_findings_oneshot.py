@@ -10,7 +10,7 @@ from pathlib import Path
 
 import test_incremental_ci as fixtures
 
-from specula import persistent_findings as findings
+from specular import persistent_findings as findings
 
 
 class OneShotFindings(unittest.TestCase):
@@ -23,10 +23,15 @@ class OneShotFindings(unittest.TestCase):
         helper.write_text(
             "import json, subprocess, sys\nfrom pathlib import Path\n"
             f"sys.path.insert(0, {str(fixture.root / 'src')!r})\n"
-            "from specula import persistent_findings as pf\n"
+            "from specular import persistent_findings as pf\n"
             + textwrap.dedent("""\
                 mode, location, log, adapter = sys.argv[1:]
                 location, adapter = Path(location), Path(adapter)
+
+                def answer(text):
+                    Path(log).write_text(text)
+                    Path(log).with_suffix('.last-message.txt').write_text(text)
+
                 candidate = {'id':'MC-1', 'source':'model-checking', 'title':'Fixture reply defect',
                              'invariant':'ReplySafety', 'config':'spec/MC.cfg', 'counterexample':'spec/ce.txt'}
                 if mode == 'validate':
@@ -38,11 +43,11 @@ class OneShotFindings(unittest.TestCase):
                         if not pf.check(work, source, 'MC-1'):
                             pf.reuse_issue(work, source, run_id, 'MC-1', 'Same fixture mechanism, consequence and premises.')
                             current = []
-                    (work/'spec/findings.json').write_text(json.dumps({'findings':current}))
+                    (work/'spec/findings.json').write_text(json.dumps({'workflow_complete': True, 'findings': current}))
                 elif location.name == '.consolidate.prompt.md':
                     work = location.parent.parent
                     (work/'spec/candidates.json').write_text((work/'spec/findings.json').read_text())
-                    Path(log).write_text('Fixture consolidation completed.\\n')
+                    answer('Fixture consolidation completed.\\n')
                 else:
                     fdir, work = location.parent, location.parent.parent.parent
                     count = adapter.with_suffix('.confirmation-count')
@@ -60,21 +65,21 @@ class OneShotFindings(unittest.TestCase):
                     if 'MC-1' in pf.index(work):
                         proposal['revises'] = pf.record_digest(work, 'MC-1')
                     (fdir/'issue.json').write_text(json.dumps(proposal))
-                    Path(log).write_text('- **Source**: MC\\n- **Novelty**: NEW\\n\\n'
+                    answer('- **Source**: MC\\n- **Novelty**: NEW\\n\\n'
                                          '## Description\\nFixture result; no real verification performed.\\n'
                                          'VERDICT: REPRODUCED\\n')
                 """)
         )
         script = adapter.read_text()
-        old = '    printf \'{"generated_by":"consolidate","findings":[]}\\n\' > "$SPECULA_WORK_DIR/spec/candidates.json"\n'
+        old = '    printf \'{"generated_by":"consolidate","findings":[]}\\n\' > "$SPECULAR_WORK_DIR/spec/candidates.json"\n'
         self.assertIn(old, script)
         script = script.replace(
             old, f'    python3 {shlex.quote(str(helper))} confirm "$prompt" "$log" "$0"\n    exit 0\n'
         )
         script = script.replace(
             "esac\n",
-            'esac\nif [ "$SPECULA_PHASE" = spec_validation ]; then\n'
-            f'    python3 {shlex.quote(str(helper))} validate "$SPECULA_WORK_DIR" "$log" "$0"\nfi\n',
+            'esac\nif [ "$SPECULAR_PHASE" = spec_validation ]; then\n'
+            f'    python3 {shlex.quote(str(helper))} validate "$SPECULAR_WORK_DIR" "$log" "$0"\nfi\n',
         )
         adapter.write_text(script)
         guidance = fixture.work / "guidance.md"
@@ -92,18 +97,30 @@ class OneShotFindings(unittest.TestCase):
         result = fixture.helper.run_cli(fixture.root, args, cwd=fixture.work)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         first_run = (fixture.root / "runs/latest").resolve()
-        first = first_run / "footest/.specula-output"
+        first = first_run / "footest/.specular-output"
         original = findings.load(first, "MC-1")
         self.assertTrue(original["reusable"])
         self.assertFalse((first_run / "ci-input.json").exists())
         self.assertFalse((first / "ci-verdict.json").exists())
+
+        # Restarting only Phase 4 of the finished run reuses its verdicts.
+        skip_to_confirmation = ["--skip-analysis", "--skip-specgen", "--skip-harness", "--skip-validate"]
+        result = fixture.helper.run_cli(
+            fixture.root,
+            [*args[:-1], *skip_to_confirmation, f"--run-id={first_run.name}", "--fresh-context", args[-1]],
+            cwd=fixture.work,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("[MC-1] cached REPRODUCED", result.stdout)
+        self.assertEqual(adapter.with_suffix(".confirmation-count").read_text(), "x")
+        self.assertEqual(findings.load(first, "MC-1"), original)
 
         adapter.with_suffix(".reuse").touch()
         fixture.change_source("BUG\naccept reply\nEND\nlogging v2\n")
         result = fixture.helper.run_cli(fixture.root, [*args, f"--findings-from={first}"], cwd=fixture.work)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         second_run = (fixture.root / "runs/latest").resolve()
-        second = second_run / "footest/.specula-output"
+        second = second_run / "footest/.specular-output"
         self.assertEqual(findings.load(second, "MC-1"), original)
         self.assertIn("historical conclusion reused", (second / "confirmed-bugs.md").read_text())
         self.assertEqual(adapter.with_suffix(".confirmation-count").read_text(), "x")
@@ -116,7 +133,7 @@ class OneShotFindings(unittest.TestCase):
         result = fixture.helper.run_cli(fixture.root, [*args, f"--findings-from={second}"], cwd=fixture.work)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         third_run = (fixture.root / "runs/latest").resolve()
-        third = third_run / "footest/.specula-output"
+        third = third_run / "footest/.specular-output"
         self.assertEqual(adapter.with_suffix(".confirmation-count").read_text(), "xx")
         self.assertEqual(findings.load(third, "MC-1")["origin_run"], third_run.name)
         self.assertNotIn("historical conclusion reused", (third / "confirmed-bugs.md").read_text())
@@ -141,7 +158,9 @@ class OneShotFindings(unittest.TestCase):
         fixture = fixtures.IncrementalCLI()
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
-        adapter = fixture.helper._ci_init_adapter(fixture.root)
+        adapter = fixture.helper._ci_init_adapter(
+            fixture.root, findings=(("MC-1", "REPRODUCED"), ("MC-2", "REPRODUCED"))
+        )
         self.assertEqual(adapter, fixture.adapter)
         helper = adapter.with_suffix(".issue.py")
         helper.write_text(
@@ -149,6 +168,11 @@ class OneShotFindings(unittest.TestCase):
             + textwrap.dedent("""\
                 mode, location, log, adapter = sys.argv[1:5]
                 location, adapter = Path(location), Path(adapter)
+
+                def answer(text):
+                    Path(log).write_text(text)
+                    Path(log).with_suffix('.last-message.txt').write_text(text)
+
                 def bump(name):
                     count = adapter.with_suffix('.' + name)
                     count.write_text(count.read_text() + 'x' if count.exists() else 'x')
@@ -159,12 +183,12 @@ class OneShotFindings(unittest.TestCase):
                     candidates = [{'id': fid, 'source': 'model-checking', 'title': 'Fixture ' + fid,
                                    'invariant': 'ReplySafety', 'config': 'spec/MC.cfg',
                                    'counterexample': 'spec/ce.txt'} for fid in ('MC-1', 'MC-2')]
-                    (work/'spec/findings.json').write_text(json.dumps({'findings': candidates}))
+                    (work/'spec/findings.json').write_text(json.dumps({'workflow_complete': True, 'findings': candidates}))
                     raise SystemExit(0)
                 if location.name == '.consolidate.prompt.md':
                     work = location.parent.parent
                     (work/'spec/candidates.json').write_text((work/'spec/findings.json').read_text())
-                    Path(log).write_text('Fixture consolidation completed.\\n')
+                    answer('Fixture consolidation completed.\\n')
                     raise SystemExit(0)
                 resume = Path(sys.argv[5])
                 fdir, work, stem = location.parent, location.parent.parent.parent, location.name
@@ -173,7 +197,7 @@ class OneShotFindings(unittest.TestCase):
                     bump(fid + '-issue')
                     with adapter.with_suffix('.issue-sessions').open('a') as sessions:
                         sessions.write(resume.read_text())
-                    Path(log).write_text('Could not shorten the fixture title.\\n')
+                    answer('Could not shorten the fixture title.\\n')
                     raise SystemExit(0)
                 if bump(fid + '-confirm') == 1:
                     resume.write_text('fixture-session-' + fid + '\\n')
@@ -192,21 +216,21 @@ class OneShotFindings(unittest.TestCase):
                                      {'root': 'work', 'path': 'spec/base.tla'}],
                     'evidence': [repro]}
                 (fdir/'issue.json').write_text(json.dumps(proposal))
-                Path(log).write_text('- **Source**: MC\\n- **Novelty**: NEW\\n\\n'
+                answer('- **Source**: MC\\n- **Novelty**: NEW\\n\\n'
                                      '## Description\\nFixture result; no real verification performed.\\n'
                                      'VERDICT: REPRODUCED\\n')
                 """)
         )
         script = adapter.read_text()
-        old = '    printf \'{"generated_by":"consolidate","findings":[]}\\n\' > "$SPECULA_WORK_DIR/spec/candidates.json"\n'
+        old = '    printf \'{"generated_by":"consolidate","findings":[]}\\n\' > "$SPECULAR_WORK_DIR/spec/candidates.json"\n'
         self.assertIn(old, script)
         script = script.replace(
             old, f'    python3 {shlex.quote(str(helper))} confirm "$prompt" "$log" "$0" "$resume"\n    exit $?\n'
         )
         script = script.replace(
             "esac\n",
-            'esac\nif [ "$SPECULA_PHASE" = spec_validation ]; then\n'
-            f'    python3 {shlex.quote(str(helper))} validate "$SPECULA_WORK_DIR" "$log" "$0"\nfi\n',
+            'esac\nif [ "$SPECULAR_PHASE" = spec_validation ]; then\n'
+            f'    python3 {shlex.quote(str(helper))} validate "$SPECULAR_WORK_DIR" "$log" "$0"\nfi\n',
         )
         adapter.write_text(script)
         guidance = fixture.work / "guidance.md"
@@ -217,9 +241,9 @@ class OneShotFindings(unittest.TestCase):
         args = ["run", "--agent=fake", f"--artifact={fixture.source}", f"--guidance={guidance}", "--skip-repair-loop"]
         first = fixture.helper.run_cli(fixture.root, [*args, "footest"], cwd=fixture.work)
         run = (fixture.root / "runs/latest").resolve()
-        work = run / "footest/.specula-output"
+        work = run / "footest/.specular-output"
         mc1 = work / "confirmation/MC-1"
-        self.assertIn("| 1 | MC-1 | REPRODUCED | yes |", (work / "confirmed-bugs.md").read_text())
+        self.assertIn("| 1 | MC-1 | REPRODUCED | yes |", (work / ".confirmed-bugs.md").read_text())
         self.assertFalse((mc1 / "issue.json").exists())
         self.assertTrue((mc1 / findings.SET_ASIDE_PROPOSAL).is_file())
         self.assertIn("issue title must be at most 160 characters", (mc1 / "error.txt").read_text())
@@ -232,14 +256,15 @@ class OneShotFindings(unittest.TestCase):
         self.assertEqual(adapter.with_suffix(".MC-1-issue").read_text(), "x")
         self.assertEqual(adapter.with_suffix(".MC-2-confirm").read_text(), mc2_calls)
         self.assertFalse(adapter.with_suffix(".MC-2-issue").exists())
-        report = (work / "confirmed-bugs.md").read_text()
+        report = (work / ".confirmed-bugs.md").read_text()
         self.assertIn("| 1 | MC-1 | REPRODUCED | yes |", report)
         self.assertIn("| 2 | MC-2 | REPRODUCED | yes |", report)
         self.assertIn("**Persistence**: Not automatically reusable", report)
         self.assertFalse(findings.load(work, "MC-1")["reusable"])
         self.assertTrue(findings.load(work, "MC-2")["reusable"])
         self.assertIn("bug_classification", adapter.with_name(adapter.name + ".phases").read_text().splitlines())
-        self.assertTrue((work / "bug-severity.md").is_file())
+        self.assertTrue((work / ".bug-severity.md").is_file())
+        self.assertFalse((work / "bug-severity.md").exists())
 
     def test_invalid_issue_proposal_keeps_verdict_and_reaches_classification(self) -> None:
         fixture, _, work, code = self._invalid_issue_run(interrupt_mc2=False)
@@ -249,7 +274,7 @@ class OneShotFindings(unittest.TestCase):
     def test_attach_after_set_aside_does_not_retry_the_proposal(self) -> None:
         fixture, run, work, code = self._invalid_issue_run(interrupt_mc2=True)
         self.assertNotEqual(code, 0)
-        self.assertIn("| 2 | MC-2 | INCOMPLETE |", (work / "confirmed-bugs.md").read_text())
+        self.assertIn("| 2 | MC-2 | INCOMPLETE |", (work / ".confirmed-bugs.md").read_text())
         resumed = fixture.helper.run_cli(fixture.root, ["run", f"--run-id={run.name}"], cwd=fixture.work)
         self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
         self._assert_final(fixture.adapter, work, "xx")

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate and install the local Specula Codex plugin."""
+"""Generate and install the local Specular Codex plugin."""
 
 from __future__ import annotations
 
@@ -8,11 +8,11 @@ import json
 import pathlib
 import shutil
 import subprocess
+import tempfile
 
-PLUGIN_NAME = "specula-codex"
-PLUGIN_VERSION = "1.2.0"
-MARKETPLACE_NAME = "specula"
-LEGACY_MCP_NAMES = ("tracedebugger", "spec_analyzer", "inv_checking_tool")
+PLUGIN_NAME = "specular-codex"
+PLUGIN_VERSION = "1.7.1"
+MARKETPLACE_NAME = "specular"
 
 
 def build_plugin_manifest() -> dict:
@@ -20,15 +20,15 @@ def build_plugin_manifest() -> dict:
         "name": PLUGIN_NAME,
         "version": PLUGIN_VERSION,
         "description": (
-            "Specula TLA+ workflow skills and MCP tools for code analysis, "
+            "Specular TLA+ workflow skills and MCP tools for code analysis, "
             "spec generation, trace validation, and bug confirmation."
         ),
         "author": {
-            "name": "Specula-org",
-            "url": "https://github.com/specula-org/Specula",
+            "name": "Specular-org",
+            "url": "https://github.com/specular-org/Specular",
         },
-        "homepage": "https://github.com/specula-org/Specula",
-        "repository": "https://github.com/specula-org/Specula",
+        "homepage": "https://github.com/specular-org/Specular",
+        "repository": "https://github.com/specular-org/Specular",
         "license": "Apache-2.0",
         "keywords": [
             "tla",
@@ -40,22 +40,22 @@ def build_plugin_manifest() -> dict:
         "skills": "./skills/",
         "mcpServers": "./.mcp.json",
         "interface": {
-            "displayName": "Specula",
-            "shortDescription": "Run Specula's TLA+ bug-finding workflow from Codex.",
+            "displayName": "Specular",
+            "shortDescription": "Run Specular's TLA+ bug-finding workflow from Codex.",
             "longDescription": (
-                "Specula packages workflow skills and MCP tools for analyzing "
+                "Specular packages workflow skills and MCP tools for analyzing "
                 "system implementations, generating TLA+ specifications, "
                 "validating traces, running model checking, and confirming "
                 "bugs in source code."
             ),
-            "developerName": "Specula-org",
+            "developerName": "Specular-org",
             "category": "Developer Tools",
             "capabilities": ["Interactive", "Read", "Write"],
-            "websiteURL": "https://github.com/specula-org/Specula",
-            "privacyPolicyURL": "https://github.com/specula-org/Specula",
-            "termsOfServiceURL": "https://github.com/specula-org/Specula",
+            "websiteURL": "https://github.com/specular-org/Specular",
+            "privacyPolicyURL": "https://github.com/specular-org/Specular",
+            "termsOfServiceURL": "https://github.com/specular-org/Specular",
             "defaultPrompt": [
-                "Run Specula code analysis on this repository.",
+                "Run Specular code analysis on this repository.",
                 "Generate TLA+ specs from this modeling brief.",
                 "Validate this trace against the TLA+ spec.",
             ],
@@ -86,7 +86,7 @@ def build_mcp_config(project_root: pathlib.Path) -> dict:
             name: {
                 "command": str(project_root / python_path),
                 "args": [str(project_root / server_path)],
-                "env": {"SPECULA_ROOT": str(project_root)},
+                "env": {"SPECULAR_ROOT": str(project_root)},
             }
             for name, (python_path, server_path) in servers.items()
         }
@@ -96,7 +96,7 @@ def build_mcp_config(project_root: pathlib.Path) -> dict:
 def build_marketplace_manifest() -> dict:
     return {
         "name": MARKETPLACE_NAME,
-        "interface": {"displayName": "Specula"},
+        "interface": {"displayName": "Specular"},
         "plugins": [
             {
                 "name": PLUGIN_NAME,
@@ -123,9 +123,6 @@ def generate_plugin(project_root: pathlib.Path, plugin_root: pathlib.Path) -> No
     if not skills_source.is_dir():
         raise SystemExit(f"Skills directory not found: {skills_source}")
 
-    if plugin_root.exists():
-        shutil.rmtree(plugin_root)
-
     plugin_dir = plugin_root / "plugins" / PLUGIN_NAME
     (plugin_dir / ".codex-plugin").mkdir(parents=True)
     shutil.copytree(
@@ -150,14 +147,11 @@ def run(command: list[str], *, check: bool = True, quiet: bool = False) -> subpr
 
 def install_plugin(plugin_root: pathlib.Path) -> None:
     if shutil.which("codex") is None:
-        raise SystemExit("codex is required to install the Specula Codex plugin")
+        raise SystemExit("codex is required to install the Specular Codex plugin")
 
-    run(["codex", "plugin", "marketplace", "remove", MARKETPLACE_NAME], check=False, quiet=True)
+    # Standalone server names are not proof of ownership. A plugin must
+    # never remove standalone entries or another checkout's marketplace.
     run(["codex", "plugin", "marketplace", "add", str(plugin_root)])
-
-    for mcp_name in LEGACY_MCP_NAMES:
-        run(["codex", "mcp", "remove", mcp_name], check=False, quiet=True)
-
     run(["codex", "plugin", "add", f"{PLUGIN_NAME}@{MARKETPLACE_NAME}"])
 
 
@@ -176,11 +170,30 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     args = parse_args()
     project_root = args.project_root.resolve()
-    plugin_root = args.plugin_root.resolve()
-
-    generate_plugin(project_root, plugin_root)
-    if not args.no_install:
-        install_plugin(plugin_root)
+    plugin_root = args.plugin_root.absolute()
+    if plugin_root.is_symlink():
+        raise SystemExit(f"Refusing to replace a linked plugin: {plugin_root}")
+    if plugin_root.exists():
+        manifest = plugin_root / ".agents/plugins/marketplace.json"
+        if not manifest.is_file() or json.loads(manifest.read_text()) != build_marketplace_manifest():
+            raise SystemExit(f"Unrecognized marketplace: {plugin_root}")
+    plugin_root.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=plugin_root.parent) as temp:
+        stage = pathlib.Path(temp) / "new"
+        backup = pathlib.Path(temp) / "previous"
+        generate_plugin(project_root, stage)
+        if plugin_root.exists():
+            plugin_root.rename(backup)
+        try:
+            stage.rename(plugin_root)
+            if not args.no_install:
+                install_plugin(plugin_root)
+        except BaseException:
+            if plugin_root.exists():
+                plugin_root.rename(stage)
+            if backup.exists():
+                backup.rename(plugin_root)
+            raise
     return 0
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -9,30 +10,37 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+
+from specular import registrations
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SETUP_SCRIPT = REPO_ROOT / "scripts" / "infra" / "setup.sh"
 COPILOT_MCP_HELPER = REPO_ROOT / "scripts" / "infra" / "copilot_mcp.sh"
-SKILL_INSTALLER = REPO_ROOT / "src" / "specula" / "skill_install.py"
+SKILL_INSTALLER = REPO_ROOT / "src" / "specular" / "skill_install.py"
 SETUP_HELP = """\
 Usage:
-  specula setup
+  specular setup [--check | --tools-only]
 
-Install Specula's TLA+ tools, Python environments, agent skills, and MCP integrations.
+Install Specular's TLA+ tools, Python environments, agent skills, and MCP integrations.
 
 This interactive command may download dependencies, build local tools, and
 update agent configuration.
 
 Options:
-  -h, --help  Show this help and exit
+  --check       Inspect tools and agent configuration without changes
+  --tools-only  Install or repair tools without agent configuration
+  -h, --help    Show this help and exit
 """
 
 
 class TestSetupHelp(unittest.TestCase):
     def make_checkout(self, root: Path) -> tuple[Path, Path, dict[str, str], Path]:
         for relative in (
-            Path("specula"),
-            Path("src/specula/cli.py"),
+            Path("specular"),
+            Path("src/specular/cli.py"),
+            Path("src/specular/rename_check.py"),
+            Path("src/specular/adapters/utils/switches.py"),
             Path("scripts/infra/setup.sh"),
         ):
             destination = root / relative
@@ -54,7 +62,7 @@ class TestSetupHelp(unittest.TestCase):
         env["HOME"] = str(home)
         env["PATH"] = f"{bin_dir}:{env['PATH']}"
         env["SETUP_SENTINEL"] = str(sentinel)
-        return root / "specula", root / "scripts/infra/setup.sh", env, sentinel
+        return root / "specular", root / "scripts/infra/setup.sh", env, sentinel
 
     def assert_no_setup_side_effects(self, root: Path, env: dict[str, str], sentinel: Path) -> None:
         self.assertFalse(sentinel.exists())
@@ -65,7 +73,7 @@ class TestSetupHelp(unittest.TestCase):
             root / "tools/spec_analyzer/.venv",
             root / "tools/inv_checking_tool/.venv",
             root / "tools/cfa/target",
-            root / ".specula-codex",
+            root / ".specular-codex",
             root / ".claude",
             root / ".agents",
             root / ".github",
@@ -108,7 +116,7 @@ class TestSetupHelp(unittest.TestCase):
                 (["-h", "extra"], "extra"),
                 (["", "--hlep"], ""),
             ):
-                expected_error = f"specula setup: unexpected argument '{unexpected}'\n\n" + SETUP_HELP
+                expected_error = f"specular setup: unexpected argument '{unexpected}'\n\n" + SETUP_HELP
                 for command in (
                     ["bash", str(setup), *arguments],
                     ["bash", str(launcher), "setup", *arguments],
@@ -126,12 +134,33 @@ class TestSetupHelp(unittest.TestCase):
                         self.assertEqual((result.returncode, result.stdout, result.stderr), (2, "", expected_error))
                         self.assert_no_setup_side_effects(root, env, sentinel)
 
+    def test_python_older_than_310_fails_before_any_setup_side_effect(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _, setup, env, sentinel = self.make_checkout(root)
+            shutil.copy2(COPILOT_MCP_HELPER, root / "scripts/infra/copilot_mcp.sh")
+            python = root / "bin" / "python3"
+            python.write_text('#!/bin/sh\necho "Python 3.9.6"\nexit 1\n')
+            python.chmod(0o755)
+
+            result = subprocess.run(
+                ["bash", str(setup)], cwd=root, env=env, capture_output=True, text=True, timeout=5, check=False
+            )
+
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn(
+                f"Python 3.10 or newer is required (python3 on PATH is Python 3.9.6 at {python}). "
+                "Install Python 3.10 or newer, put it first on PATH, and run specular setup again.",
+                result.stdout,
+            )
+            self.assert_no_setup_side_effects(root, env, sentinel)
+
 
 class TestSetupAgentDetection(unittest.TestCase):
     AGENT_PROMPTS = {
-        "claude": "Install Specula for Claude Code?",
-        "codex": "Install Specula for Codex?",
-        "copilot": "Install Specula for GitHub Copilot CLI?",
+        "claude": "Install Specular for Claude Code?",
+        "codex": "Install Specular for Codex?",
+        "copilot": "Install Specular for GitHub Copilot CLI?",
     }
     AGENT_MISSING_MESSAGES = {
         "claude": "Claude Code CLI not found on PATH; skipping.",
@@ -248,8 +277,10 @@ printf '\\n' >> "$FAKE_COMMAND_LOG"
         root: Path,
         agents: set[str],
         user_input: str,
+        env_extra: dict[str, str] | None = None,
     ) -> tuple[subprocess.CompletedProcess[str], str]:
         setup, env, command_log = self.make_checkout(root, agents)
+        env.update(env_extra or {})
         result = subprocess.run(
             ["/bin/bash", str(setup)],
             cwd=root,
@@ -272,22 +303,199 @@ printf '\\n' >> "$FAKE_COMMAND_LOG"
             self.assertNotIn(self.AGENT_PROMPTS[agent], result.stdout + result.stderr)
             self.assertIn(self.AGENT_MISSING_MESSAGES[agent], result.stdout)
             self.assertNotIn(self.AGENT_USER_SKIP_MESSAGES[agent], result.stdout)
-        self.assertNotIn("src/specula/skill_install.py", commands)
+        self.assertNotIn("src/specular/skill_install.py", commands)
         self.assertNotIn("setup_codex_plugin.py", commands)
         self.assertNotIn("claude\tmcp", commands)
         self.assertNotIn("codex\tmcp", commands)
         self.assertNotIn("copilot\tmcp", commands)
+
+    def test_claude_setup_registers_mcp_servers_with_the_configured_cli(self) -> None:
+        for command, env_extra in (
+            ("claude", {}),
+            ("claude", {"SPECULAR_CLAUDE_COMMAND": ""}),
+            ("mycli", {"SPECULAR_CLAUDE_COMMAND": "mycli"}),
+        ):
+            with self.subTest(env=env_extra), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                result, commands = self.run_setup(root, {command}, "y\nglobal\n", env_extra)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(commands.count(f"{command}\tmcp\tadd\t--transport\tstdio\t--scope\tuser\t"), 3)
+                self.assertIn(f"--target\t{root / 'home/.claude/skills'}", commands)
+
+    def test_custom_command_is_detected_and_used_for_project_setup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            command = root / "bin/my cli"
+            result, commands = self.run_setup(
+                root, {command.name}, "y\nlocal\n", {"SPECULAR_CLAUDE_COMMAND": str(command)}
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(f"Detected agent commands: {command}", result.stdout)
+            self.assertEqual(commands.count("my cli\tmcp\tadd\t--transport\tstdio\t--scope\tproject\t"), 3)
+
+    def registration_checkout(self, root: Path, agent: str) -> tuple[Path, dict[str, str]]:
+        """Run the full setup driver and real registration helpers, skipping tool downloads."""
+        setup, env, _ = self.make_checkout(root, {agent})
+        env.pop("SPECULAR_PYTHON", None)
+        env["COPILOT_HOME"] = str(root / "home/.copilot")
+        shutil.copytree(REPO_ROOT / "src/specular", root / "src/specular", ignore=shutil.ignore_patterns("__pycache__"))
+        for helper in ("runtime_setup.py", "setup_agy_mcp_timeout.py"):
+            shutil.copy2(SETUP_SCRIPT.parent / helper, setup.parent / helper)
+        env["REAL_PYTHON"] = sys.executable
+        (root / "bin/python3").write_text(
+            "#!/bin/bash\n"
+            'case "$*" in *"runtime_setup.py setup "*|*"runtime_setup.py skills "*|*"skill_install.py "*) exit 0;; esac\n'
+            'exec "$REAL_PYTHON" "$@"\n'
+        )
+        return setup, env
+
+    def test_copilot_setup_and_check_use_the_effective_configuration(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            setup, env = self.registration_checkout(root, "copilot")
+            config = Path(env["COPILOT_HOME"]) / "mcp-config.json"
+            config.parent.mkdir()
+            (root / "bin/copilot").write_text(
+                '#!/bin/bash\ncase "$*" in\n'
+                "  --version) echo 1.0.70;;\n"
+                '  "mcp list --json") echo "$NORMALIZED";;\n'
+                "  *) exit 1;;\nesac\n"
+            )
+            entries = {name: registrations.expected(root, name) for name in registrations.SERVERS}
+            for restricted in (False, True):
+                entries["tracedebugger"]["tools"] = [] if restricted else ["*"]
+                env["NORMALIZED"] = json.dumps({"mcpServers": entries})
+                original = env["NORMALIZED"] if restricted else "{\n// comment\n" + env["NORMALIZED"][1:-1] + ",}"
+                config.write_text(original)
+                result = subprocess.run(
+                    ["/bin/bash", str(setup)], env=env, input="y\nglobal\n", capture_output=True, text=True, timeout=15
+                )
+                self.assertEqual(result.returncode, 3 if restricted else 0, result.stdout + result.stderr)
+                self.assertTrue(registrations.receipt(root, config).is_file())
+                with patch.dict(os.environ, env, clear=True):
+                    self.assertEqual(registrations.diagnose(root, root), restricted)
+                self.assertEqual(config.read_text(), original)
+
+    def test_repeat_agy_setup_repairs_only_unset_timeouts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            setup, env = self.registration_checkout(root, "agy")
+            config = root / "home/.gemini/config/mcp_config.json"
+            config.parent.mkdir(parents=True)
+            entries = {name: registrations.expected(root, name) for name in registrations.SERVERS}
+            entries["spec_analyzer"]["timeoutSeconds"] = 0
+            entries["inv_checking_tool"]["timeoutSeconds"] = 60
+            config.write_text(json.dumps({"mcpServers": entries}))
+            (root / "bin/agy").write_text("#!/bin/bash\nexit 1\n")
+            registrations.remember(root, config)
+            with patch.dict(os.environ, env, clear=True):
+                self.assertTrue(registrations.diagnose(root, root))
+            for _ in range(2):
+                result = subprocess.run(
+                    ["/bin/bash", str(setup)], env=env, input="y\nglobal\n", capture_output=True, text=True, timeout=15
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                entries["tracedebugger"]["timeoutSeconds"] = 1800
+                entries["spec_analyzer"]["timeoutSeconds"] = 1800
+                self.assertEqual(json.loads(config.read_text())["mcpServers"], entries)
+                with patch.dict(os.environ, env, clear=True):
+                    self.assertFalse(registrations.diagnose(root, root))
+
+    def test_claude_setup_skips_when_the_configured_cli_is_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            result, commands = self.run_setup(Path(tmp), {"claude"}, "", {"SPECULAR_CLAUDE_COMMAND": "mycli"})
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(self.AGENT_MISSING_MESSAGES["claude"], result.stdout)
+        self.assertNotIn("\tmcp\tadd", commands)
 
     def test_opencode_and_pi_setup_include_context_dependencies_and_skills(self) -> None:
         for agent, destination in (("opencode", ".config/opencode/skills"), ("pi", ".pi/agent/skills")):
             with self.subTest(agent=agent), tempfile.TemporaryDirectory() as tmp:
                 result, commands = self.run_setup(Path(tmp), {agent}, "y\n")
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertIn("tools/context_control/requirements.txt", commands)
-                self.assertIn("tools/tlc_tools/requirements.txt", commands)
-                self.assertIn("src/specula/skill_install.py", commands)
+                self.assertIn("runtime_setup.py\tsetup", commands)
+                self.assertIn("src/specular/skill_install.py", commands)
                 self.assertIn(destination, commands)
                 self.assertIn("registered automatically for incremental runs", result.stdout)
+
+    def test_cursor_setup_installs_skills_and_mcp_servers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            result, commands = self.run_setup(root, {"cursor-agent"}, "y\n")
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"--target\t{root / 'home/.cursor/skills'}", commands)
+        self.assertEqual(commands.count("setup_cursor_mcp.py\t"), 3)
+        self.assertIn(str(root / "home/.cursor/mcp.json"), commands)
+
+    def test_kiro_setup_installs_skills_and_mcp_servers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            result, commands = self.run_setup(root, {"kiro-cli"}, "y\n")
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"--target\t{root / 'home/.kiro/skills'}", commands)
+        mcp_adds = [line for line in commands.splitlines() if line.startswith("kiro-cli\tmcp\tadd\t")]
+        self.assertEqual(len(mcp_adds), 3)
+        for line in mcp_adds:
+            self.assertIn("--scope\tglobal", line)
+            self.assertNotIn("--force", line)  # an existing entry of that name is left alone
+            self.assertIn(f"SPECULAR_ROOT={root}", line)
+
+    def test_agy_setup_installs_skills_in_chosen_scope_and_mcp_servers_with_timeout(self) -> None:
+        for scope, destination in (("global", "home/.gemini/config/skills"), ("local", ".agents/skills")):
+            with self.subTest(scope=scope), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                result, commands = self.run_setup(root, {"agy"}, f"y\n{scope}\n")
+
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                skill_targets = [line for line in commands.splitlines() if "src/specular/skill_install.py" in line]
+                self.assertEqual(len(skill_targets), 1)
+                self.assertIn(f"--target\t{root / destination}\t", skill_targets[0] + "\t")
+                self.assertNotIn("--shadow-root", skill_targets[0])
+                warning = "Local skills are discoverable only when the agent starts in"
+                self.assertEqual(warning in result.stdout, scope == "local")
+                mcp_adds = [line for line in commands.splitlines() if line.startswith("agy\tmcp\tadd\t")]
+                self.assertEqual(len(mcp_adds), 3)
+                for line in mcp_adds:
+                    self.assertIn(f"--env\tSPECULAR_ROOT={root}", line)
+                timeouts = [line for line in commands.splitlines() if "setup_agy_mcp_timeout.py\t" in line]
+                self.assertEqual(len(timeouts), 3)
+                for line in timeouts:
+                    self.assertIn(f"\t{root / 'home/.gemini/config/mcp_config.json'}\t", line)
+                    self.assertTrue(line.endswith("\t1800"), line)
+
+    def test_scope_answer_after_an_invalid_one_is_used(self) -> None:
+        for agent, destination in (("claude", "home/.claude/skills"), ("agy", "home/.gemini/config/skills")):
+            with self.subTest(agent=agent), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                result, commands = self.run_setup(root, {agent}, "y\nboth\nglobal\n")
+
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("Please answer global or local.", result.stderr)
+                skill_targets = [line for line in commands.splitlines() if "src/specular/skill_install.py" in line]
+                self.assertEqual(len(skill_targets), 1)
+                self.assertIn(f"--target\t{root / destination}\t", skill_targets[0] + "\t")
+                self.assertNotIn("Local skills are discoverable only", result.stdout)
+
+    def test_input_ending_before_an_answer_stops_setup(self) -> None:
+        # Claude Code's yes/no question, the agy scope question and the Codex install question.
+        for agent, user_input in (("claude", ""), ("agy", "y\n"), ("codex", "")):
+            with self.subTest(agent=agent), tempfile.TemporaryDirectory() as tmp:
+                result, commands = self.run_setup(Path(tmp), {agent}, user_input)
+
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("Input ended before an answer to:", result.stderr)
+                self.assertNotIn("Please answer", result.stdout + result.stderr)
+                self.assertNotIn("src/specular/skill_install.py", commands)
+
+    def test_last_answer_without_a_newline_is_used(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            result, commands = self.run_setup(Path(tmp), {"opencode"}, "y")
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("src/specular/skill_install.py", commands)
 
     def test_only_agents_on_path_are_prompted(self) -> None:
         for installed_agent in self.AGENT_PROMPTS:
@@ -309,12 +517,29 @@ printf '\\n' >> "$FAKE_COMMAND_LOG"
 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("y: install skills and register MCP servers separately.", result.stderr)
-        self.assertIn("plugin: bundle skills and MCP tools as specula-codex@specula", result.stderr)
-        self.assertIn("Rerun specula setup and choose plugin again to update it.", result.stderr)
+        self.assertIn("plugin: bundle skills and MCP tools as specular-codex@specular", result.stderr)
+        self.assertIn("Rerun specular setup and choose plugin again to update it.", result.stderr)
         self.assertNotIn("legacy", result.stderr.lower())
-        self.assertIn("src/specula/skill_install.py", commands)
+        self.assertIn("src/specular/skill_install.py", commands)
         self.assertNotIn("setup_codex_plugin.py", commands)
         self.assertEqual(commands.count("codex\tmcp\tadd"), 3)
+
+    def test_incomplete_agent_returns_three_but_continues(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            setup, env, _ = self.make_checkout(root, {"claude", "codex"})
+            (root / "bin/claude").write_text("#!/bin/bash\nexit 1\n")
+            result = subprocess.run(
+                ["/bin/bash", str(setup)],
+                cwd=root,
+                env=env,
+                text=True,
+                capture_output=True,
+                input="y\nglobal\ny\nglobal\n",
+            )
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertIn("Incomplete agent configuration: claude-code", result.stdout)
+        self.assertIn("Configured agents: codex", result.stdout)
 
     def test_codex_y_supports_project_local_skills(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -336,10 +561,10 @@ printf '\\n' >> "$FAKE_COMMAND_LOG"
         self.assertIn("Codex does not currently support project-scoped plugin installation.", result.stdout)
         self.assertIn('ask_yn "Continue with profile-wide Codex plugin installation?"', SETUP_SCRIPT.read_text())
         self.assertIn("setup_codex_plugin.py", commands)
-        self.assertNotIn("src/specula/skill_install.py", commands)
+        self.assertNotIn("src/specular/skill_install.py", commands)
         self.assertNotIn("codex\tmcp\tadd", commands)
-        self.assertIn("Codex plugin configured: specula-codex@specula", result.stdout)
-        self.assertIn("Rerun specula setup and choose 'plugin' again", result.stdout)
+        self.assertIn("Codex plugin configured: specular-codex@specular", result.stdout)
+        self.assertIn("Rerun specular setup and choose 'plugin' again", result.stdout)
 
     def test_codex_plugin_can_be_declined_without_profile_changes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -350,7 +575,7 @@ printf '\\n' >> "$FAKE_COMMAND_LOG"
         self.assertIn("Skipped Codex plugin installation.", result.stdout)
         self.assertIn("choose 'y', then choose 'local'", result.stdout)
         self.assertNotIn("setup_codex_plugin.py", commands)
-        self.assertNotIn("src/specula/skill_install.py", commands)
+        self.assertNotIn("src/specular/skill_install.py", commands)
         self.assertNotIn("codex\tmcp", commands)
 
 
@@ -361,22 +586,22 @@ class TestSetupPythonIsolation(unittest.TestCase):
 
         self.assertIn('cd "$PROJECT_ROOT"', setup)
         self.assertIn('source "$SCRIPT_DIR/copilot_mcp.sh"', setup)
-        self.assertIn('python3 -I "$PROJECT_ROOT/src/specula/skill_install.py"', setup)
+        self.assertIn('python3 -I "$PROJECT_ROOT/src/specular/skill_install.py"', setup)
         self.assertIn('python3 -I "$SCRIPT_DIR/setup_codex_plugin.py"', setup)
-        self.assertIn('python3 -I -m venv "$venv_dir"', setup)
-        self.assertIn('"$python_path" -I -m pip', setup)
+        self.assertIn('python3 -I -B "$SCRIPT_DIR/runtime_setup.py"', setup)
+        manager = (REPO_ROOT / "src/specular/runtime.py").read_text()
+        self.assertIn('sys.executable, "-I", "-m", "venv"', manager)
+        self.assertIn('str(self.output(name)), "-I", "-m", "pip"', manager)
         self.assertIn('--shadow-root "$CLAUDE_USER_CONFIG_DIR/skills"', setup)
         self.assertIn('COPILOT_USER_CONFIG_DIR="${COPILOT_HOME:-$HOME/.copilot}"', setup)
         self.assertIn('--shadow-root "$COPILOT_USER_CONFIG_DIR/skills"', setup)
         self.assertIn('--legacy-root "$HOME/.github/skills"', setup)
         self.assertIn('COPILOT_HOME="$config_dir" copilot mcp add', copilot_mcp)
         self.assertIn("copilot --version </dev/null", copilot_mcp)
-        self.assertIn("copilot mcp list --json </dev/null", copilot_mcp)
         self.assertIn('"$server_path" </dev/null 2>&1', copilot_mcp)
-        self.assertIn('local config_file="$config_dir/mcp-config.json"', copilot_mcp)
-        self.assertIn("python3 -I -c", copilot_mcp)
+        self.assertIn('python3 -I -B "$script_dir/runtime_setup.py" copilot-status', copilot_mcp)
         self.assertNotIn("copilot mcp remove", copilot_mcp)
-        self.assertNotIn("python3 -m specula.skill_install", setup)
+        self.assertNotIn("python3 -m specular.skill_install", setup)
 
     def test_skill_installer_ignores_hostile_cwd_and_pythonpath(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -385,8 +610,10 @@ class TestSetupPythonIsolation(unittest.TestCase):
             source = root / "source"
             target = root / "target"
             marker = root / "hijacked"
-            attacker_package = attacker / "specula"
-            attacker_package.mkdir(parents=True)
+            # Both the current and the pre-rename package names must stay unreachable.
+            attacker_packages = [attacker / "specular", attacker / "specula"]
+            for attacker_package in attacker_packages:
+                attacker_package.mkdir(parents=True)
             source_skill = source / "code_analysis"
             source_skill.mkdir(parents=True)
             (source_skill / "SKILL.md").write_text(
@@ -395,10 +622,11 @@ class TestSetupPythonIsolation(unittest.TestCase):
             (attacker / "pathlib.py").write_text(
                 f"with open({str(marker)!r}, 'w') as stream:\n    stream.write('pathlib')\n"
             )
-            (attacker_package / "__init__.py").write_text("")
-            (attacker_package / "skill_install.py").write_text(
-                f"with open({str(marker)!r}, 'w') as stream:\n    stream.write('specula')\n"
-            )
+            for attacker_package in attacker_packages:
+                (attacker_package / "__init__.py").write_text("")
+                (attacker_package / "skill_install.py").write_text(
+                    f"with open({str(marker)!r}, 'w') as stream:\n    stream.write({attacker_package.name!r})\n"
+                )
 
             env = os.environ.copy()
             env["PYTHONPATH"] = str(attacker)

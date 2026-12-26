@@ -8,6 +8,8 @@ than merely serializing threads inside one interpreter.
 from __future__ import annotations
 
 import contextlib
+import fcntl
+import io
 import json
 import multiprocessing
 import os
@@ -23,7 +25,9 @@ from pathlib import Path
 from typing import Any, cast
 from unittest import mock
 
-from specula import tlc_resources as tr
+import pytest
+
+from specular import tlc_resources as tr
 
 
 def _wait_for_file(path: Path, timeout: float = 5.0) -> str:
@@ -170,6 +174,21 @@ class ResourceCase(unittest.TestCase):
         if not isinstance(value, dict):
             raise AssertionError("ledger must contain a JSON object")
         return cast(dict[str, Any], value)
+
+
+class TestPreRenameEnvironment(unittest.TestCase):
+    def test_owner_refuses_pre_rename_budget_variables(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            files = {name: root / name for name in ("lease", "status", "report", "start", "stop")}
+            argv = ["owner", "--heap=1G", "--offheap=1G", "--workers=1", "--workers-label=1"]
+            argv += [f"--{name}-file={path}" for name, path in files.items()]
+            argv += [f"--parent-pid={os.getpid()}", "--", "true"]
+            err = io.StringIO()
+            with mock.patch.dict(os.environ, {"SPECULA_TLC_MEMORY_LIMIT": "200G"}), contextlib.redirect_stderr(err):
+                rc = tr.main(argv)
+        self.assertEqual(rc, 2)
+        self.assertIn("SPECULA_TLC_MEMORY_LIMIT -> SPECULAR_TLC_MEMORY_LIMIT", err.getvalue())
 
 
 class TestParsing(unittest.TestCase):
@@ -704,7 +723,8 @@ class TestOwnerCommand(ResourceCase):
         self.addCleanup(self.terminate, process)
 
         self.assertEqual(_wait_for_file(files["status"], timeout=10), "admitted\n")
-        self.assertEqual(int(_wait_for_file(pid_file, timeout=10)), process.pid)
+        # The JVM compiles Hold.java before main() runs, which can take a while on a loaded runner.
+        self.assertEqual(int(_wait_for_file(pid_file, timeout=60)), process.pid)
         ledger = self.ledger(str(self.root / "run"))
         token = next(iter(ledger["reservations"]))
         self.assertTrue(tr._reservation_is_live(tr._state_dir(str(self.root / "run")), token))
@@ -729,7 +749,8 @@ class TestOwnerCommand(ResourceCase):
         self.assertEqual(files["status"].read_text(), "error\n")
         self.assertIn("invalid memory size", files["report"].read_text())
 
-    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("bwrap"), "requires bubblewrap")
+    @pytest.mark.linux_only("PID namespaces through bubblewrap")
+    @unittest.skipUnless(shutil.which("bwrap"), "requires bubblewrap")
     def test_owner_flock_is_shared_across_pid_namespaces(self) -> None:
         bwrap = shutil.which("bwrap")
         assert bwrap is not None
@@ -831,6 +852,152 @@ class TestOwnerCommand(ResourceCase):
         self.assertEqual(json.loads((state / "ledger.json").read_text())["reservations"], {})
 
 
+class TestManagedSupervisor(ResourceCase):
+    def owner_identity(self, pid: int, identity: str | None = None) -> Path:
+        path = self.root / "identity.json"
+        path.write_text(json.dumps({"pid": pid, "identity": identity or tr._process_identity(pid)}))
+        return path
+
+    def test_owner_identity_is_not_first_sampled_by_the_guard(self) -> None:
+        identity = self.owner_identity(os.getpid(), "original")
+        with (
+            mock.patch.object(tr, "_process_identity", return_value="replacement"),
+            mock.patch.object(os, "kill") as kill,
+            self.assertRaisesRegex(tr.ResourceError, "exited before"),
+            tr._bind_managed_process(os.getpid(), identity),
+        ):
+            self.fail("must not bind a replacement")
+        kill.assert_not_called()
+
+    def test_owner_replacement_during_pidfd_binding_is_rejected(self) -> None:
+        identity = self.owner_identity(os.getpid(), "original")
+        descriptor = os.open(identity, os.O_RDONLY)
+        with (
+            mock.patch.object(tr, "_process_identity", side_effect=["original", "replacement"]),
+            mock.patch.object(os, "pidfd_open", return_value=descriptor, create=True),
+            mock.patch.object(signal, "pidfd_send_signal", create=True),
+            self.assertRaisesRegex(tr.ResourceError, "changed during"),
+            tr._bind_managed_process(os.getpid(), identity),
+        ):
+            self.fail("must not bind a replacement")
+        with self.assertRaises(OSError):
+            os.fstat(descriptor)
+
+    def test_posix_fallback_refuses_a_replacement(self) -> None:
+        process = tr._ManagedProcess(os.getpid(), "original", None)
+        with (
+            mock.patch.object(tr, "_process_identity", return_value="replacement"),
+            mock.patch.object(os, "kill") as kill,
+        ):
+            process.send(signal.SIGKILL)
+        kill.assert_not_called()
+
+    def test_posix_fallback_does_not_treat_an_unknown_live_process_as_exited(self) -> None:
+        process = tr._ManagedProcess(os.getpid(), "original", None)
+        with (
+            mock.patch.object(tr, "_process_identity", return_value=None),
+            mock.patch.object(os, "kill") as kill,
+            self.assertRaisesRegex(tr.ResourceError, "cannot inspect"),
+        ):
+            process.send(signal.SIGTERM)
+        kill.assert_called_once_with(os.getpid(), 0)
+
+    def test_posix_fallback_reads_a_process_that_exits_during_the_check_as_exited(self) -> None:
+        process = tr._ManagedProcess(os.getpid(), "original", None)
+        # Linux reports either error for /proc/<pid>/stat of a process that has just exited,
+        # from the existence check as well as from the read.
+        for error in (FileNotFoundError(), ProcessLookupError()):
+            for exists in (mock.Mock(return_value=True), mock.Mock(side_effect=error)):
+                with (
+                    self.subTest(
+                        error=type(error).__name__, raised_by="read" if exists.side_effect is None else "check"
+                    ),
+                    mock.patch.object(tr, "_process_identity", return_value="original"),
+                    mock.patch.object(Path, "is_file", exists),
+                    mock.patch.object(Path, "read_text", side_effect=error),
+                ):
+                    self.assertFalse(process.running())
+
+    def test_identity_of_a_process_that_exits_during_the_check_is_unknown(self) -> None:
+        with mock.patch.object(Path, "is_file", side_effect=ProcessLookupError()):
+            self.assertIsNone(tr._process_identity(os.getpid()))
+
+    def test_posix_fallback_can_terminate_the_original_process(self) -> None:
+        owner = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(owner.wait)
+        self.addCleanup(owner.kill)
+        identity = self.owner_identity(owner.pid)
+        with (
+            mock.patch.object(os, "pidfd_open", side_effect=OSError, create=True),
+            tr._bind_managed_process(owner.pid, identity) as process,
+        ):
+            self.assertIsNone(process.pidfd)
+            tr._terminate_managed_process(process, grace_seconds=0.1)
+        self.assertEqual(owner.wait(timeout=2), -signal.SIGTERM)
+
+    @pytest.mark.linux_only("signals through a pidfd")
+    @unittest.skipUnless(hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"), "requires pidfd")
+    def test_bound_pidfd_does_not_signal_a_replacement(self) -> None:
+        owner = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(owner.wait)
+        self.addCleanup(owner.kill)
+        identity = self.owner_identity(owner.pid)
+        with tr._bind_managed_process(owner.pid, identity) as process:
+            self.assertIsNotNone(process.pidfd)
+            owner.terminate()
+            owner.wait(timeout=2)
+            with (
+                mock.patch.object(os, "kill") as kill,
+                mock.patch.object(tr, "_process_identity", return_value="replacement"),
+            ):
+                process.send(signal.SIGKILL)
+                self.assertFalse(process.running())
+            kill.assert_not_called()
+
+    def test_lifetime_probe_never_retains_the_owner_lock(self) -> None:
+        path = self.root / "worker.lock"
+        descriptor = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            self.assertTrue(tr._lifetime_lock_held(path))
+        finally:
+            os.close(descriptor)
+        self.assertFalse(tr._lifetime_lock_held(path))
+        self.assertFalse(tr._lifetime_lock_held(self.root / "absent"))
+
+    def test_managed_owner_checks_cancellation_before_start_signal(self) -> None:
+        start = self.root / "start"
+        start.touch()
+        stop = self.root / "stop"
+        status = self.root / "owner-status"
+        publish = tr._publish_owner_status
+
+        def publish_then_cancel(status_file: Path, report_file: Path, state: str, report: str) -> None:
+            publish(status_file, report_file, state, report)
+            if state == "admitted":
+                stop.touch()
+
+        with (
+            mock.patch.object(os, "execvpe") as execute,
+            mock.patch.object(tr, "_publish_owner_status", side_effect=publish_then_cancel),
+        ):
+            code = tr.run_owner(
+                heap=tr.MIB,
+                offheap=tr.MIB,
+                workers=1,
+                workers_label="1",
+                lease_file=self.root / "lease",
+                status_file=status,
+                report_file=self.root / "report",
+                start_file=start,
+                stop_file=stop,
+                parent_pid=os.getpid(),
+                command=["should-not-start"],
+            )
+        self.assertEqual(code, 2)
+        execute.assert_not_called()
+
+
 class TestConcurrency(ResourceCase):
     def test_same_scope_admission_is_atomic_across_processes(self) -> None:
         scope = str(self.root / "concurrent-run")
@@ -900,6 +1067,37 @@ class TestConcurrency(ResourceCase):
         self.assertTrue(timed_out)
         self.assertEqual(owner.wait(timeout=3), -signal.SIGTERM)
         self.assertEqual(status.read_text(), "timed-out\n")
+
+    def test_timeout_watchdog_kills_an_owner_that_ignores_sigterm(self) -> None:
+        for pidfd in (True, False):
+            with self.subTest(pidfd=pidfd):
+                owner = subprocess.Popen(["sh", "-c", "trap '' TERM; exec sleep 60"])
+                self.addCleanup(owner.wait)
+                self.addCleanup(owner.kill)
+                status = self.root / f"watchdog-status-stubborn-{pidfd}"
+                with contextlib.ExitStack() as stack:
+                    if not pidfd:
+                        stack.enter_context(mock.patch.object(os, "pidfd_open", side_effect=OSError, create=True))
+                    timed_out = tr.enforce_timeout(owner.pid, 1, status, kill_grace_seconds=0.5)
+
+                self.assertTrue(timed_out)
+                self.assertEqual(owner.wait(timeout=3), -signal.SIGKILL)
+                self.assertEqual(status.read_text(), "timed-out\n")
+
+    def test_timeout_watchdog_does_not_kill_a_pid_reused_during_the_grace_period(self) -> None:
+        status = self.root / "watchdog-status-reused"
+        identities = iter(["original", "original", "original"])
+        with (
+            mock.patch.object(tr, "_process_identity", side_effect=lambda _pid: next(identities, "replacement")),
+            mock.patch.object(time, "sleep"),
+            mock.patch.object(os, "kill") as kill,
+            mock.patch.object(os, "pidfd_open", side_effect=OSError, create=True),
+        ):
+            timed_out = tr.enforce_timeout(os.getpid(), 1, status, kill_grace_seconds=0.5)
+
+        self.assertTrue(timed_out)
+        self.assertIn(mock.call(os.getpid(), signal.SIGTERM), kill.call_args_list)
+        self.assertNotIn(mock.call(os.getpid(), signal.SIGKILL), kill.call_args_list)
 
 
 if __name__ == "__main__":
