@@ -1,0 +1,28 @@
+# Temporary probe for issue #405 PR A: what a pull_request_target run sees. Deleted after use.
+name: probe
+on:
+  pull_request_target:
+    branches: [probe/base]
+    types: [opened, synchronize, reopened, ready_for_review]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Event fields
+        run: |
+          echo "action=$(jq -r .action "$GITHUB_EVENT_PATH")"
+          echo "draft=$(jq -r '.pull_request.draft' "$GITHUB_EVENT_PATH")"
+          echo "has_draft_key=$(jq -r '.pull_request | has("draft")' "$GITHUB_EVENT_PATH")"
+          echo "head.ref=$(jq -r .pull_request.head.ref "$GITHUB_EVENT_PATH") head.sha=$(jq -r .pull_request.head.sha "$GITHUB_EVENT_PATH")"
+          echo "GITHUB_REF=$GITHUB_REF GITHUB_SHA=$GITHUB_SHA"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, as in examples/ci/specular-ci.yml
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Refs after checkout
+        run: |
+          git for-each-ref --format='%(refname) %(objectname:short)'
+          echo "HEAD=$(git rev-parse --short HEAD)"
