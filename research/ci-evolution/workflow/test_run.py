@@ -292,7 +292,7 @@ class WorkflowTest(unittest.TestCase):
     def adapt(self, cmd, **kwargs):
         """A stand-in for the Claude Code adapter that edits the workspace like the Codex stand-in."""
         if not cmd[0].endswith("/claude-code.sh"):
-            return self.real_run(cmd, **kwargs)
+            return self.invoke(cmd, **kwargs)
         flags = dict(arg[2:].split("=", 1) for arg in cmd[1:])
         self.adapter_calls.append(flags)
         self.invoke(["codex"], cwd=kwargs["cwd"], stdout=io.StringIO())
@@ -322,10 +322,33 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(state["sessions"]["model"], "model-id")
         self.assertEqual(state["agent"], "claude-code")
 
+    def test_adapter_turns_keep_the_llm_and_account_of_the_start(self):
+        work = {"CLAUDE_MODEL": "sonnet", "CLAUDE_ALIAS": "work"}
+        other = {"CLAUDE_MODEL": "haiku", "CLAUDE_ALIAS": "other"}
+        flags = ["--model", "opus", "--claude-alias", "wf"]
+        for variable in work:
+            os.environ.pop(variable, None)
+        for name, extra, first, later, expected in (
+            ("unset", [], work, {}, ("sonnet", "work")),
+            ("changed", [], work, other, ("sonnet", "work")),
+            ("added", [], {}, other, ("", "claude")),
+            ("flags", flags, work, other, ("opus", "wf")),
+        ):
+            with self.subTest(name=name), patch.object(run.subprocess, "run", side_effect=self.adapt):
+                self.adapter_calls, out = [], str(self.root / name)
+                with patch.dict(os.environ, first):
+                    start = ["start", str(self.case), out, *self.start[3:], "--agent", "claude-code", *extra]
+                    self.assertEqual(run.main(start), 0)
+                with patch.dict(os.environ, later):
+                    self.assertEqual(run.main(["repair", out, "model", "refine state"]), 0)
+                    self.assertEqual(self.run_all(None, "check", out), 0)
+                used = [(call.get("model"), call.get("claude-alias")) for call in self.adapter_calls]
+                self.assertEqual(used, [expected] * 5)
+
     def test_adapter_failure_fails_the_run(self):
         def fail(cmd, **kwargs):
             if not cmd[0].endswith("/claude-code.sh"):
-                return self.real_run(cmd, **kwargs)
+                return self.invoke(cmd, **kwargs)
             raise subprocess.CalledProcessError(75, cmd)
 
         with patch.object(run.subprocess, "run", side_effect=fail), self.assertRaises(SystemExit):
@@ -344,8 +367,9 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(json.loads((self.out / "run.json").read_text())["status"], "failed")
 
     def test_codex_runs_without_agent(self):
-        self.assertEqual(run.main(self.start), 0)
-        self.assertTrue(all(cmd[0] == "codex" for _, cmd in self.calls))
+        with patch.dict(os.environ, CLAUDE_MODEL="sonnet", CLAUDE_ALIAS="work"):
+            self.assertEqual(run.main(self.start), 0)
+        self.assertTrue(all(cmd[0] == "codex" and "--model" not in cmd for _, cmd in self.calls))
         self.assertNotIn("agent", json.loads((self.out / "run.json").read_text()))
 
 

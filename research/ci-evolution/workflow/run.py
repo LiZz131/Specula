@@ -228,9 +228,9 @@ def adapter_turn(run, state, resume_name, turn, work, prompt):
         f"--log={log}",
         f"--resume-state={resume}",
         f"--effort={state['effort']}",
+        # Pass this even when it is empty: without the flag, the adapter reads CLAUDE_MODEL.
+        f"--model={state['model'] or ''}",
     ]
-    if state["model"]:
-        command.append(f"--model={state['model']}")
     if state.get("claude_alias"):
         command.append(f"--claude-alias={state['claude_alias']}")
     subprocess.run(command, cwd=work, stdin=subprocess.DEVNULL, check=True)
@@ -349,7 +349,11 @@ def main(argv=None):
     args = parser.parse_args(argv)
     run = args.run.resolve()
     if args.action == "start":
-        if not args.agent and (args.effort or args.claude_alias):
+        if args.agent:
+            # Settle these once, as the adapter would. Later turns, also of check and repair, take them from run.json.
+            args.model = args.model or os.getenv("CLAUDE_MODEL")
+            args.claude_alias = args.claude_alias or os.getenv("CLAUDE_ALIAS") or "claude"
+        elif args.effort or args.claude_alias:
             parser.error("--effort and --claude-alias require --agent")
         try:
             state = prepare(args.case.resolve(), run, args.config.resolve(), args.model, args.round3)
