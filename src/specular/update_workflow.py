@@ -27,7 +27,9 @@ def script() -> Path:
 
 def digest() -> str:
     """Hash the workflow files and the skills of its default configuration, for result reuse."""
-    paths = [path for path in WORKFLOW.rglob("*") if path.is_file() and path.suffix in {".py", ".md", ".json"}]
+    # Every file can change a result (the TLC watch is a script and Java
+    # sources); the workflow's own tests cannot.
+    paths = [path for path in WORKFLOW.rglob("*") if path.is_file() and not path.name.startswith("test_")]
     config = WORKFLOW / "default.json"
     if config.is_file():
         for skills in json.loads(config.read_text()).values():
@@ -37,7 +39,9 @@ def digest() -> str:
         paths.append(script())
     result = hashlib.sha256()
     for path in sorted({path.resolve() for path in paths if "__pycache__" not in path.parts}):
-        result.update(str(path).encode() + b"\0" + path.read_bytes() + b"\0")
+        # A relative name, so moving the checkout keeps the reuse key.
+        name = os.path.relpath(path, ROOT)
+        result.update(name.encode() + b"\0" + path.read_bytes() + b"\0")
     return result.hexdigest()
 
 
@@ -61,10 +65,13 @@ def run(
     case: Path, output: Path, *, agent: str, model: str | None, effort: str | None, claude_alias: str | None
 ) -> dict[str, Any]:
     """Start the workflow; return its run.json, or fail when it did not complete."""
+    if not script().is_file():
+        raise CIError(f"--workflow needs a Specular source checkout; {script()} is missing")
     command = [sys.executable, str(script()), "start", str(case), str(output)]
     if model:
         command.append(f"--model={model}")
-    # The workflow calls Codex itself; other agents go through their Specular adapter.
+    # The workflow calls Codex itself, without an effort setting; other agents
+    # go through their Specular adapter.
     if agent != "codex":
         command.append(f"--agent={agent}")
         if effort:

@@ -139,7 +139,7 @@ class CIPipeline(Pipeline):
         self.receipt: Path | None = None
         self._checker_changed = False
         self._agy_project_unrecorded = False
-        self.workflow = False
+        self.use_update_workflow = False
 
     def parse_args(self, argv: list[str]) -> int | None:
         ordinary: list[str] = []
@@ -147,7 +147,7 @@ class CIPipeline(Pipeline):
             if arg == "--incremental":
                 self.incremental = True
             elif arg == "--workflow":
-                self.workflow = True
+                self.use_update_workflow = True
             elif arg == "--ci-candidate":
                 self.candidate = self._candidate_given = True
             elif arg.startswith("--ci-dir="):
@@ -189,7 +189,7 @@ class CIPipeline(Pipeline):
         if self.ci_dir is None:
             print("ERROR: --incremental requires --ci-dir=PATH", file=sys.stderr)
             return 1
-        if self.workflow and not self.incremental:
+        if self.use_update_workflow and not self.incremental:
             print("ERROR: --workflow requires --incremental", file=sys.stderr)
             return 1
         if self.candidate and (self.ci_init or not (self.incremental or self._run_id_given)):
@@ -487,7 +487,7 @@ class CIPipeline(Pipeline):
         print(f"Checker:      {self.checker}")
         print(f"CI directory: {self.ci_dir}\nRun: {self.run_id}\nSource update: {self.run_dir}/source.diff")
         work = Path(self.get_work_dir(names[0]))
-        if self.workflow:
+        if self.use_update_workflow:
             self._run_update_workflow(work)
             return 0
         request_path = work / CONFIRMATION_REQUEST
@@ -656,7 +656,7 @@ class CIPipeline(Pipeline):
         work = Path(self.get_work_dir(name))
         if not self.incremental:
             ci_verdict.from_confirmation(work, self.run_id)
-        if self.workflow:
+        if self.use_update_workflow:
             verdict = update_workflow.verdict(self.run_dir / "workflow")
         else:
             verdict = ci_verdict.finalize(

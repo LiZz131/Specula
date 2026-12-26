@@ -860,7 +860,8 @@ class GitHubEvents(unittest.TestCase):
             "import json, os, shutil, sys\nfrom pathlib import Path\n"
             "control = Path(__file__).parent\n"
             "# Its adapters check the CI lease that Specular passes down.\n"
-            "for key in ('SPECULAR_RUN_LOCK_FD', 'SPECULAR_CI_LOCK_FD', 'SPECULAR_CI_EVENT_LOCK_FD'):\n"
+            "os.fstat(int(os.environ['SPECULAR_CI_LOCK_FD']))\n"
+            "for key in ('SPECULAR_RUN_LOCK_FD', 'SPECULAR_CI_EVENT_LOCK_FD'):\n"
             "    if key in os.environ:\n"
             "        os.fstat(int(os.environ[key]))\n"
             "command, case, run, *options = sys.argv[1:]\n"
@@ -877,8 +878,9 @@ class GitHubEvents(unittest.TestCase):
             "    stream.write('\\\\* updated\\n')\n"
             "bugs = (control / 'bugs').read_text() if (control / 'bugs').exists() else 'NO BUGS\\n'\n"
             "(Path(run) / 'bugs.md').write_text(bugs)\n"
-            "status = 'failed' if (control / 'fail').exists() else 'completed' if bugs.startswith('NO BUGS') else 'needs_review'\n"
-            "(Path(run) / 'run.json').write_text(json.dumps({'status': status, 'checks': {}}))\n"
+            "review = ['Fixture review note'] if (control / 'review').exists() or not bugs.startswith('NO BUGS') else []\n"
+            "status = 'failed' if (control / 'fail').exists() else 'needs_review' if review else 'completed'\n"
+            "(Path(run) / 'run.json').write_text(json.dumps({'status': status, 'checks': {}, 'round3': {'review': review}}))\n"
             "sys.exit({'completed': 0, 'needs_review': 2}.get(status, 1))\n"
         )
         return {"SPECULAR_WORKFLOW_RUN": str(script)}
@@ -959,3 +961,18 @@ class GitHubEvents(unittest.TestCase):
         self.assertEqual(pushed.returncode, 0, pushed.stdout + pushed.stderr)
         self.assertEqual(len(self.workflow_calls()), 1)
         self.assertRegex((reports / "summary.md").read_text(), r"\| inherited PR result \| PASS \|")
+
+    def test_workflow_review_notes_without_bugs_pass_and_reach_the_report(self) -> None:
+        environment = self.workflow()
+        (self.fixture.work / "workflow/review").write_text("")
+        self.fixture.change_source("Reviewed change\n")
+        result, reports = self.event(
+            "push",
+            {"ref": "refs/heads/trunk", "after": self.fixture.git("rev-parse", "HEAD")},
+            "--workflow",
+            extra_env=environment,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertRegex((reports / "summary.md").read_text(), r"\| checked \| PASS \|")
+        report = next(reports.glob("*/ci-report.md")).read_text()
+        self.assertIn("Fixture review note", report)
