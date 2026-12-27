@@ -7,6 +7,11 @@ update, compare the behavior of both versions, find the affected actions and
 their consumers, and edit the model. If base.tla has no notes yet, add them to
 the operators you touch.
 
+The update holds every change from old-source/ to new-source/, including
+changes to documentation and other files that CI did not check on their own.
+Consider whether any of them changes a requirement or assumption that the model
+depends on.
+
 You may build and run the code, write tests and probes, and run SANY and TLC.
 TLA2TOOLS holds the path of tla2tools.jar when it is set. Choose the method and
 decide how much checking the update needs. Edit files only in this workspace.
