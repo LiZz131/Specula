@@ -20,6 +20,10 @@ class Config:
     ignore_paths: tuple[str, ...]
 
 
+# Used when a branch has no configuration file, so checks run as they did before it existed.
+DEFAULT = Config("auto", ())
+
+
 def _error(message: str) -> ValueError:
     return ValueError(f"{FILE}: {message}")
 

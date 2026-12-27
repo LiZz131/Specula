@@ -480,13 +480,13 @@ class GitHubCI:
                 continue
         return fallback
 
-    def _trigger_settings(self, event: Event, tip: str) -> ci_config.Config:
+    def _trigger_settings(self, tip: str) -> ci_config.Config:
         # Read from the target branch, never from the checked-out PR head, so a
         # PR cannot change how its own check is triggered.
         try:
             text = git(self.source, "show", f"{tip}:{ci_config.FILE}")
         except CIError:
-            raise CIError(f"no {ci_config.FILE} on {event.branch}") from None
+            return ci_config.DEFAULT
         return ci_config.parse(text)
 
     def _has_newer_commit(self, branch: str, head: str) -> bool:
@@ -509,7 +509,7 @@ class GitHubCI:
     def process(self, event: Event, *, force: bool = False, revision: str | None = None) -> int:
         with self.prepared(event):
             current = self.store.current()
-            trigger = self._trigger_settings(event, self._branch_tip(event.branch, current["source_commit"]))
+            trigger = self._trigger_settings(self._branch_tip(event.branch, current["source_commit"]))
             if event.kind == "pr":
                 if event.draft:
                     return self._not_run(event, "draft")

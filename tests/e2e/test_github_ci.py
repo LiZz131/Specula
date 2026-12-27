@@ -871,12 +871,22 @@ class GitHubEvents(unittest.TestCase):
         self.fixture.commit("PR change")
         self.fixture.git("checkout", "-q", "trunk")
 
-    def test_missing_configuration_fails_without_an_agent(self) -> None:
+    def test_missing_configuration_checks_as_before(self) -> None:
         self.fixture.git("rm", "-q", ".specular/ci.yml")
         self.fixture.commit("Remove CI configuration")
-        result, reports = self.push()
-        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertIn("no .specular/ci.yml on trunk", self.summary(reports))
+        self.pr_changing("docs/guide.txt")
+        result, reports = self.open_pr()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("candidate checked", self.summary(reports))
+        self.assertEqual(self.calls(), 1)
+
+    def test_missing_configuration_still_skips_drafts(self) -> None:
+        self.fixture.git("rm", "-q", ".specular/ci.yml")
+        self.fixture.commit("Remove CI configuration")
+        self.prepare_pr()
+        result, reports = self.open_pr(draft=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("| not run: draft |", self.summary(reports))
         self.assertEqual(self.calls(), 0)
 
     def test_invalid_configuration_fails_without_an_agent(self) -> None:
