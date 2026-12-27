@@ -718,7 +718,10 @@ def _merged_reports(db, latest):
 
 
 def record_merge(directory, pr, base, revision, *, pr_revision=None):
-    """The caller verified that this PR source was merged, possibly into a different tree."""
+    """The caller verified that this PR source was merged, possibly into a different tree.
+
+    Return whether the branch can reuse the PR result; otherwise it needs a check of the merged code.
+    """
     ci = context(directory, base, revision, pr, base)
     with starting(ci) as db:
         latest = _load(db, f"last:{pr}")
@@ -752,6 +755,7 @@ def record_merge(directory, pr, base, revision, *, pr_revision=None):
         marker = {"check": latest["check"], "attempt": latest["attempt"], "revision": revision, "complete": reusable}
         _store(db, "last:None", marker)
         _store(db, f"last:{pr}", {})
+        return reusable
 
 
 def _verdict(bugs, warnings, incomplete):
