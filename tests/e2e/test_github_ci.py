@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 import signal
 import subprocess
@@ -927,6 +928,47 @@ class GitHubEvents(unittest.TestCase):
         result, reports = self.open_pr()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("candidate checked", self.summary(reports))
+        self.assertEqual(self.calls(), 1)
+
+    def push_config_ignoring_docs(self) -> None:
+        self.write_config("trigger:\n  mode: auto\n  ignore_paths: ['docs/**']\n")
+        result, _ = self.push()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.calls(), 1)
+
+    def test_push_of_only_ignored_paths_is_not_run_and_the_next_check_covers_it(self) -> None:
+        self.push_config_ignoring_docs()
+        (self.source / "docs").mkdir()
+        (self.source / "docs/guide.txt").write_text("New requirement\n")
+        self.fixture.commit("Document a requirement")
+        result, reports = self.push()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("| not run: only ignored paths changed since the current model |", self.summary(reports))
+        self.assertEqual(self.calls(), 1)
+        self.fixture.change_source("Code change\n")
+        result, reports = self.push()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.calls(), 2)
+        row = re.search(r"\| checked \| \S+ \| (\S+) \|", self.summary(reports))
+        assert row is not None
+        run = self.ci / "runs" / row.group(1)
+        self.assertIn("docs/guide.txt", (run / "source.diff").read_text())
+        prompt = next(run.glob("**/.incremental-prompt.md")).read_text()
+        self.assertIn("files that CI did not check on their own", prompt)
+
+    def test_merge_queue_of_only_ignored_paths_is_not_run(self) -> None:
+        self.push_config_ignoring_docs()
+        self.pr_changing("docs/guide.txt")
+        base = self.fixture.git("rev-parse", "trunk")
+        head = self.fixture.git("rev-parse", "feature")
+        group = self.fixture.git("commit-tree", f"{head}^{{tree}}", "-p", base, "-p", head, "-m", "merge group")
+        self.fixture.git("update-ref", "refs/heads/queue", group)
+        result, reports = self.event(
+            "merge_group",
+            {"action": "checks_requested", "merge_group": {"base_ref": "refs/heads/trunk", "head_sha": group}},
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("| not run: only ignored paths changed since the current model |", self.summary(reports))
         self.assertEqual(self.calls(), 1)
 
     def test_event_for_an_older_pr_commit_is_not_run(self) -> None:

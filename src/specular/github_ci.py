@@ -501,6 +501,10 @@ class GitHubCI:
             return False
         return True
 
+    def _only_ignored(self, base: str, target: str, trigger: ci_config.Config) -> bool:
+        changed = git(self.source, "diff", "--name-only", "--no-renames", "-z", base, target).split("\0")
+        return ci_config.only_ignored(filter(None, changed), trigger.ignore_paths)
+
     def _not_run(self, event: Event, reason: str) -> int:
         print(f"Not run: {reason}")
         self.rows.append({"commit": event.target, "status": f"not run: {reason}", "complete": False})
@@ -536,11 +540,12 @@ class GitHubCI:
                             git(self.source, "merge", "--abort")
                         raise
                     target = git(self.source, "rev-parse", "HEAD")
-                    changed = git(self.source, "diff", "--name-only", "--no-renames", "-z", base, target).split("\0")
-                    if ci_config.only_ignored(filter(None, changed), trigger.ignore_paths):
+                    if self._only_ignored(base, target, trigger):
                         return self._not_run(event, "only ignored paths changed")
                 else:
                     target = event.target
+                    if self._only_ignored(current["source_commit"], target, trigger):
+                        return self._not_run(event, "only ignored paths changed since the current model")
                 return self.check(event, target, candidate=True, force=force)
             target = event.target
             if event.kind in {"schedule", "workflow_dispatch"}:
@@ -568,6 +573,10 @@ class GitHubCI:
                         }
                     )
                     return ci_verdict.exit_code(current.get("verdict"))
+            # Skipped changes stay in the diff from the current model, so the
+            # next check that runs covers them.
+            if event.kind == "push" and self._only_ignored(current["source_commit"], target, trigger):
+                return self._not_run(event, "only ignored paths changed since the current model")
             # The incremental runner diffs from the last completed snapshot to
             # this target, including all intervening net changes in one run.
             return self.check(event, target, candidate=False, force=force)
