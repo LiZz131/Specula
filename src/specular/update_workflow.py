@@ -49,13 +49,13 @@ def build_case(case: Path, source: Path, old: str, new: str, work: Path, patch: 
     """Lay out the workflow input: both source trees, the current model, its scope and the diff."""
     case.mkdir()
     for name, commit in (("old-source", old), ("new-source", new)):
-        archive = case / f"{name}.tar"
-        git(source, "archive", "--format=tar", commit, output=archive)
-        (case / name).mkdir()
-        unpacked = subprocess.run(["tar", "-xf", str(archive), "-C", str(case / name)], capture_output=True, text=True)
-        archive.unlink()
-        if unpacked.returncode:
-            raise CIError(f"cannot unpack {name}: {unpacked.stderr.strip()[:500]}")
+        # Every tracked file as committed, through a separate index so the
+        # source stays untouched; git archive would leave out export-ignore
+        # files and rewrite export-subst ones.
+        index = case / f".{name}.index"
+        git(source, "read-tree", commit, index=index)
+        git(source, "checkout-index", "--all", f"--prefix={case / name}/", index=index)
+        index.unlink()
     shutil.copytree(work / "spec", case / "spec")
     shutil.copyfile(work / "modeling-brief.md", case / "model-scope.md")
     shutil.copyfile(patch, case / "update.patch")
