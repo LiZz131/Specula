@@ -39,15 +39,16 @@ def write_json(path: Path, value: object) -> None:
     temporary.replace(path)
 
 
-def git(repo: Path, *args: str, output: Path | None = None) -> str:
+def git(repo: Path, *args: str, output: Path | None = None, index: Path | None = None) -> str:
     command = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-C", str(repo), *args]
+    environment = clean_git_environment({"GIT_INDEX_FILE": str(index)} if index is not None else None)
     if output is not None:
         with output.open("xb") as stream:
-            result = subprocess.run(command, env=clean_git_environment(), stdout=stream, stderr=subprocess.PIPE)
+            result = subprocess.run(command, env=environment, stdout=stream, stderr=subprocess.PIPE)
         text = ""
         error = result.stderr.decode(errors="replace")
     else:
-        completed = subprocess.run(command, env=clean_git_environment(), capture_output=True, text=True)
+        completed = subprocess.run(command, env=environment, capture_output=True, text=True)
         result = completed  # type: ignore[assignment]
         text, error = completed.stdout, completed.stderr
     if result.returncode:

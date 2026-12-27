@@ -347,8 +347,9 @@ def adapter_turn(run, state, resume_name, turn, work, prompt):
     if state.get("claude_alias"):
         command.append(f"--claude-alias={state['claude_alias']}")
     # No --max-budget: Claude Code tells the model what is left, and the model then skips checks.
+    # Keep the run lock that Specular CI passes down; its adapters check it.
     with locked(prompt_file) as stream:
-        subprocess.run(command, cwd=work, stdin=stream, check=True)
+        subprocess.run(command, cwd=work, stdin=stream, check=True, close_fds=False)
     answer = run / f"{turn}.last-message.txt"
     report = answer.read_text().strip() if answer.is_file() else ""
     sid = json.loads(resume.read_text()).get("session_id") if resume.is_file() else None
