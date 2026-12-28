@@ -33,7 +33,9 @@ export TLA2TOOLS=/path/to/tla2tools.jar
 python3 run.py start /path/to/case /path/to/new-run
 ```
 
-Choose a fresh output directory outside the case. Add `--model NAME` to select the LLM for all steps. `TLA2TOOLS` needs an absolute path, and the TLC steps need the full JDK. Set `TLC_COMMUNITY_MODULES` if a suite needs the extra modules.
+Choose a fresh output directory outside the case. Add `--model NAME` to select the LLM for all steps. `TLA2TOOLS` needs an absolute path. Set `TLC_COMMUNITY_MODULES` if a suite needs the extra modules.
+
+For TLC review, put `java`, `javac` and `jar` from the same JDK (21 or later) on `PATH`. The workflow builds the observer before the first agent turn. If the build fails, fix the setup and use `resume`. If you switch to an incompatible JDK during an interrupted TLC review, restore the original JDK or use `resume --fresh-context` to restart that step.
 
 To run every step with Claude Code instead, add `--agent claude-code`. Each turn then goes through Specular's adapter, `scripts/launch/adapters/claude-code.sh`. The run directory keeps the prompt of each turn in `NN-role.prompt.md`, its log, final answer and usage in `NN-role.log`, `NN-role.last-message.txt` and `NN-role.usage.json`, and the session in `role.resume.json` for the model and property steps, which `repair` resumes, or in `NN-role.resume.json` for the others. `--effort` sets the reasoning effort, `high` by default. `--claude-alias NAME` uses the Claude configuration in `~/.NAME`, so that your own settings, hooks and plugins stay out of the run. Claude Code still reads `.claude/` and `CLAUDE.md` in the folders above the run directory, so choose one outside your projects. Unlike Codex, this path does not limit writes to the workspace. A failed adapter call fails the run.
 
@@ -171,7 +173,7 @@ Each turn counts on the day it started, so a run that was resumed, checked or re
 The bugs come from runs with [`--ci-dir`](#save-findings-for-ci). A bug found is one that a test reproduced. Findings that no test reproduced are counted separately. The cost per bug is the cost of all runs in the period, also of those without a bug, divided by the bugs found.
 
 - Each bug counts once per `--ci-dir`, on the day of the turn that first reproduced it. Later reports do not count again, not even when the bug returns after a fix.
-- An ignored bug still counts.
+- An ignored bug still counts, but the output says how many were ignored, for example `Bugs found: 5 (1 ignored)`. It stays marked if a later check reports it again. If a finding was ignored before a test first reproduced it, the bug is not marked.
 - A bug that was already known at its first report in the given folders is left out, because an earlier run found it.
 - If some runs have no bug records, the bugs and the cost per bug are marked `incomplete`. If none has them, the bugs are `unknown`.
 
@@ -188,6 +190,8 @@ Ctrl-C marks the run as `interrupted` in `run.json` and prints this command. Aft
 Finished steps are not run again. The interrupted step continues in its own session and workspace, as a new turn. The model and the other settings stay those of the run. This also works for an interrupted `check` or `repair`.
 
 The interrupted step starts over in a new session and a fresh workspace if its session was not saved or if its inputs were changed. Use `--fresh-context` to start it over yourself, for example when the session fails again and again. The old workspace stays in the run directory: as `NN-role.interrupted/` for the model and property steps, and under its own name for the others. `NN-role.before/` holds the suite that a step started with.
+
+If a step finishes but its result cannot be used, for example because the bug report has text before the JSON, the runner tells the agent why and continues the step once by itself, as a new turn. The run stops if that result is rejected too, or if the session was not saved. `resume` then continues it as usual.
 
 `resume` refuses while the run or its agent is still working, because an agent can outlive a killed runner. A TLC call that was killed counts as incomplete, so the TLC review can then end with `needs_review`.
 
