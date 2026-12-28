@@ -162,6 +162,8 @@ class CommitStatus:
     sha: str
     state: Literal["pending", "error", "failure", "success"]
     description: str
+    # A failure that also goes to the PR's current head, if a push made it while the check ran.
+    fails_later_head: bool = False
 
 
 class GitHubCI:
@@ -242,6 +244,7 @@ class GitHubCI:
         git(self.source, "checkout", "--quiet", "--detach", event.target)
         ci_init._directory(self.store.root, ".github-ci/attempts")
         ci_init._directory(self.store.root, ".github-ci/prs")
+        ci_init._directory(self.store.root, ".github-ci/requested")
 
     def _fetch_branches(self) -> None:
         git(
@@ -638,6 +641,10 @@ class GitHubCI:
             return CommitStatus(sha, "failure", f"FAIL: {row['status']}")
         return CommitStatus(sha, "success", f"{verdict}: {row['status']}")
 
+    def _pr_record(self, number: int) -> Path:
+        # The PR's latest finished requested check, so a later push keeps its failure.
+        return self.directory / "requested" / f"{number}.json"
+
     def _requested_check(
         self,
         event: Event,
@@ -658,7 +665,17 @@ class GitHubCI:
             notes.append(f"also covers {unchecked} unchecked commit{'s' if unchecked > 1 else ''} on {event.branch}")
         row["status"] = f"{row['status']} ({'; '.join(notes)})"
         self.commit_status = self._status_of(event.target, row)
+        self.commit_status.fails_later_head = self.commit_status.state == "failure"
+        self._save_pr_result(event, row)
         return code
+
+    def _save_pr_result(self, event: Event, row: dict[str, Any]) -> None:
+        """Keep the PR's latest finished check, from a request or reused for a new head."""
+        if row.get("complete") is True and event.pr_number is not None:
+            write_json(
+                self._pr_record(event.pr_number),
+                {"head": event.target, "verdict": row.get("verdict"), "run_id": row.get("run_id")},
+            )
 
     def _not_run_reason(self, current: dict[str, Any], event: Event, config: ci_config.Config) -> str:
         """Why a push or merge queue in manual mode is not run when no result covers it."""
@@ -686,9 +703,22 @@ class GitHubCI:
         row = self.rows[-1]
         if not str(row["status"]).startswith("not run:"):
             self.commit_status = self._status_of(event.target, row)
+            self._save_pr_result(event, row)
             return code
-        self.commit_status = CommitStatus(event.target, "success", "not run: comment /specular run to check")
+        self.commit_status = self._unchecked_head_status(event, "comment /specular run to check")
         return code
+
+    def _unchecked_head_status(self, event: Event, reason: str) -> CommitStatus:
+        """A PR head that no check covers passes as not run, or keeps the PR's failure."""
+        assert event.pr_number is not None
+        record = self._pr_record(event.pr_number)
+        previous = read_json(record) if record.is_file() else {}
+        # A new push does not clear a failure; only a check of this version can.
+        if previous.get("verdict") == "FAIL":
+            return CommitStatus(
+                event.target, "failure", f"FAIL on {previous['head'][:12]}; comment /specular run to check this version"
+            )
+        return CommitStatus(event.target, "success", f"not run: {reason}")
 
     def _not_run(self, event: Event, reason: str) -> int:
         print(f"Not run: {reason}")
@@ -747,8 +777,7 @@ class GitHubCI:
                             " merge or rebase it first"
                         )
                         if manual:
-                            # The PR head's status says why no check ran.
-                            self.commit_status = CommitStatus(event.target, "success", f"not run: {reason}")
+                            self.commit_status = self._unchecked_head_status(event, reason)
                         return self._not_run(event, reason)
                     target = git(self.source, "rev-parse", "HEAD")
                     if event.requested_by is not None:
@@ -819,6 +848,7 @@ class GitHubCI:
                 ("sha", self.commit_status.sha),
                 ("state", self.commit_status.state),
                 ("description", " ".join(self.commit_status.description.split())[:140]),
+                ("fails_later_head", str(self.commit_status.fails_later_head).lower()),
             ):
                 stream.write(f"status_{key}={value}\n")
 

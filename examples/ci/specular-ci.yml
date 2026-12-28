@@ -97,6 +97,7 @@ jobs:
       status_sha: ${{ steps.check.outputs.status_sha }}
       status_state: ${{ steps.check.outputs.status_state }}
       status_description: ${{ steps.check.outputs.status_description }}
+      status_fails_later_head: ${{ steps.check.outputs.status_fails_later_head }}
     env:
       CI_DIR: ${{ vars.SPECULAR_CI_DIR }}
       SPECULAR_AGENT: ${{ vars.SPECULAR_AGENT || 'codex' }}
@@ -170,6 +171,8 @@ jobs:
   # started no check writes only to a head that has no status yet.
   # The descriptions are built by _status_of in src/specular/github_ci.py and the
   # fork reason matches src/specular/ci_request.py; keep them in sync.
+  # A failure also goes to the PR's current head: a push made while the check ran
+  # was handled before the failure was known.
   status:
     needs: check
     if: >-
@@ -179,12 +182,15 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       statuses: write
+      pull-requests: read
     steps:
       - env:
           GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.issue.number }}
           SHA: ${{ needs.check.outputs.status_sha || github.event.pull_request.head.sha }}
           STATE: ${{ needs.check.outputs.status_state || 'success' }}
           DESCRIPTION: "${{ needs.check.outputs.status_description || 'not run: PRs from forks are not checked' }}"
+          FAILS_LATER_HEAD: ${{ needs.check.outputs.status_fails_later_head }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           post() {
@@ -199,4 +205,13 @@ jobs:
           }
           if [[ "$GITHUB_EVENT_NAME" == issue_comment || -z "$(latest "$SHA")" ]]; then
             post "$SHA" "$STATE" "$DESCRIPTION"
+          fi
+          if [[ "$FAILS_LATER_HEAD" == true && -n "$PR" ]]; then
+            head=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq .head.sha)
+            # Not over a running or finished check of that head; a head that is not run
+            # or whose check is incomplete keeps the failure.
+            case "$head:$(latest "$head")" in
+              "$SHA":* | *:pending* | *:"failure FAIL: "* | *:"success PASS: "* | *:"success WARNING: "*) ;;
+              *) post "$head" failure "FAIL on ${SHA:0:12}; comment /specular run to check this version" ;;
+            esac
           fi
