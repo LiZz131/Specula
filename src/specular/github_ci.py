@@ -208,6 +208,7 @@ class GitHubCI:
         self._fetch_branches()
         git(self.source, "checkout", "--quiet", "--detach", event.target)
         ci_init._directory(self.store.root, ".github-ci/attempts")
+        ci_init._directory(self.store.root, ".github-ci/prs")
 
     def _fetch_branches(self) -> None:
         git(
@@ -245,6 +246,10 @@ class GitHubCI:
                 raise CIError(f"cannot identify {pipeline.checker} for automatic CI reuse")
             raise CIError("automatic CI needs an explicit model (--model or a configured model environment variable)")
         return key
+
+    def _pr_checked_tree_path(self, pr_number: int) -> Path:
+        """Where the tree of a PR's latest check with the update workflow is kept."""
+        return self.directory / "prs" / f"{pr_number}.json"
 
     def _attempt_path(self, event: Event, commit: str, configuration: str | None) -> Path:
         # Do not automatically retry a failed task. Native resume can supply a
@@ -322,11 +327,22 @@ class GitHubCI:
         configuration = self.configuration(current)
         attempt_path = self._attempt_path(event, commit, configuration)
         git(self.source, "checkout", "--quiet", "--detach", commit)
+        tree = git(self.source, "rev-parse", f"{commit}^{{tree}}")
+        # The bug history judges a PR push by the PR's earlier pushes and keeps each PR's reports to itself, so
+        # with it a PR reuses only the result of its own latest check, never one from before a later push or
+        # from another PR with the same tree.
+        history_pr = event.pr_number if candidate and self.use_update_workflow else None
+        superseded = False
+        if history_pr is not None:
+            checked = self._pr_checked_tree_path(history_pr)
+            superseded = not checked.is_file() or read_json(checked).get("tree") != tree
         # A native resume can publish a result after this event recorded a
         # failure. Reconcile validated publications before consulting attempts.
-        if candidate and not force and configuration is not None:
-            tree = git(self.source, "rev-parse", f"{commit}^{{tree}}")
+        if candidate and not force and not superseded and configuration is not None:
             reused_candidate = candidate_for(self.store, current, tree, configuration)
+            if history_pr is not None and reused_candidate is not None:
+                if (reused_candidate.get("revisions") or {}).get("pr") != history_pr:
+                    reused_candidate = None
             from_current = matches_source(self.store, current, tree, configuration)
             if from_current or reused_candidate is not None:
                 evidence = current if from_current else reused_candidate
@@ -354,7 +370,7 @@ class GitHubCI:
                 write_json(attempt_path, result)
                 self.rows.append(result)
                 return ci_verdict.exit_code(reused["verdict"])
-        if attempt_path.exists() and not force:
+        if attempt_path.exists() and not force and not superseded:
             previous = read_json(attempt_path)
             if previous.get("complete") is not True:
                 self.rows.append(
@@ -371,6 +387,7 @@ class GitHubCI:
                 # The bug history keeps a PR's findings apart until its merge; a merge queue group has no single PR.
                 return self._not_run(event, "the update workflow does not check merge queue groups")
             pr = (event.pr_number, pr_base)
+            write_json(self._pr_checked_tree_path(event.pr_number), {"tree": tree})
         return self._run_check(
             commit, candidate=candidate, configuration=configuration, attempt_path=attempt_path, pr=pr
         )

@@ -144,13 +144,13 @@ class GitHubEvents(unittest.TestCase):
         self.fixture.commit("CI configuration")
 
     def open_pr(
-        self, *options: str, head: str | None = None, draft: bool = False, **kwargs: Any
+        self, *options: str, head: str | None = None, draft: bool = False, number: int = 7, **kwargs: Any
     ) -> tuple[subprocess.CompletedProcess[str], Path]:
         head = head or self.fixture.git("rev-parse", "feature")
         return self.event(
             "pull_request_target",
             {
-                "number": 7,
+                "number": number,
                 "action": "synchronize",
                 "pull_request": {
                     "draft": draft,
@@ -1256,6 +1256,39 @@ class GitHubEvents(unittest.TestCase):
         self.assertIn("| inherited PR result | PASS |", self.summary_row(reports))
         self.assertEqual(len(self.workflow_calls()), 3)
         self.assertEqual(self.workflow_history()[-1]["command"], "record-merge")
+
+    def test_workflow_pr_back_at_an_earlier_tree_is_checked_again(self) -> None:
+        environment = self.workflow()
+        self.prepare_pr()
+        first, _ = self.open_pr("--workflow", extra_env=environment)
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        self.control("report", REPRODUCED)
+        self.pr_push("Broken PR change\n")
+        broken, _ = self.open_pr("--workflow", extra_env=environment)
+        self.assertEqual(broken.returncode, 2, broken.stdout + broken.stderr)
+        # Back to the first tree: its PASS is from before the failure, which the bug history keeps.
+        self.control("report", '{"bugs": []}')
+        self.pr_push("PR change\n")
+        reverted, reports = self.open_pr("--workflow", extra_env=environment)
+        self.assertEqual(reverted.returncode, 2, reverted.stdout + reverted.stderr)
+        self.assertIn("| candidate checked | FAIL |", self.summary_row(reports))
+        self.assertEqual(len(self.workflow_calls()), 3)
+        again, reports = self.open_pr("--workflow", extra_env=environment)
+        self.assertEqual(again.returncode, 2, again.stdout + again.stderr)
+        self.assertIn("reused candidate result", self.summary_row(reports))
+        self.assertEqual(len(self.workflow_calls()), 3)
+
+    def test_workflow_pr_does_not_reuse_the_result_of_another_pr_with_the_same_tree(self) -> None:
+        environment = self.workflow()
+        self.prepare_pr()
+        checked, _ = self.open_pr("--workflow", extra_env=environment)
+        self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
+        # The bug history does not count a report of another unmerged PR.
+        self.control("report", REPRODUCED)
+        other, reports = self.open_pr("--workflow", number=8, extra_env=environment)
+        self.assertEqual(other.returncode, 2, other.stdout + other.stderr)
+        self.assertIn("| candidate checked | FAIL |", self.summary_row(reports))
+        self.assertEqual(len(self.workflow_calls()), 2)
 
     def test_workflow_checks_the_merged_code_when_the_bug_history_refuses_the_pr_result(self) -> None:
         environment = self.workflow()
