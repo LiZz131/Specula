@@ -42,6 +42,8 @@ def test_each_section_is_optional() -> None:
         ("trigger:\n  ignore_paths: []\n", "missing key trigger.mode"),
         ("trigger:\n  mode: auto\n  mdoe: auto\n", "unknown key trigger.mdoe"),
         ("trigger:\n  mode: always\n", "trigger.mode must be auto or manual"),
+        ("trigger:\n  mode: manual\n  push_clears_failure: 1\n", "trigger.push_clears_failure must be true or false"),
+        ("trigger:\n  mode: auto\n  push_clears_failure: false\n", "trigger.push_clears_failure needs mode manual"),
         ("trigger:\n  mode: auto\n  ignore_paths: docs/**\n", "trigger.ignore_paths must be a list of patterns"),
         ("trigger:\n  mode: auto\n  ignore_paths: [1]\n", "trigger.ignore_paths must be a list of patterns"),
         ("trigger:\n  mode: auto\n  ignore_paths: ['']\n", "trigger.ignore_paths must be a list of patterns"),
@@ -65,7 +67,9 @@ def test_invalid_configuration_names_the_problem(text: str, message: str) -> Non
 
 
 def test_manual_mode_is_accepted() -> None:
-    assert ci_config.parse("trigger:\n  mode: manual\n").mode == "manual"
+    config = ci_config.parse("trigger:\n  mode: manual\n")
+    assert (config.mode, config.push_clears_failure) == ("manual", False)
+    assert ci_config.parse("trigger:\n  mode: manual\n  push_clears_failure: true\n").push_clears_failure
 
 
 def test_yaml_tags_are_not_executed() -> None:
