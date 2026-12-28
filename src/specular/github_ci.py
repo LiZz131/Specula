@@ -139,6 +139,8 @@ class GitHubCI:
         self.artifact = artifact.resolve()
         self.reports = reports.resolve()
         self.options = options
+        # The update workflow keeps a bug history: its own verdicts, and PR checks recorded apart from the branch.
+        self.use_update_workflow = "--workflow" in options
         self.cost_limits: dict[str, float] = {}
         self.directory = self.store.root / ".github-ci"
         self.source = self.directory / "source"
@@ -263,11 +265,14 @@ class GitHubCI:
         return self.directory / "attempts" / f"{result_key(identity, '', '')}.json"
 
     def _invoke(
-        self, *, candidate: bool, resume_run_id: str | None, cost_limit: str | None
+        self, *, candidate: bool, resume_run_id: str | None, cost_limit: str | None, pr: tuple[int, str] | None
     ) -> tuple[int, dict[str, Any]]:
         arguments = ["--incremental", f"--ci-dir={self.store.root}"]
         if candidate:
             arguments.append("--ci-candidate")
+        if pr is not None:
+            number, base = pr
+            arguments += [f"--ci-pr-number={number}", f"--ci-pr-base={base}"]
         if resume_run_id is not None:
             arguments.append(f"--run-id={resume_run_id}")
         else:
@@ -310,7 +315,9 @@ class GitHubCI:
             row.update({key: latest[key] for key in ("failure", "reason", "resume") if key in latest})
         return row
 
-    def check(self, event: Event, commit: str, *, candidate: bool, force: bool = False) -> int:
+    def check(
+        self, event: Event, commit: str, *, candidate: bool, force: bool = False, pr_base: str | None = None
+    ) -> int:
         current = self.store.current()
         configuration = self.configuration(current)
         attempt_path = self._attempt_path(event, commit, configuration)
@@ -358,7 +365,15 @@ class GitHubCI:
                 self.rows.append({**previous, "status": f"already attempted ({previous['status']})"})
                 return ci_verdict.exit_code(previous["verdict"])
             # Legacy completion receipts have no bug verdict; run a fresh check.
-        return self._run_check(commit, candidate=candidate, configuration=configuration, attempt_path=attempt_path)
+        pr = None
+        if candidate and self.use_update_workflow:
+            if event.pr_number is None or pr_base is None:
+                # The bug history keeps a PR's findings apart until its merge; a merge queue group has no single PR.
+                return self._not_run(event, "the update workflow does not check merge queue groups")
+            pr = (event.pr_number, pr_base)
+        return self._run_check(
+            commit, candidate=candidate, configuration=configuration, attempt_path=attempt_path, pr=pr
+        )
 
     def resume(self, event: Event, run_id: str, cost_limit: str | None = None) -> int:
         if not _valid_run_id(run_id):
@@ -442,6 +457,7 @@ class GitHubCI:
         configuration: str | None = None,
         attempt_path: Path | None = None,
         resume_run_id: str | None = None,
+        pr: tuple[int, str] | None = None,
     ) -> int:
         result = {"commit": commit, "status": "incomplete", "complete": False}
         with contextlib.ExitStack() as stack:
@@ -468,7 +484,7 @@ class GitHubCI:
             cost_limit = str(round(limit, 6)) if limit is not None else None
             if cost_limit is None and run is not None and (run / "workflow").is_dir():
                 cost_limit = "none"  # The run would keep its earlier limit.
-            code, receipt = self._invoke(candidate=candidate, resume_run_id=resume_run_id, cost_limit=cost_limit)
+            code, receipt = self._invoke(candidate=candidate, resume_run_id=resume_run_id, cost_limit=cost_limit, pr=pr)
         run_id = receipt.get("run_id", resume_run_id)
         if resume_run_id is not None and run_id != resume_run_id:
             raise CIError("resume receipt does not match the requested run ID")
@@ -566,8 +582,9 @@ class GitHubCI:
                 if event.head_ref and self._has_newer_commit(event.head_ref, event.target):
                     return self._not_run(event, "a newer commit is on the PR")
             if event.kind in {"pr", "candidate"}:
+                pr_base = None
                 if event.kind == "pr":
-                    base = self._branch_tip(event.branch, current["source_commit"])
+                    base = pr_base = self._branch_tip(event.branch, current["source_commit"])
                     git(self.source, "checkout", "--quiet", "--detach", base)
                     try:
                         git(
@@ -590,7 +607,7 @@ class GitHubCI:
                     target = event.target
                     if self._only_ignored(current["source_commit"], target, config):
                         return self._not_run(event, "only ignored paths changed since the current model")
-                return self.check(event, target, candidate=True, force=force)
+                return self.check(event, target, candidate=True, force=force, pr_base=pr_base)
             target = event.target
             if event.kind in {"schedule", "workflow_dispatch"}:
                 target = self._branch_tip(event.branch, event.target)
@@ -650,7 +667,12 @@ class GitHubCI:
             elif row.get("failure") == "interrupted":
                 needs_fresh_check = True
             if row.get("verdict") == "WARNING" and os.environ.get("GITHUB_ACTIONS") == "true":
-                print("::warning::Specular found masked defects; see the CI report for their safeguards and evidence.")
+                if self.use_update_workflow:
+                    print("::warning::Specular found bugs reported before or findings to review; see the CI report.")
+                else:
+                    print(
+                        "::warning::Specular found masked defects; see the CI report for their safeguards and evidence."
+                    )
             run_id = row.get("run_id")
             if not isinstance(run_id, str) or not _valid_run_id(run_id):
                 continue
@@ -713,7 +735,12 @@ class GitHubCI:
             "",
             "Each update checks the cumulative diff to its target, not every intermediate version separately.",
             "Usage is the runtime and estimated cost of an Agent run started by this workflow; other rows show `-`.",
-            "FAIL means confirmed bugs (REPRODUCED or ENV_LIMITED); WARNING means masked findings only.",
+            (
+                "FAIL means a real test reproduced a bug that was not reported before; WARNING means only bugs"
+                " reported before, unverified findings or review notes remain."
+                if self.use_update_workflow
+                else "FAIL means confirmed bugs (REPRODUCED or ENV_LIMITED); WARNING means masked findings only."
+            ),
             "",
         ]
         content = "\n".join(lines)
