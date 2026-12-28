@@ -11,9 +11,11 @@ import shlex
 import shutil
 import sqlite3
 import subprocess
-from contextlib import contextmanager, suppress
+import time
+from contextlib import ExitStack, contextmanager, suppress
+from functools import partial
 from pathlib import Path
-from tempfile import TemporaryFile
+from tempfile import TemporaryDirectory, TemporaryFile
 
 import bug_records
 import checking
@@ -478,12 +480,17 @@ def validate(run, state):
         print(name, state["checks"][name], log, flush=True)
 
 
-def check_candidate(run, state):
+def check_candidate(run, state, *, prepared=None):
     """Review the suite in a fresh workspace. Its fixes become part of the candidate."""
     work, new = open_workspace(run, state, "checking", run / "properties/spec")
     if new:
-        state["round3"] = {"workspace": work.name, "report": f"{work.name}/report.md"}
-        state["round3"]["tlc_sha256"] = checking.install(work, state.get("tla2tools"))
+        staging, digest = prepared
+        for item in staging.iterdir():
+            shutil.move(item, work / item.name)
+        checking.inventory(work)
+        state["round3"] = {"workspace": work.name, "report": f"{work.name}/report.md", "tlc_sha256": digest}
+    else:
+        checking.check_runtime(work)
     edit(run, state, "checking", workspace=work)
     checking.inventory(work)
     state["round3"].update(checking.finalize(work, (work / "report.md").read_text()))
@@ -519,10 +526,11 @@ def find_bugs(run, state):
         (work / "known.md").write_text("\n".join(known))
     edit(run, state, "bugs", workspace=work)
     if state.get("ci"):
+        report = (work / "report.md").read_text()
         try:
-            state["ci_report"] = bug_records.parse((work / "report.md").read_text())
+            state["ci_report"] = bug_records.parse(report)
         except ValueError as error:
-            raise RejectedResult(str(error)) from error
+            raise RejectedResult(bug_records.explain(report, error)) from error
     hand_back(run, work)
     if not state.get("ci"):
         shutil.copyfile(work / "report.md", run / "bugs.md")
@@ -542,17 +550,42 @@ def run_steps(run, state):
         "model": update_model,
         "actions": test_actions,
         "properties": update_properties,
-        "checking": check_candidate,
         "bugs": find_bugs,
         "validate": validate,
     }
-    while state["todo"]:
-        if state["todo"][0] != "validate" and not state.get("step", {}).get("done"):
-            cost.enforce(state)
-        steps[state["todo"][0]](run, state)
-        del state["todo"][0]
-        state.pop("step", None)
-        save(run, state)
+    with ExitStack() as stack:
+        if state.get("step", {}).get("role") == "checking":
+            steps["checking"] = check_candidate  # An interrupted review already has its own tools.
+        while state["todo"]:
+            if state["todo"][0] != "validate" and not state.get("step", {}).get("done"):
+                cost.enforce(state)
+                # Build once, before paying for any turns. Keep the run resumable during the build.
+                if "checking" in state["todo"] and "checking" not in steps:
+                    save(run, state)
+                    staging = Path(stack.enter_context(TemporaryDirectory()))
+                    digest = checking.install(staging, state.get("tla2tools"))
+                    steps["checking"] = partial(check_candidate, prepared=(staging, digest))
+            try:
+                steps[state["todo"][0]](run, state)
+            except RejectedResult as error:
+                if not can_retry(run, state, error):
+                    raise
+                print(f"The result of {state['step']['turn']} was rejected: {error}. Trying once more", flush=True)
+                continue
+            del state["todo"][0]
+            state.pop("step", None)
+            save(run, state)
+
+
+def can_retry(run, state, error):
+    """Note why the result was rejected. The agent can correct it once per step, in the same session."""
+    step = state["step"]
+    step.update(done=False, problem=str(error))
+    session = session_of(run, state, step)
+    if not session or step.get("retried"):
+        return False
+    step.update(session=session, retried=True)
+    return True
 
 
 def needs_review(run, state):
@@ -685,6 +718,8 @@ def main(argv=None):
                     result = bug_records.ignore(run, state["ci"], args.bug_id, args.actor, args.reason)
                     if result["verdict"] == "PASS":
                         state["status"] = "completed"
+                    if noted := state.get("bugs", {}).get(args.bug_id):
+                        noted["ignored"] = time.time()
                     save(run, state)
                 except (OSError, ValueError, sqlite3.Error) as error:
                     parser.error(str(error))
@@ -754,8 +789,6 @@ def execute(run, state, fresh_context=False, recovered=None):
         state["status"] = "needs_review" if review else "completed"
     except (OSError, ValueError, sqlite3.Error, subprocess.CalledProcessError) as error:
         state["status"] = "failed"
-        if isinstance(error, RejectedResult):
-            state["step"].update(done=False, problem=str(error))
         raise SystemExit(f"{error} (see {run}). Use resume to continue the run") from error
     except KeyboardInterrupt:
         state["status"] = "interrupted"
