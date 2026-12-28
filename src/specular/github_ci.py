@@ -423,6 +423,12 @@ class GitHubCI:
                     self._latest_outcome({**previous, "status": f"already attempted ({previous['status']})"})
                 )
                 return 1
+            outcome = self._latest_outcome(previous)
+            if requested and outcome.get("failure") == "cost_limit" and outcome.get("resume"):
+                # Starting over would pay again for what the stopped check already did.
+                status = f"stopped at a cost limit; resume run {outcome['run_id']} with Run workflow"
+                self.rows.append({**outcome, "status": status})
+                return update_workflow.COST_LIMIT_EXIT_CODE
             if previous.get("verdict") in ("PASS", "WARNING", "FAIL"):
                 self.rows.append({**previous, "status": f"already attempted ({previous['status']})"})
                 return ci_verdict.exit_code(previous["verdict"])

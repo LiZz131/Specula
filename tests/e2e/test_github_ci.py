@@ -1745,6 +1745,26 @@ class GitHubEvents(unittest.TestCase):
         self.assertRegex((reports / "summary.md").read_text(), r"\| inherited PR result \| PASS \|")
         self.assertEqual(len(self.workflow_calls()), 1)
 
+    def test_asking_again_after_a_cost_limit_points_to_the_resume_instead_of_starting_over(self) -> None:
+        environment = self.workflow()
+        self.control("steps", "3")
+        self.write_config("trigger:\n  mode: manual\ncost_limit_usd:\n  per_run: 1.5\n")
+        self.prepare_pr()
+        stopped, _, status = self.comment("--workflow", extra_env=environment)
+        self.assertEqual((stopped.returncode, status["status_state"]), (3, "error"), stopped.stdout + stopped.stderr)
+        run = self.fixture.latest()
+        again, reports, status = self.comment("--workflow", extra_env=environment)
+        self.assertEqual(again.returncode, 3, again.stdout + again.stderr)
+        self.assertEqual(len(self.workflow_calls()), 1)
+        self.assertEqual(status["status_state"], "error")
+        self.assertIn(f"resume run {run.name} with Run workflow", status["status_description"])
+        resumed, _ = self.resume_workflow(run, "--cost-limit=10")
+        self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
+        reused, reports, status = self.comment("--workflow", extra_env=environment)
+        self.assertEqual((reused.returncode, status["status_state"]), (0, "success"), reused.stdout + reused.stderr)
+        self.assertIn("reused candidate result", self.summary_row(reports))
+        self.assertEqual(len(self.workflow_calls()), 2)
+
     def test_manual_mode_workflow_fail_fails_the_pr_status(self) -> None:
         environment = self.workflow()
         self.control("report", REPRODUCED)
