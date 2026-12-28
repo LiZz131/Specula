@@ -584,7 +584,7 @@ class GitHubCI:
             if event.kind in {"pr", "candidate"}:
                 pr_base = None
                 if event.kind == "pr":
-                    base = pr_base = self._branch_tip(event.branch, current["source_commit"])
+                    base = self._branch_tip(event.branch, current["source_commit"])
                     git(self.source, "checkout", "--quiet", "--detach", base)
                     try:
                         git(
@@ -603,6 +603,12 @@ class GitHubCI:
                     target = git(self.source, "rev-parse", "HEAD")
                     if self._only_ignored(base, target, config):
                         return self._not_run(event, "only ignored paths changed")
+                    # Ignored paths do not change the model: when the target differs from the model's source only in
+                    # them, compare the PR with the model's source. Otherwise the bug history would see a target that
+                    # the model has not checked, and could not verify a fix.
+                    pr_base = (
+                        current["source_commit"] if self._only_ignored(current["source_commit"], base, config) else base
+                    )
                 else:
                     target = event.target
                     if self._only_ignored(current["source_commit"], target, config):

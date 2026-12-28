@@ -1278,6 +1278,34 @@ class GitHubEvents(unittest.TestCase):
         self.assertIn("| checked | PASS |", self.summary_row(reports))
         self.assertEqual(len(self.workflow_calls()), 3)
 
+    def test_workflow_pr_verifies_a_fix_after_a_push_of_only_ignored_paths(self) -> None:
+        environment = self.workflow()
+        self.write_config("trigger:\n  mode: auto\n  ignore_paths: ['docs/**']\n")
+        configured, _ = self.workflow_push(environment)
+        self.assertEqual(configured.returncode, 0, configured.stdout + configured.stderr)
+        self.control("report", REPRODUCED)
+        self.prepare_pr()
+        introduced, _ = self.open_pr("--workflow", extra_env=environment)
+        self.assertEqual(introduced.returncode, 2, introduced.stdout + introduced.stderr)
+        # The model stays at the configuration: the documentation is not checked on its own.
+        (self.source / "docs").mkdir()
+        (self.source / "docs/guide.txt").write_text("New requirement\n")
+        self.fixture.commit("Document a requirement")
+        documented, reports = self.workflow_push(environment)
+        self.assertEqual(documented.returncode, 0, documented.stdout + documented.stderr)
+        self.assertIn("not run: only ignored paths changed", self.summary_row(reports))
+        self.control("report", FIXED)
+        self.pr_push("Fixed PR change\n")
+        fixed, reports = self.open_pr("--workflow", extra_env=environment)
+        self.assertEqual(fixed.returncode, 0, fixed.stdout + fixed.stderr)
+        self.assertIn("| candidate checked | PASS |", self.summary_row(reports))
+        checked = self.workflow_history()[-1]
+        self.assertEqual(checked["pr-base"], checked["base"])
+        self.fixture.git("merge", "-q", "--no-ff", "-m", "Merge the PR", "feature")
+        merged, reports = self.workflow_push(environment)
+        self.assertEqual(merged.returncode, 0, merged.stdout + merged.stderr)
+        self.assertIn("| inherited PR result | PASS |", self.summary_row(reports))
+
     def test_workflow_incomplete_result_keeps_the_model_and_offers_no_resume(self) -> None:
         environment = self.workflow()
         self.control("report", REPRODUCED)
