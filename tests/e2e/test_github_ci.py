@@ -144,14 +144,20 @@ class GitHubEvents(unittest.TestCase):
         self.fixture.commit("CI configuration")
 
     def open_pr(
-        self, *options: str, head: str | None = None, draft: bool = False, number: int = 7, **kwargs: Any
+        self,
+        *options: str,
+        head: str | None = None,
+        draft: bool = False,
+        action: str = "synchronize",
+        number: int = 7,
+        **kwargs: Any,
     ) -> tuple[subprocess.CompletedProcess[str], Path]:
         head = head or self.fixture.git("rev-parse", "feature")
         return self.event(
             "pull_request_target",
             {
                 "number": number,
-                "action": "synchronize",
+                "action": action,
                 "pull_request": {
                     "draft": draft,
                     "head": {"ref": "feature", "sha": head, "repo": {"full_name": "example/project"}},
@@ -928,6 +934,246 @@ class GitHubEvents(unittest.TestCase):
         self.assertIn("candidate checked", self.summary(reports))
         self.assertEqual(self.calls(), 1)
 
+    def manual(self, ignore: str = "") -> None:
+        self.write_config(f"trigger:\n  mode: manual\n{ignore}")
+
+    def status(self, outputs: Path) -> dict[str, str]:
+        lines = outputs.read_text().splitlines() if outputs.exists() else []
+        return dict(line.split("=", 1) for line in lines)
+
+    def comment(
+        self, *options: str, head: str | None = None, **kwargs: Any
+    ) -> tuple[subprocess.CompletedProcess[str], Path, dict[str, str]]:
+        """A `/specular run` comment that `specular ci --authorize` accepted."""
+        outputs = self.fixture.work / f"outputs-{secrets.token_hex(4)}"
+        environment = {**kwargs.pop("extra_env", {}), "GITHUB_OUTPUT": str(outputs)}
+        head = head or self.fixture.git("rev-parse", "feature")
+        result, reports = self.event(
+            "issue_comment",
+            {"action": "created", "issue": {"number": 7, "pull_request": {}}, "comment": {"body": "/specular run"}},
+            f"--requested-head={head}",
+            "--requested-branch=trunk",
+            "--requested-by=dev",
+            *options,
+            extra_env=environment,
+            **kwargs,
+        )
+        return result, reports, self.status(outputs)
+
+    def test_manual_mode_does_not_run_a_pr_and_reports_a_passing_status(self) -> None:
+        self.manual()
+        self.prepare_pr()
+        outputs = self.fixture.work / "outputs"
+        result, reports = self.open_pr(extra_env={"GITHUB_OUTPUT": str(outputs)})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("not run: no check was requested", self.summary(reports))
+        self.assertEqual(self.calls(), 0)
+        self.assertEqual(
+            self.status(outputs),
+            {
+                "status_sha": self.fixture.git("rev-parse", "feature"),
+                "status_state": "success",
+                "status_description": "not run: comment /specular run to check",
+            },
+        )
+
+    def unrequested_status(self, **kwargs: Any) -> dict[str, str]:
+        outputs = self.fixture.work / f"outputs-{secrets.token_hex(4)}"
+        result, _ = self.open_pr(extra_env={"GITHUB_OUTPUT": str(outputs)}, **kwargs)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return self.status(outputs)
+
+    def test_asking_again_retries_an_unfinished_check_and_reuses_a_finished_one(self) -> None:
+        self.manual()
+        self.prepare_pr()
+        adapter = self.fixture.adapter.read_text()
+        self.fixture.interrupt_incremental((75,))
+        interrupted, _, status = self.comment()
+        self.assertEqual(interrupted.returncode, 75, interrupted.stdout + interrupted.stderr)
+        self.assertEqual(status["status_state"], "error")
+        self.fixture.adapter.write_text(adapter)  # The agent works again.
+        retried, _, status = self.comment()
+        self.assertEqual((retried.returncode, status["status_state"]), (0, "success"), retried.stdout + retried.stderr)
+        self.assertEqual(self.calls(), 2)
+        reused, reports, status = self.comment()
+        self.assertEqual((reused.returncode, status["status_state"]), (0, "success"), reused.stdout + reused.stderr)
+        self.assertIn("reused candidate result (requested by @dev", self.summary(reports))
+        self.assertEqual(self.calls(), 2)
+
+    def merge_queue(self) -> tuple[subprocess.CompletedProcess[str], Path, dict[str, str]]:
+        base = self.fixture.git("rev-parse", "trunk")
+        head = self.fixture.git("rev-parse", "feature")
+        group = self.fixture.git("commit-tree", f"{head}^{{tree}}", "-p", base, "-p", head, "-m", "merge group")
+        self.fixture.git("update-ref", "refs/heads/queue", group)
+        outputs = self.fixture.work / f"outputs-{secrets.token_hex(4)}"
+        result, reports = self.event(
+            "merge_group",
+            {"action": "checks_requested", "merge_group": {"base_ref": "refs/heads/trunk", "head_sha": group}},
+            extra_env={"GITHUB_OUTPUT": str(outputs)},
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        status = self.status(outputs)
+        self.assertEqual(status["status_sha"], group)
+        return result, reports, status
+
+    def test_manual_merge_queue_reports_the_checked_result(self) -> None:
+        self.manual()
+        self.prepare_pr()
+        self.comment()
+        _, reports, status = self.merge_queue()
+        self.assertIn("reused candidate result", self.summary(reports))
+        self.assertEqual(status["status_state"], "success")
+        self.assertTrue(status["status_description"].startswith("PASS: reused candidate result"), status)
+        self.assertEqual(self.calls(), 1)
+
+    def test_manual_merge_queue_without_a_result_passes_as_not_run(self) -> None:
+        self.manual()
+        self.prepare_pr()
+        _, _, status = self.merge_queue()
+        self.assertEqual((status["status_state"], status["status_description"]), ("success", "not run: manual mode"))
+        self.assertEqual(self.calls(), 0)
+
+    def test_an_unrequested_pr_event_that_stops_early_reports_an_error(self) -> None:
+        self.manual()
+        # A head with unrelated history cannot be merged into the target, and has no conflicting files.
+        self.fixture.git("checkout", "-q", "--orphan", "feature")
+        self.fixture.commit("Unrelated history")
+        self.fixture.git("checkout", "-q", "trunk")
+        outputs = self.fixture.work / "outputs"
+        result, _ = self.open_pr(extra_env={"GITHUB_OUTPUT": str(outputs)})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(
+            self.status(outputs),
+            {
+                "status_sha": self.fixture.git("rev-parse", "feature"),
+                "status_state": "error",
+                "status_description": "Specular CI did not finish",
+            },
+        )
+
+    def test_manual_mode_pr_that_does_not_merge_cleanly_is_not_run(self) -> None:
+        self.manual()
+        self.prepare_pr()
+        self.fixture.change_source("Conflicting trunk change\n")
+        for name, request in (("pushed", False), ("requested", True)):
+            outputs = self.fixture.work / f"outputs-{name}"
+            if request:
+                result, _, status = self.comment(extra_env={"GITHUB_OUTPUT": str(outputs)})
+            else:
+                result, _ = self.open_pr(extra_env={"GITHUB_OUTPUT": str(outputs)})
+                status = self.status(outputs)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(status["status_state"], "success")
+            self.assertTrue(
+                status["status_description"].startswith("not run: the PR does not merge cleanly into trunk")
+            )
+            self.assertIn("logic.txt", status["status_description"])
+        self.assertEqual(self.calls(), 0)
+
+    def test_reopening_or_marking_ready_leaves_the_status(self) -> None:
+        self.manual()
+        self.prepare_pr()
+        self.fixture.finding_status("REPRODUCED")
+        self.comment()
+        for action in ("reopened", "ready_for_review"):
+            self.assertEqual(self.unrequested_status(action=action), {})
+        self.assertEqual(self.calls(), 1)
+
+    def test_an_unrequested_event_reports_the_result_that_covers_the_head(self) -> None:
+        self.manual()
+        self.prepare_pr()
+        self.comment()
+        status = self.unrequested_status(action="opened")
+        self.assertEqual(status["status_state"], "success")
+        self.assertTrue(status["status_description"].startswith("PASS: "), status)
+        self.assertEqual(self.calls(), 1)
+
+    def test_auto_mode_reports_no_status(self) -> None:
+        self.prepare_pr()
+        outputs = self.fixture.work / "outputs"
+        result, _ = self.open_pr(extra_env={"GITHUB_OUTPUT": str(outputs)})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(outputs.exists())
+
+    def test_requested_check_ignores_the_filters_and_sets_the_status(self) -> None:
+        self.manual("  ignore_paths: ['docs/**']\n")
+        self.pr_changing("docs/guide.txt")
+        result, reports, status = self.comment()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.calls(), 1)
+        self.assertIn(
+            "candidate checked (requested by @dev; also covers 1 unchecked commit on trunk)", self.summary(reports)
+        )
+        self.assertEqual(status["status_sha"], self.fixture.git("rev-parse", "feature"))
+        self.assertEqual(status["status_state"], "success")
+        self.assertTrue(status["status_description"].startswith("PASS: candidate checked"), status)
+
+    def test_requested_check_is_reused_after_the_merge(self) -> None:
+        self.manual()
+        self.prepare_pr()
+        checked, _, _ = self.comment()
+        self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
+        merged = self.squash()
+        pushed, reports = self.push()
+        self.assertEqual(pushed.returncode, 0, pushed.stdout + pushed.stderr)
+        self.assertIn("inherited PR result", self.summary(reports))
+        self.assertEqual(self.calls(), 1)
+        self.assertEqual(CIStore(self.ci).current()["source_commit"], merged)
+
+    def test_manual_mode_push_without_a_result_is_not_run(self) -> None:
+        self.manual()
+        previous = CIStore(self.ci).current()["source_commit"]
+        self.fixture.change_source("unchecked change\n")
+        result, reports = self.push()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("not run: manual mode", self.summary(reports))
+        self.assertEqual(self.calls(), 0)
+        self.assertEqual(CIStore(self.ci).current()["source_commit"], previous)
+
+    def test_manual_mode_reuses_a_requested_check_of_ignored_paths(self) -> None:
+        self.manual("  ignore_paths: ['docs/**']\n")
+        self.pr_changing("docs/guide.txt")
+        self.comment()
+        merged = self.squash()
+        pushed, reports = self.push()
+        self.assertEqual(pushed.returncode, 0, pushed.stdout + pushed.stderr)
+        self.assertIn("inherited PR result", self.summary(reports))
+        self.assertEqual(CIStore(self.ci).current()["source_commit"], merged)
+        self.assertEqual(self.calls(), 1)
+
+    def test_manual_mode_push_of_unchecked_ignored_paths_names_the_reason(self) -> None:
+        self.manual("  ignore_paths: ['docs/**']\n")
+        self.event("workflow_dispatch", {})  # The model covers the configuration.
+        previous = CIStore(self.ci).current()["source_commit"]
+        (self.source / "docs").mkdir()
+        (self.source / "docs/guide.txt").write_text("Guide\n")
+        self.fixture.commit("Docs")
+        result, reports = self.push()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("| not run: only ignored paths changed since the current model |", self.summary(reports))
+        self.assertEqual(CIStore(self.ci).current()["source_commit"], previous)
+        self.assertEqual(self.calls(), 1)
+
+    def test_manual_mode_dispatch_checks_the_branch(self) -> None:
+        self.manual()
+        self.fixture.change_source("dispatched change\n")
+        result, reports = self.event("workflow_dispatch", {})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.calls(), 1)
+        self.assertEqual(CIStore(self.ci).current()["source_commit"], self.fixture.git("rev-parse", "HEAD"))
+
+    def test_comment_in_auto_mode_is_not_run(self) -> None:
+        self.prepare_pr()
+        result, reports, status = self.comment()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("not run: manual commands are off", self.summary(reports))
+        self.assertEqual((self.calls(), status), (0, {}))
+
+    def test_comment_event_needs_the_accepted_request(self) -> None:
+        result, reports = self.event("issue_comment", {"action": "created", "issue": {"number": 7}})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("needs --requested-head", self.summary(reports))
+
     def test_draft_pr_is_not_run(self) -> None:
         self.prepare_pr()
         result, reports = self.open_pr(draft=True)
@@ -1362,6 +1608,49 @@ class GitHubEvents(unittest.TestCase):
         self.assertIn("| not run: the update workflow does not check merge queue groups |", self.summary(reports))
         self.assertEqual(self.workflow_calls(), [])
 
+    def test_manual_mode_checks_a_requested_pr_with_the_workflow(self) -> None:
+        environment = self.workflow()
+        model_source = self.tree("trunk")
+        # The configuration commit is not checked, so the target is ahead of the model.
+        self.manual("  ignore_paths:\n    - .specular/**\n")
+        self.prepare_pr()
+        outputs = self.fixture.work / "outputs-unrequested"
+        opened, _ = self.open_pr("--workflow", extra_env={**environment, "GITHUB_OUTPUT": str(outputs)})
+        self.assertEqual(opened.returncode, 0, opened.stdout + opened.stderr)
+        status = self.status(outputs)
+        self.assertEqual(status["status_description"], "not run: comment /specular run to check")
+        self.assertEqual(self.workflow_calls(), [])
+        checked, _, status = self.comment("--workflow", extra_env=environment)
+        self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
+        self.assertEqual(status["status_state"], "success")
+        self.assertEqual(len(self.workflow_calls()), 1)
+        # The workflow keeps a requested check's findings apart, as for any PR check.
+        started = self.workflow_history()[0]
+        self.assertEqual(
+            {key: started[key] for key in ("command", "base", "pr", "pr-base")},
+            {"command": "start", "base": model_source, "pr": "7", "pr-base": self.tree("trunk")},
+        )
+        self.squash()
+        pushed, reports = self.event(
+            "push",
+            {"ref": "refs/heads/trunk", "after": self.fixture.git("rev-parse", "HEAD")},
+            "--workflow",
+            extra_env=environment,
+        )
+        self.assertEqual(pushed.returncode, 0, pushed.stdout + pushed.stderr)
+        self.assertRegex((reports / "summary.md").read_text(), r"\| inherited PR result \| PASS \|")
+        self.assertEqual(len(self.workflow_calls()), 1)
+
+    def test_manual_mode_workflow_fail_fails_the_pr_status(self) -> None:
+        environment = self.workflow()
+        self.control("report", REPRODUCED)
+        self.manual()
+        self.prepare_pr()
+        checked, _, status = self.comment("--workflow", extra_env=environment)
+        self.assertEqual(checked.returncode, 2, checked.stdout + checked.stderr)
+        self.assertEqual(status["status_state"], "failure")
+        self.assertTrue(status["status_description"].startswith("FAIL"), status)
+
     def control(self, name: str, text: str | None = "") -> None:
         path = self.fixture.work / "workflow" / name
         if text is None:
@@ -1674,7 +1963,7 @@ class GitHubEvents(unittest.TestCase):
         template = Path(__file__).resolve().parents[2] / "examples/ci/specular-ci.yml"
         workflow = yaml.safe_load(template.read_text())
         self.assertIn("cost_limit", workflow[True]["workflow_dispatch"]["inputs"])  # YAML reads the key "on" as true.
-        job = next(iter(workflow["jobs"].values()))
+        job = workflow["jobs"]["check"]
         self.assertEqual(job["env"]["COST_LIMIT"], "${{ inputs.cost_limit }}")
         script = next(step["run"] for step in job["steps"] if step.get("name") == "Check the update")
         command = self.fixture.work / "bin/specular"
