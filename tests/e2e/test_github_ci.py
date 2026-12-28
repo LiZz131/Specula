@@ -974,14 +974,101 @@ class GitHubEvents(unittest.TestCase):
                 "status_sha": self.fixture.git("rev-parse", "feature"),
                 "status_state": "success",
                 "status_description": "not run: comment /specular run to check",
+                "status_fails_later_head": "false",
             },
         )
+
+    def push_to_feature(self, text: str) -> None:
+        self.fixture.git("checkout", "-q", "feature")
+        self.fixture.change_source(text)
+        self.fixture.git("checkout", "-q", "trunk")
 
     def unrequested_status(self, **kwargs: Any) -> dict[str, str]:
         outputs = self.fixture.work / f"outputs-{secrets.token_hex(4)}"
         result, _ = self.open_pr(extra_env={"GITHUB_OUTPUT": str(outputs)}, **kwargs)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return self.status(outputs)
+
+    def test_a_new_push_keeps_a_failure_until_a_check_of_it_passes(self) -> None:
+        self.manual()
+        self.prepare_pr()
+        self.fixture.finding_status("REPRODUCED")
+        failed, _, status = self.comment()
+        self.assertEqual((failed.returncode, status["status_state"]), (2, "failure"), failed.stdout + failed.stderr)
+        # The status job also marks a head pushed while the check ran.
+        self.assertEqual(status["status_fails_later_head"], "true")
+        failed_head = self.fixture.git("rev-parse", "feature")
+        self.push_to_feature("PR change, second try\n")
+        status = self.unrequested_status()
+        self.assertEqual(status["status_state"], "failure")
+        self.assertEqual(
+            status["status_description"], f"FAIL on {failed_head[:12]}; comment /specular run to check this version"
+        )
+        self.assertEqual(self.calls(), 1)
+        self.fixture.finding_status("FIXED")
+        passed, _, status = self.comment()
+        self.assertEqual((passed.returncode, status["status_state"]), (0, "success"), passed.stdout + passed.stderr)
+        self.push_to_feature("PR change, third try\n")
+        status = self.unrequested_status()
+        self.assertEqual(status["status_state"], "success")
+        self.assertEqual(status["status_description"], "not run: comment /specular run to check")
+        self.assertEqual(self.calls(), 2)
+
+    def test_a_new_head_that_reuses_a_passing_check_clears_the_failure(self) -> None:
+        self.manual()
+        self.prepare_pr()
+        passed, _, status = self.comment()
+        self.assertEqual((passed.returncode, status["status_state"]), (0, "success"), passed.stdout + passed.stderr)
+        self.fixture.finding_status("REPRODUCED")
+        self.push_to_feature("PR change, second try\n")
+        failed, _, status = self.comment()
+        self.assertEqual((failed.returncode, status["status_state"]), (2, "failure"), failed.stdout + failed.stderr)
+        # Back to the first version: its check covers this head, so the failure ends here.
+        self.push_to_feature("PR change\n")
+        status = self.unrequested_status()
+        self.assertEqual(status["status_state"], "success")
+        self.assertTrue(status["status_description"].startswith("PASS"), status)
+        self.push_to_feature("PR change, third try\n")
+        self.assertEqual(self.unrequested_status()["status_description"], "not run: comment /specular run to check")
+        self.assertEqual(self.calls(), 2)
+
+    def test_manual_mode_workflow_failure_stays_until_a_check_verifies_the_fix(self) -> None:
+        environment = self.workflow()
+        self.manual("  ignore_paths:\n    - .specular/**\n")
+        self.prepare_pr()
+        self.control("report", REPRODUCED)
+        failed, _, status = self.comment("--workflow", extra_env=environment)
+        self.assertEqual((failed.returncode, status["status_state"]), (2, "failure"), failed.stdout + failed.stderr)
+        # A requested check of a later head that does not mention the bug still fails.
+        self.control("report", '{"bugs": []}')
+        self.push_to_feature("PR change, second try\n")
+        silent, _, status = self.comment("--workflow", extra_env=environment)
+        self.assertEqual((silent.returncode, status["status_state"]), (2, "failure"), silent.stdout + silent.stderr)
+        self.control("report", FIXED)
+        self.push_to_feature("PR change, third try\n")
+        fixed, _, status = self.comment("--workflow", extra_env=environment)
+        self.assertEqual((fixed.returncode, status["status_state"]), (0, "success"), fixed.stdout + fixed.stderr)
+        self.assertEqual(len(self.workflow_calls()), 3)
+
+    def test_push_clears_failure_lets_a_new_push_pass_until_someone_asks(self) -> None:
+        self.write_config("trigger:\n  mode: manual\n  push_clears_failure: true\n")
+        self.prepare_pr()
+        self.fixture.finding_status("REPRODUCED")
+        failed, _, status = self.comment()
+        self.assertEqual((failed.returncode, status["status_state"]), (2, "failure"), failed.stdout + failed.stderr)
+        self.assertEqual(status["status_fails_later_head"], "false")
+        # A push that changes nothing gets the same merge tree, so it reuses the failure.
+        self.fixture.git("checkout", "-q", "feature")
+        self.fixture.git("commit", "-q", "--allow-empty", "-m", "Empty")
+        self.fixture.git("checkout", "-q", "trunk")
+        outputs = self.fixture.work / "outputs-empty"
+        empty, _ = self.open_pr(extra_env={"GITHUB_OUTPUT": str(outputs)})
+        self.assertEqual((empty.returncode, self.status(outputs)["status_state"]), (2, "failure"))
+        self.push_to_feature("PR change, second try\n")
+        status = self.unrequested_status()
+        self.assertEqual(status["status_state"], "success")
+        self.assertEqual(status["status_description"], "not run: comment /specular run to check")
+        self.assertEqual(self.calls(), 1)
 
     def test_asking_again_retries_an_unfinished_check_and_reuses_a_finished_one(self) -> None:
         self.manual()
@@ -1048,8 +1135,25 @@ class GitHubEvents(unittest.TestCase):
                 "status_sha": self.fixture.git("rev-parse", "feature"),
                 "status_state": "error",
                 "status_description": "Specular CI did not finish",
+                "status_fails_later_head": "false",
             },
         )
+
+    def test_a_pr_that_stops_merging_cleanly_keeps_its_failure(self) -> None:
+        self.manual()
+        self.prepare_pr()
+        self.fixture.finding_status("REPRODUCED")
+        failed, _, status = self.comment()
+        self.assertEqual((failed.returncode, status["status_state"]), (2, "failure"), failed.stdout + failed.stderr)
+        failed_head = self.fixture.git("rev-parse", "feature")
+        self.fixture.change_source("Conflicting trunk change\n")
+        self.push_to_feature("PR change, second try\n")
+        status = self.unrequested_status()
+        self.assertEqual(status["status_state"], "failure")
+        self.assertEqual(
+            status["status_description"], f"FAIL on {failed_head[:12]}; comment /specular run to check this version"
+        )
+        self.assertEqual(self.calls(), 1)
 
     def test_manual_mode_pr_that_does_not_merge_cleanly_is_not_run(self) -> None:
         self.manual()

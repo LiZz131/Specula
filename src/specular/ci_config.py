@@ -21,6 +21,8 @@ class Config:
     mode: Literal["auto", "manual"]
     ignore_paths: tuple[str, ...]
     cost_limits: dict[str, float] = field(default_factory=dict)  # USD
+    # Manual mode: a push to a PR clears the failure of its last requested check.
+    push_clears_failure: bool = False
 
 
 # Used when a branch has no configuration file, so checks run as they did before it existed.
@@ -50,7 +52,7 @@ def parse(text: str) -> Config:
     trigger = data.get("trigger", {"mode": "auto"})
     if not isinstance(trigger, dict):
         raise _error("trigger must be a mapping")
-    _check_keys(trigger, "trigger.", {"mode", "ignore_paths"}, {"mode"})
+    _check_keys(trigger, "trigger.", {"mode", "ignore_paths", "push_clears_failure"}, {"mode"})
     mode = trigger["mode"]
     if mode not in ("auto", "manual"):
         raise _error("trigger.mode must be auto or manual")
@@ -59,8 +61,13 @@ def parse(text: str) -> Config:
         isinstance(item, str) and item.strip() and "\n" not in item for item in patterns
     ):
         raise _error("trigger.ignore_paths must be a list of patterns")
+    clears = trigger.get("push_clears_failure", False)
+    if not isinstance(clears, bool):
+        raise _error("trigger.push_clears_failure must be true or false")
+    if "push_clears_failure" in trigger and mode != "manual":
+        raise _error("trigger.push_clears_failure needs mode manual")
     limits = _cost_limits(data["cost_limit_usd"]) if "cost_limit_usd" in data else {}
-    return Config(mode, tuple(patterns), limits)
+    return Config(mode, tuple(patterns), limits, clears)
 
 
 def _cost_limits(value: Any) -> dict[str, float]:
