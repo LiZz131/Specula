@@ -614,9 +614,20 @@ class GitHubCI:
                             event.target,
                         )
                     except CIError:
+                        # Git reports conflicts on stdout, which the error leaves out; list the files instead.
+                        conflicts = ""
+                        with contextlib.suppress(CIError):
+                            conflicts = git(self.source, "diff", "--name-only", "--diff-filter=U")
                         with contextlib.suppress(CIError):
                             git(self.source, "merge", "--abort")
-                        raise
+                        if not conflicts:
+                            raise
+                        files = ", ".join(conflicts.splitlines())
+                        return self._not_run(
+                            event,
+                            f"the PR does not merge cleanly into {event.branch} (conflicts in {files});"
+                            " merge or rebase it first",
+                        )
                     target = git(self.source, "rev-parse", "HEAD")
                     if self._only_ignored(base, target, config):
                         return self._not_run(event, "only ignored paths changed")

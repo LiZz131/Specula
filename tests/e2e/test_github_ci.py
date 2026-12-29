@@ -992,6 +992,25 @@ class GitHubEvents(unittest.TestCase):
         self.assertIn("| not run: only ignored paths changed since the current model |", self.summary(reports))
         self.assertEqual(self.calls(), 1)
 
+    def test_pr_that_does_not_merge_cleanly_is_not_run(self) -> None:
+        self.prepare_pr()
+        self.fixture.change_source("Conflicting branch change\n")
+        result, reports = self.open_pr()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        row = self.summary(reports)
+        self.assertIn("| not run: the PR does not merge cleanly into trunk (conflicts in ", row)
+        self.assertIn("); merge or rebase it first |", row)
+        self.assertIn("logic.txt", row)
+        self.assertEqual(self.calls(), 0)
+        # The aborted merge leaves nothing behind: once the PR merges the target, it is checked.
+        self.fixture.git("checkout", "-q", "feature")
+        self.fixture.git("merge", "-q", "-X", "ours", "--no-edit", "trunk")
+        self.fixture.git("checkout", "-q", "trunk")
+        result, reports = self.open_pr()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("| candidate checked | PASS |", self.summary(reports))
+        self.assertEqual(self.calls(), 1)
+
     def test_event_for_an_older_pr_commit_is_not_run(self) -> None:
         self.prepare_pr()
         older = self.fixture.git("rev-parse", "feature")
