@@ -67,10 +67,12 @@ python3 run.py start case run-17 --ci-dir /data/my-project/main \
 
 Use consistent, immutable IDs for the old source, new source and actual PR target. Omit both PR flags for a branch update. The caller must serialize checks for the same target branch and reject stale events. Only the latest run for each PR or branch can be checked or repaired again. Without these flags, the workflow still produces its usual Markdown report.
 
+`specular ci --workflow` is such a caller. It keeps the history in `update-workflow/bug-history` in its CI directory and passes Git tree IDs: the tree of the current model's source as `--base`, of the checked source as `--revision`, and of the target branch revision that the PR was merged into as `--pr-base`. The target can be ahead of the model, when the branch has commits the model has not checked; the check then covers them too. It checks a PR as a local merge, and GitHub lands the PR as another commit with the same files, so the tree ID matches the merge to its check. A PR reuses only the result of its own latest check. Before it reuses a PR result after the merge, it runs `record-merge`; unless that prints `reusable`, it checks the merged code. It does not run a merge queue group that matches no checked PR, since a group has no single PR.
+
 Read [`ci-bugs.json`](ci-bugs.schema.json) from the finished run. Verify the run, PR and revision IDs. The exit code signals whether the workflow needs review; it is not the verdict.
 
 - `FAIL`: a real test reproduced a previously unreported bug. This includes a bug that already existed in the old code. Pushing to the same PR does not clear a failure.
-- `WARNING`: only previously reported bugs or unverified findings remain, the tested base differs from the PR target, or a check needs review.
+- `WARNING`: only previously reported bugs or unverified findings remain, or a check needs review.
 - `PASS`: no unresolved findings or review flags.
 - `INCOMPLETE`: the run did not finish or the model failed to parse. Treat missing or invalid results as incomplete too. A TLC timeout cannot clear a finding or hide a reproduced regression.
 
@@ -96,7 +98,7 @@ python3 run.py record-merge --ci-dir /data/my-project/main \
   --pr 17 --base "$CHECKED_BASE" --revision "$MERGED" --pr-revision "$CHECKED_PR"
 ```
 
-If the branch advanced, its latest check was incomplete, or the merged tree differs, `record-merge` keeps the PR's findings but does not apply its fixes. Run a branch check on the merged code. The PR check itself must be complete and match the head that was merged.
+If the branch advanced, its latest check was incomplete, or the merged tree differs, `record-merge` keeps the PR's findings but does not apply its fixes, and prints `check the merged code` instead of `reusable`. Run a branch check on the merged code. An incomplete branch check does not stop the reuse when its revision was the PR's target and the PR check started from the branch's last checked revision, since the PR check covered it. The PR check itself must be complete and match the head that was merged.
 
 Keep pre-change prototype journals for reference and start a fresh history: those journals mixed unmerged findings with branch reports.
 
