@@ -208,7 +208,7 @@ def record_merge(ci_dir: Path, checked: Revisions, merged_tree: str) -> bool:
 
     The workflow refuses when the merge does not match the PR's latest complete check. It records the merge but
     asks for a check of the merged code when the branch was checked again after the PR, or its latest check did
-    not finish.
+    not finish and the PR check did not cover that revision.
     """
     command = [
         sys.executable,

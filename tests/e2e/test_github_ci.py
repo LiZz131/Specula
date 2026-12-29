@@ -1290,9 +1290,10 @@ class GitHubEvents(unittest.TestCase):
         self.assertIn("| candidate checked | FAIL |", self.summary_row(reports))
         self.assertEqual(len(self.workflow_calls()), 2)
 
-    def test_workflow_checks_the_merged_code_when_the_bug_history_refuses_the_pr_result(self) -> None:
+    def test_workflow_pr_on_a_target_ahead_of_the_model_is_reused_after_the_merge(self) -> None:
         environment = self.workflow()
         previous = (self.ci / "current").resolve()
+        model = self.tree("trunk")
         self.control("incomplete")
         self.fixture.change_source("Branch change\n")
         branch, _ = self.workflow_push(environment)
@@ -1303,13 +1304,14 @@ class GitHubEvents(unittest.TestCase):
         self.prepare_pr()
         checked, reports = self.open_pr("--workflow", extra_env=environment)
         self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
-        self.assertIn("| candidate checked | WARNING |", self.summary_row(reports))
+        self.assertIn("| candidate checked | PASS |", self.summary_row(reports))
+        started = self.workflow_history()[-1]
+        self.assertEqual((started["base"], started["pr-base"]), (model, self.tree("trunk")))
         self.squash()
         merged, reports = self.workflow_push(environment)
         self.assertEqual(merged.returncode, 0, merged.stdout + merged.stderr)
-        self.assertIn("Not reusing the PR result: the update workflow did not record the merge", merged.stdout)
-        self.assertIn("| checked | PASS |", self.summary_row(reports))
-        self.assertEqual(len(self.workflow_calls()), 3)
+        self.assertIn("| inherited PR result | PASS |", self.summary_row(reports))
+        self.assertEqual(len(self.workflow_calls()), 2)
 
     def test_workflow_incomplete_result_keeps_the_model_and_offers_no_resume(self) -> None:
         environment = self.workflow()
@@ -1358,8 +1360,7 @@ class GitHubEvents(unittest.TestCase):
     def stop_at_limit(self, limit: str = "1.5") -> tuple[dict[str, str], Path]:
         """Stop the check of a PR of three steps after the second step.
 
-        The configuration commits on trunk are not checked, so the model stays behind the PR's target and the
-        bug history warns about it.
+        The configuration commits on trunk are not checked, so the model stays behind the PR's target.
         """
         environment = self.workflow()
         self.control("steps", "3")
@@ -1421,7 +1422,7 @@ class GitHubEvents(unittest.TestCase):
 
         resumed, reports = self.resume_workflow(run, "--cost-limit=10")
         self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
-        self.assertRegex(self.summary_row(reports), r"\| resumed \| WARNING \| [^|]+ \| 3m 0s, \$3\.00 \|$")
+        self.assertRegex(self.summary_row(reports), r"\| resumed \| PASS \| [^|]+ \| 3m 0s, \$3\.00 \|$")
         self.assertEqual(self.workflow_calls(), [started, "resume --cost-limit=1.5", "resume --cost-limit=10.0"])
         # The workflow keeps the check's place in the bug history; a resume does not pass it again.
         self.assertEqual([entry["command"] for entry in self.workflow_history()], ["start"])
@@ -1568,7 +1569,7 @@ class GitHubEvents(unittest.TestCase):
             [sys.executable, str(self.fixture.work / "workflow/run.py"), "resume", str(output), "--cost-limit=none"],
             env={**os.environ, "SPECULAR_CI_LOCK_FD": "0", "SPECULAR_RUN_LOCK_FD": "0"},
         )
-        self.assertEqual(finished.returncode, 2)  # A WARNING needs review.
+        self.assertEqual(finished.returncode, 0)
         shutil.rmtree(run / "footest/.specular-output/spec")  # As if it stopped while it replaced the model.
         calls = self.workflow_calls()
         resumed, _ = self.resume_workflow(run)

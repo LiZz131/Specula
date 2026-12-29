@@ -557,7 +557,7 @@ def _fixes(report):
             yield key, test
 
 
-def _assess(report, history, comparable, allow_fixes, warnings):
+def _assess(report, history, finished, allow_fixes, warnings):
     active = history.active
     inferred = {}
     # A failure belongs to the key. Neither a different input nor a warning
@@ -594,7 +594,7 @@ def _assess(report, history, comparable, allow_fixes, warnings):
                 active[key][""] = _finding(key, prior["title"], "PRE_EXISTING", "Unresolved on the target branch.")
     for bug in report["bugs"]:
         key, title = bug["key"], bug["title"]
-        origin = bug["origin"] if comparable else "UNKNOWN"
+        origin = bug["origin"] if finished else "UNKNOWN"
         rows = active.setdefault(key, {})
         own = history.local.setdefault(key, {})
         if test := bug.get("test"):
@@ -746,19 +746,29 @@ def record_merge(directory, pr, base, revision, *, pr_revision=None):
         # advancing the tip. Even a merge after skipped commits must wait.
         unfinished = branch.get("complete") is False
         current = "rev:" + branch["revision"] if unfinished else _load(db, "branch-tip")
+        # The PR was checked on its target, which can be ahead of the model.
+        pr_target = latest.get("pr_base") or base
+        target = "rev:" + pr_target
         if (
             not latest.get("complete")
             or latest["revision"] != (revision if pr_revision is None else pr_revision)
-            or latest["base"] != latest["pr_base"]
             or (base != latest["base"] and not (moved and source == current))
             or (branch and "check" not in branch)
-            or (not moved and _checked(db, source) and current != source)
+            or (not moved and _checked(db, source) and current not in (source, target))
         ):
             raise ValueError("Expected the latest complete PR check and its base or the current target")
         reports = _merged_reports(db, latest)
-        reusable = not moved and not unfinished and revision == latest["revision"]
+        # A PR check covers an unfinished branch revision only if that revision was
+        # its target and the check started from the branch's last checked revision,
+        # or from the initial model when the branch has none.
+        tip = _load(db, "branch-tip")
+        from_last_checked = not tip or source == tip
+        covered = current == target and from_last_checked
+        reusable = not moved and (not unfinished or covered) and revision == latest["revision"]
         if reusable:
-            history = _history(db, ci)
+            # Start from the bugs the PR check saw on its target, which include
+            # those of an unfinished branch check.
+            history = _history(db, {**ci, "pr_base": pr_target})
             dismissed = latest.get("dismissed", {}) if _same_version(latest, ci, branch) else {}
             _advance(db, history, "rev:" + revision, merged=reports, dismissed=dismissed)
         else:
@@ -795,12 +805,9 @@ def publish(run, ci, report, *, review, incomplete=False, tlc_incomplete=False, 
             warnings.append("TLC did not finish a valid candidate check.")
         elif review:
             warnings.append("The model check needs review.")
-        if ci["pr"] and ci["base"] != ci["pr_base"]:
-            warnings.append("The checked base differs from the PR target.")
-
         # A timed-out model check cannot prove a fix, but it does not invalidate
         # a reproduced regression in the real code. Invalid models stay incomplete.
-        comparable = ci["pr_base"] in (None, ci["base"]) and not incomplete
+        finished = not incomplete
         if ci["pr"]:
             # A later push can verify a dismissed input. These private
             # observations don't make the key known on the target branch.
@@ -808,8 +815,8 @@ def publish(run, ci, report, *, review, incomplete=False, tlc_incomplete=False, 
         inferred = _assess(
             report,
             history,
-            comparable,
-            comparable and not tlc_incomplete,
+            finished,
+            finished and not tlc_incomplete,
             warnings,
         )
         complete = not (incomplete or tlc_incomplete)
@@ -905,8 +912,7 @@ def ignore(run, ci, bug_id, actor, reason):
         # same code. Older journals recorded only the PR's check number.
         checked = current.get("branch_check", current["check"])
         if ci["pr"] and (
-            ci["base"] != ci["pr_base"]
-            or ci["revision"] == ci["base"]
+            ci["revision"] == ci["base"]
             or (branch and "check" not in branch)
             or branch.get("check", 0) > checked
             or not _same_version(current, ci, branch)

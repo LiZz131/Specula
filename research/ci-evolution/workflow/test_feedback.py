@@ -541,10 +541,9 @@ class FeedbackTest(unittest.TestCase):
     def test_reject_outdated_or_noncomparable_feedback(self):
         old = self.check(bug(), pr=1, target="a")
         current = self.check(bug(), pr=1, target="a", revision="c")
-        wrong = self.check(bug(), pr=2, target="d", revision="e")
         empty = self.check(bug("UNKNOWN", "unverified"), pr=3, target="a", revision="a")
         records.begin(current[0], current[1], recheck=True)
-        for value in (old, current, wrong, empty):
+        for value in (old, current, empty):
             with self.subTest(run=value[0]), self.assertRaises(ValueError):
                 self.ignore(value)
 
