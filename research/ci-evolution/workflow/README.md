@@ -113,7 +113,7 @@ python3 run.py ignore /path/to/run BUG-7ce9ea1112f604ac \
 
 This updates `bugs.md`, `ci-bugs.json` and the run status without calling an agent or TLC. The journal keeps the original result, the bug ID, the code revision, who made the decision, when and why. Other findings, review warnings and incomplete checks still count. If saving the result was interrupted, repeat the same command.
 
-The decision covers the reviewed inputs for that bug. Ignoring it on a PR does not change other PRs or the target branch. Only a verified merge of the exact checked tree against the same target carries the decision to the branch. If the target moved or the merged code differs, the branch check still has to account for the PR's findings.
+The decision covers the reviewed inputs for that bug. On a PR, it also holds on later pushes and when the target moves, until the PR or the branch verifies a fix for that bug. Ignoring it on a PR does not change other PRs or the target branch. Only a verified merge of the exact checked tree against the same target carries the decision to the branch. If the target moved or the merged code differs, the branch check still has to account for the PR's findings.
 
 Ignoring a bug is not proof of a fix. If a later push to the same PR reproduces it, even with a different input, the finding returns as a warning. For example, ignoring `handle(1,0)` does not hide a later crash at `handle(2,0)`. The check still fails if the bug was fixed and returned, is now much easier to trigger, or the match is uncertain.
 
