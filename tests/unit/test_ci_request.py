@@ -36,9 +36,18 @@ def test_command_is_the_first_line(body: str, line: str | None) -> None:
 
 class FakeGitHub:
     def __init__(
-        self, permission: Any = "write", *, mode: str | int = "manual", fork: bool = False, target: str = "main"
+        self,
+        permission: Any = "write",
+        *,
+        mode: str | int = "manual",
+        fork: bool = False,
+        target: str = "main",
+        state: str = "open",
+        merged: bool = False,
     ) -> None:
         self.permission = permission
+        self.state = state
+        self.merged = merged
         self.target = target
         self.mode = mode
         self.fork = fork
@@ -55,7 +64,12 @@ class FakeGitHub:
         if path.endswith("/pulls/7"):
             head = "other/project" if self.fork else REPOSITORY
             return json.dumps(
-                {"head": {"sha": "a" * 40, "repo": {"full_name": head}}, "base": {"ref": self.target}}
+                {
+                    "state": self.state,
+                    "merged": self.merged,
+                    "head": {"sha": "a" * 40, "repo": {"full_name": head}},
+                    "base": {"ref": self.target},
+                }
             ).encode()
         if "/contents/.specular/ci.yml?ref=main" in path:
             assert raw
@@ -95,6 +109,8 @@ def test_anything_else_is_no_write_access(permission: Any) -> None:
         (comment("LGTM"), FakeGitHub(), "not a /specular command"),
         (comment("/specular skip flaky"), FakeGitHub(), "unknown command: /specular skip flaky"),
         (comment("/specular  run"), FakeGitHub(), "unknown command: /specular  run"),
+        (comment(), FakeGitHub(state="closed"), "PR 7 is closed"),
+        (comment(), FakeGitHub(state="closed", merged=True), "PR 7 is merged"),
         (comment(), FakeGitHub(target="release"), "PR targets release, not main"),
         (comment(), FakeGitHub(mode=404), "manual commands are off"),
         (comment(), FakeGitHub("read"), "@dev has no write access"),

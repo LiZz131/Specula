@@ -1,7 +1,7 @@
 """PR comments that ask Specular CI for a check, such as `/specular run`.
 
 `specular ci --authorize` runs this in its own workflow job, with a read-only token and no checkout. It
-decides whether the comment asks for a check of a same-repository PR into the checked branch, whose
+decides whether the comment asks for a check of an open same-repository PR into the checked branch, whose
 configuration uses manual mode, by someone with write access. The check job then gets the PR head and target branch; its read-only token is not passed to `specular ci`.
 """
 
@@ -66,6 +66,8 @@ def authorize(payload: dict[str, Any], repository: str, branch: str, get: Get) -
     if not isinstance(number, int) or isinstance(number, bool) or number <= 0 or not isinstance(user, str):
         return "the comment has no PR number or author"
     pr = json.loads(get(f"repos/{repository}/pulls/{number}", False))
+    if pr.get("state") != "open":
+        return f"PR {number} is {'merged' if pr.get('merged') else 'closed'}"
     head, base = pr.get("head") or {}, pr.get("base") or {}
     target, sha = base.get("ref"), head.get("sha")
     if not isinstance(target, str) or not isinstance(sha, str):
