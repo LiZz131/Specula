@@ -2031,6 +2031,24 @@ class GitHubEvents(unittest.TestCase):
         self.assertRegex(marker, r"^<!-- specular-ci \d+ -->$")
         return "\n".join(body)
 
+    def test_pr_comment_of_a_requested_check(self) -> None:
+        self.manual()
+        self.prepare_pr()
+        head = self.fixture.git("rev-parse", "feature")
+        output = self.fixture.work / "output"
+        result, _ = self.event(
+            "issue_comment",
+            {"action": "created", "issue": {"number": 7, "pull_request": {}}, "comment": {"body": "/specular run"}},
+            f"--requested-head={head}",
+            "--requested-branch=trunk",
+            "--requested-by=dev",
+            extra_env={"GITHUB_OUTPUT": str(output)},
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        text = output.read_text()
+        self.assertIn("status_state=success\n", text)
+        self.assertIn(f"### Specular CI: Passed\n\nChecked commit: {head}\n", text)
+
     def test_pr_comment_shows_the_result_bugs_and_cost(self) -> None:
         environment = self.workflow()
         self.prepare_pr()

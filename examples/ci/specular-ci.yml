@@ -221,22 +221,22 @@ jobs:
 
   # A separate job, so the agent never has write access.
   comment:
-    needs: check
+    needs: [authorize, check]
     if: >-
-      !cancelled() && github.event_name == 'pull_request_target' &&
+      !cancelled() && (github.event_name == 'pull_request_target' || github.event_name == 'issue_comment') &&
       needs.check.result != 'skipped' &&
       (needs.check.outputs.comment != '' || needs.check.result != 'success')
     runs-on: ubuntu-latest
     permissions:
       pull-requests: write
-    concurrency: specular-comment-${{ github.event.pull_request.number }}
+    concurrency: specular-comment-${{ github.event.pull_request.number || github.event.issue.number }}
     steps:
       - name: Update the PR comment
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          PR: ${{ github.event.pull_request.number }}
-          HEAD: ${{ github.event.pull_request.head.sha }}
+          PR: ${{ github.event.pull_request.number || github.event.issue.number }}
+          HEAD: ${{ github.event.pull_request.head.sha || needs.authorize.outputs.head }}
           COMMENT: ${{ needs.check.outputs.comment }}
           REPORT: ${{ needs.check.outputs.report }}
           RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
