@@ -942,8 +942,18 @@ class GitHubEvents(unittest.TestCase):
         self.write_config(f"trigger:\n  mode: manual\n{ignore}")
 
     def status(self, outputs: Path) -> dict[str, str]:
-        lines = outputs.read_text().splitlines() if outputs.exists() else []
-        return dict(line.split("=", 1) for line in lines)
+        lines = iter(outputs.read_text().splitlines() if outputs.exists() else [])
+        found = {}
+        for line in lines:
+            if "<<" in line.split("=", 1)[0]:
+                # A multiline output, such as the PR comment: key<<delimiter, the lines, delimiter.
+                key, delimiter = line.split("<<", 1)
+                found[key] = "\n".join(iter(lambda: next(lines), delimiter))
+            else:
+                key, value = line.split("=", 1)
+                found[key] = value
+        # Only the commit status; the PR comment has its own tests.
+        return {key: value for key, value in found.items() if key.startswith("status_")}
 
     def comment(
         self, *options: str, head: str | None = None, **kwargs: Any
@@ -1181,7 +1191,7 @@ class GitHubEvents(unittest.TestCase):
         outputs = self.fixture.work / "outputs"
         result, _ = self.open_pr(extra_env={"GITHUB_OUTPUT": str(outputs)})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertFalse(outputs.exists())
+        self.assertEqual(self.status(outputs), {})
 
     def test_requested_check_ignores_the_filters_and_sets_the_status(self) -> None:
         self.manual("  ignore_paths: ['docs/**']\n")
