@@ -2031,7 +2031,7 @@ class GitHubEvents(unittest.TestCase):
         self.assertRegex(marker, r"^<!-- specular-ci \d+ -->$")
         return "\n".join(body)
 
-    def test_pr_comment_of_a_requested_check(self) -> None:
+    def test_requested_check_hands_the_pr_comment_to_the_comment_job(self) -> None:
         self.manual()
         self.prepare_pr()
         head = self.fixture.git("rev-parse", "feature")
