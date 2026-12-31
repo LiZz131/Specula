@@ -286,7 +286,7 @@ class GitHubCI:
             raise CIError("automatic CI needs an explicit model (--model or a configured model environment variable)")
         return key
 
-    def _pr_checked_tree_path(self, pr_number: int) -> Path:
+    def _pr_latest_check_path(self, pr_number: int) -> Path:
         """Where the tree of a PR's latest check with the update workflow is kept."""
         return self.directory / "prs" / f"{pr_number}.json"
 
@@ -382,7 +382,7 @@ class GitHubCI:
         history_pr = event.pr_number if candidate and self.use_update_workflow else None
         superseded = False
         if history_pr is not None:
-            checked = self._pr_checked_tree_path(history_pr)
+            checked = self._pr_latest_check_path(history_pr)
             superseded = not checked.is_file() or read_json(checked).get("tree") != tree
         # A native resume can publish a result after this event recorded a
         # failure. Reconcile validated publications before consulting attempts.
@@ -445,7 +445,7 @@ class GitHubCI:
                 # The bug history keeps a PR's findings apart until its merge; a merge queue group has no single PR.
                 return self._not_run(event, "the update workflow does not check merge queue groups")
             pr = (event.pr_number, pr_base)
-            write_json(self._pr_checked_tree_path(event.pr_number), {"tree": tree})
+            write_json(self._pr_latest_check_path(event.pr_number), {"tree": tree})
         return self._run_check(
             commit, candidate=candidate, configuration=configuration, attempt_path=attempt_path, pr=pr
         )
