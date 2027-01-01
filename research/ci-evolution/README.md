@@ -4,6 +4,8 @@ Use the `ci-development` branch for these research prototypes. Start with the qu
 
 Start with the [PR workflow](workflow/). It updates the model, tests its actions against the real code, updates and checks the properties, and then looks for bugs. Each step is a separate session, and the run ends with one list of bugs.
 
+[Model maintenance](model-maintenance/) is the flow that we are evaluating next. It checks a model against its code once, and then asks for every change what the affected actions take for granted and what users rely on. `specular ci --workflow` does not use it yet; it runs the PR workflow.
+
 | Question | Entry point | What to inspect |
 |---|---|---|
 | Which actions and stored facts does a code change affect? | [Scope V5](model-update/scope/) | A single update prompt with boundary checks and worked examples |

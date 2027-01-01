@@ -1,0 +1,1 @@
+The model covers one lease and the clients that take and release it, with threads that call `Lease` at the same time. It covers when a client may believe that it holds the lease. It leaves out how clients agree on the time: all of them pass the same clock.

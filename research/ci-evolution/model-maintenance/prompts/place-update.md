@@ -1,0 +1,1 @@
+Workspace: old-source/ and new-source/ are the full source trees. update.patch is the change with its message. model-scope.md says what the model covers. old-spec/ is the model before the update. Edit spec/ and leave the final model, properties and configurations there. Put everything else in work/.

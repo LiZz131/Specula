@@ -1,0 +1,16 @@
+Subject: Add Lease.renew so that a holder can keep the lease
+
+--- old-source/lease.py
++++ new-source/lease.py
+@@ -23,3 +23,11 @@
+         with self.lock:
+             if self.owner == client:
+                 self.owner = None
++
++    def renew(self, client, now):
++        """Hold the lease longer without giving it up. Returns the new end, or None if CLIENT lost the lease."""
++        if self.owner != client:
++            return None
++        with self.lock:
++            self.until = now + self.ttl
++            return self.until

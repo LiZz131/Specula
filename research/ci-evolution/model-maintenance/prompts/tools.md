@@ -1,0 +1,1 @@
+You may build and run the code, write tests, and run SANY and TLC: {TLC}. SANY is tla2sany.SANY on the same class path. Use at most 4 TLC workers per run, keep TLC states in work/ and delete them afterwards, and give builds, tests and TLC an outer timeout.
