@@ -273,6 +273,8 @@ This also resumes BYOM initialization, without repeating `--ci-init` or `--byom`
 
 ### Run automatically with GitHub Actions
 
+For a step-by-step guide, see [Set up Specular CI on GitHub](CI-quickstart.md).
+
 Install Specular, the agent, and the project's build dependencies on a dedicated Linux runner labeled `specular`, under the account that will run the checks, and initialize the CI directory under that same account.
 
 Copy the [workflow template](../examples/ci/specular-ci.yml) to `.github/workflows/specular-ci.yml` in your project, and the [CI configuration](../examples/ci/ci.yml) to `.specular/ci.yml` on each branch the workflow checks. Set the repository variables `SPECULAR_CI_DIR` and `SPECULAR_MODEL`, and optionally `SPECULAR_AGENT` and `SPECULAR_EFFORT`. Edit the branch filters to suit your repository; each independently evolving branch needs its own CI directory.
