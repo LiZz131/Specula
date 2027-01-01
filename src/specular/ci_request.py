@@ -1,8 +1,12 @@
-"""PR comments that ask Specular CI for a check, such as `/specular run`.
+"""What Specular CI asks GitHub before a check: PR comments that ask for one, such as `/specular run`, and
+the PR that a push merged.
 
 `specular ci --authorize` runs this in its own workflow job, with a read-only token and no checkout. It
 decides whether the comment asks for a check of an open same-repository PR into the checked branch, whose
 configuration uses manual mode, by someone with write access. The check job then gets the PR head and target branch; its read-only token is not passed to `specular ci`.
+
+`specular ci --find-merged-pr` runs in another such job for a push, since the push event does not say which PR
+it merged. The check job gets the PR number and records the merge of that PR.
 """
 
 from __future__ import annotations
@@ -91,6 +95,39 @@ def authorize(payload: dict[str, Any], repository: str, branch: str, get: Get) -
     if (head.get("repo") or {}).get("full_name") != repository:
         return "PRs from forks are not checked"
     return Request(sha, branch, user)
+
+
+def merged_pr(payload: dict[str, Any], repository: str, get: Get) -> int | str:
+    """The PR whose merge is the pushed commit, or why there is none.
+
+    A merged PR records its merge commit (the squash, rebase or merge commit) as soon as it merges, while
+    GitHub's list of the PRs that brought a commit in can lag behind the push. A push of several PRs at once
+    names at most the last one.
+    """
+    ref, sha = payload.get("ref"), payload.get("after")
+    if payload.get("deleted") or not isinstance(ref, str) or not ref.startswith("refs/heads/"):
+        return "not a push to a branch"
+    if not isinstance(sha, str) or not sha:
+        return "the push has no commit"
+    branch = ref.removeprefix("refs/heads/")
+    query = urllib.parse.urlencode(
+        {"state": "closed", "base": branch, "sort": "updated", "direction": "desc", "per_page": 100}
+    )
+    pulls = json.loads(get(f"repos/{repository}/pulls?{query}", False))
+    if not isinstance(pulls, list):
+        raise ValueError(f"unexpected answer for the closed PRs into {branch}")
+    # A PR closed without merging has a test merge commit too.
+    for pull in pulls:
+        if (
+            isinstance(pull, dict)
+            and pull.get("merged_at")
+            and pull.get("merge_commit_sha") == sha
+            and (pull.get("base") or {}).get("ref") == branch
+            and isinstance(pull.get("number"), int)
+        ):
+            number: int = pull["number"]
+            return number
+    return f"no PR merged into {branch} as {sha[:12]}"
 
 
 def github_get(token: str) -> Get:
