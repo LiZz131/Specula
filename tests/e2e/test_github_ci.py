@@ -1107,7 +1107,9 @@ class GitHubEvents(unittest.TestCase):
         self.assertTrue(status["status_description"].startswith("PASS: candidate checked (requested by @dev"), status)
         self.assertEqual([call.split()[0] for call in self.workflow_calls()], ["start", "start"])
 
-    def merge_queue(self) -> tuple[subprocess.CompletedProcess[str], Path, dict[str, str]]:
+    def merge_queue(
+        self, *options: str, extra_env: dict[str, str] | None = None, returncode: int = 0
+    ) -> tuple[subprocess.CompletedProcess[str], Path, dict[str, str]]:
         base = self.fixture.git("rev-parse", "trunk")
         head = self.fixture.git("rev-parse", "feature")
         group = self.fixture.git("commit-tree", f"{head}^{{tree}}", "-p", base, "-p", head, "-m", "merge group")
@@ -1116,9 +1118,10 @@ class GitHubEvents(unittest.TestCase):
         result, reports = self.event(
             "merge_group",
             {"action": "checks_requested", "merge_group": {"base_ref": "refs/heads/trunk", "head_sha": group}},
-            extra_env={"GITHUB_OUTPUT": str(outputs)},
+            *options,
+            extra_env={**(extra_env or {}), "GITHUB_OUTPUT": str(outputs)},
         )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.returncode, returncode, result.stdout + result.stderr)
         status = self.status(outputs)
         self.assertEqual(status["status_sha"], group)
         return result, reports, status
@@ -1361,6 +1364,59 @@ class GitHubEvents(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("| not run: only ignored paths changed since the current model |", self.summary(reports))
         self.assertEqual(self.calls(), 1)
+
+    def test_pr_of_only_ignored_paths_passes_the_required_status(self) -> None:
+        environment = self.workflow()
+        self.write_config("trigger:\n  mode: auto\n  ignore_paths: ['docs/**']\n")
+        self.pr_changing("docs/guide.txt")
+        outputs = self.fixture.work / "outputs"
+        result, _ = self.open_pr("--workflow", extra_env={**environment, "GITHUB_OUTPUT": str(outputs)})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(
+            self.status(outputs),
+            {
+                "status_sha": self.fixture.git("rev-parse", "feature"),
+                "status_state": "success",
+                "status_description": "not run: only ignored paths changed",
+                "status_fails_later_head": "false",
+            },
+        )
+        self.assertEqual(self.workflow_calls(), [])
+
+    def test_draft_pr_gets_no_status_that_would_pass_once_it_is_ready(self) -> None:
+        environment = self.workflow()
+        self.prepare_pr()
+        outputs = self.fixture.work / "outputs"
+        result, _ = self.open_pr("--workflow", draft=True, extra_env={**environment, "GITHUB_OUTPUT": str(outputs)})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.status(outputs), {})
+
+    def test_auto_merge_queue_keeps_the_failure_of_the_checked_pr(self) -> None:
+        environment = self.workflow()
+        self.control("report", REPRODUCED)
+        self.prepare_pr()
+        checked, _ = self.open_pr("--workflow", extra_env=environment)
+        self.assertEqual(checked.returncode, 2, checked.stdout + checked.stderr)
+        _, _, status = self.merge_queue("--workflow", extra_env=environment, returncode=2)
+        self.assertEqual(status["status_state"], "failure")
+        self.assertEqual(status["status_description"], "FAIL: reused candidate result")
+        self.assertEqual(len(self.workflow_calls()), 1)
+
+    def test_auto_merge_queue_without_a_checked_pr_passes_as_not_run(self) -> None:
+        environment = self.workflow()
+        self.prepare_pr()
+        _, _, status = self.merge_queue("--workflow", extra_env=environment)
+        self.assertEqual(status["status_state"], "success")
+        self.assertEqual(status["status_description"], "not run: the update workflow does not check merge queue groups")
+        self.assertNotIn("status_base", status)
+
+    def test_auto_merge_queue_of_only_ignored_paths_passes_the_required_status(self) -> None:
+        environment = self.workflow()
+        self.write_config("trigger:\n  mode: auto\n  ignore_paths: ['docs/**', '.specular/**']\n")
+        self.pr_changing("docs/guide.txt")
+        _, _, status = self.merge_queue("--workflow", extra_env=environment)
+        self.assertEqual(status["status_state"], "success")
+        self.assertEqual(status["status_description"], "not run: only ignored paths changed since the current model")
 
     def test_pr_that_does_not_merge_cleanly_is_not_run(self) -> None:
         self.prepare_pr()
