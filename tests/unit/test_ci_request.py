@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import subprocess
 import urllib.error
 from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
 from specular import ci_request, github_ci
 
@@ -68,7 +71,7 @@ class FakeGitHub:
                     "state": self.state,
                     "merged": self.merged,
                     "head": {"sha": "a" * 40, "repo": {"full_name": head}},
-                    "base": {"ref": self.target},
+                    "base": {"ref": self.target, "sha": "b" * 40},
                 }
             ).encode()
         if "/contents/.specular/ci.yml?ref=main" in path:
@@ -89,6 +92,140 @@ def comment(body: str = "/specular run", *, action: str = "created", pr: bool = 
 def test_a_writer_starts_a_check_of_the_pr_head() -> None:
     result = ci_request.authorize(comment(), REPOSITORY, "main", FakeGitHub())
     assert result == ci_request.Request("a" * 40, "main", "dev")
+
+
+IGNORE = "/specular ignore BUG-0123456789abcdef expected in read-only mode"
+
+
+@pytest.mark.parametrize("mode", ["auto", "manual"])
+def test_feedback_is_authorized_for_the_live_pr_head_and_target(mode: str) -> None:
+    result = ci_request.authorize(comment(IGNORE), REPOSITORY, "main", FakeGitHub(mode=mode))
+    assert result == ci_request.Request("a" * 40, "main", "dev", "b" * 40)
+
+
+@pytest.mark.parametrize(
+    "github", [FakeGitHub("read"), FakeGitHub(403), FakeGitHub(fork=True), FakeGitHub(target="v1")]
+)
+def test_feedback_respects_write_access_and_pr_scope(github: FakeGitHub) -> None:
+    assert isinstance(ci_request.authorize(comment(IGNORE), REPOSITORY, "main", github), str)
+
+
+@pytest.mark.parametrize("suffix", ["", "BUG-abc reason", "BUG-0123456789abcdef   ", "BUG-0123456789abcdef\nreason"])
+def test_feedback_requires_an_id_and_reason_on_the_first_line(suffix: str) -> None:
+    github = FakeGitHub()
+    result = ci_request.authorize(comment("/specular ignore " + suffix), REPOSITORY, "main", github)
+    assert isinstance(result, str) and not github.paths
+
+
+def test_feedback_refuses_closed_pr() -> None:
+    result = ci_request.authorize(comment(IGNORE), REPOSITORY, "main", FakeGitHub(state="closed"))
+    assert result == "PR 7 is closed"
+
+
+@pytest.mark.parametrize(
+    ("event", "base", "live", "previous", "post"),
+    [
+        ("issue_comment", "base", "open head base", "", True),
+        ("issue_comment", "base", "open head newer", "", False),
+        ("issue_comment", "base", "open newer base", "", False),
+        ("issue_comment", "base", "closed head base", "", False),
+        ("pull_request_target", "base", "open head base", "success PASS: ignored", True),
+        ("pull_request_target", "base", "open head base", "run?specular_result=100", True),
+        ("pull_request_target", "base", "open head base", "run?specular_result=200", False),
+        ("pull_request_target", "base", "open head newer", "success PASS: ignored", False),
+        ("pull_request_target", "base", "open head base", "run?specular_result=300", False),
+        ("issue_comment", "base", "open head base", "run?specular_result=300", False),
+        # A requested check still resolves its pending status if the PR has moved,
+        # but must not overwrite a later dismissal on the same commit.
+        ("issue_comment", "base", "", "run?specular_result=300", False),
+        ("issue_comment", "base", "", "pending Specular CI is checking", True),
+        ("pull_request_target", "", "", "failure FAIL: checked", False),
+        ("pull_request_target", "", "", "", True),
+    ],
+)
+def test_only_current_results_replace_the_status(event: str, base: str, live: str, previous: str, post: bool) -> None:
+    job = yaml.safe_load((Path(__file__).parents[2] / "examples/ci/specular-ci.yml").read_text())["jobs"]["status"]
+    (step,) = job["steps"]
+    script = """
+    gh() {
+      case "$2" in
+        repos/example/project/pulls/7) echo "$LIVE" ;;
+        repos/example/project/commits/head/statuses*) echo "$PREVIOUS" ;;
+        repos/example/project/statuses/head) echo "$@" >&2 ;;
+        *) exit 1 ;;
+      esac
+    }
+    """
+    env = {
+        **dict.fromkeys(step["env"], ""),
+        "GITHUB_REPOSITORY": REPOSITORY,
+        "GITHUB_EVENT_NAME": event,
+        "PR": "7",
+        "SHA": "head",
+        "CHECKED_BASE": base,
+        "FEEDBACK_BASE": base if event == "issue_comment" and live else "",
+        "RESULT_TIME": "200",
+        "PREVIOUS": previous,
+        "STATE": "failure" if event == "pull_request_target" and base else "success",
+        "LIVE": live,
+    }
+    result = subprocess.run(["bash", "-ec", script + step["run"]], env=env, capture_output=True, text=True, check=True)
+    if post:
+        assert "statuses/head" in result.stderr and f"state={env['STATE']}" in result.stderr
+        if base:
+            assert "?specular_result=200" in result.stderr
+    else:
+        assert not result.stderr
+
+
+def test_authorized_feedback_passes_only_the_verified_identity_to_the_template(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    event, outputs = tmp_path / "event.json", tmp_path / "outputs"
+    event.write_text(json.dumps(comment(IGNORE + " $(echo unsafe)\nhead=not-the-pr")))
+    monkeypatch.setenv("GH_TOKEN", "token")
+    monkeypatch.setenv("GITHUB_REPOSITORY", REPOSITORY)
+    monkeypatch.setenv("GITHUB_OUTPUT", str(outputs))
+    monkeypatch.setattr(ci_request, "github_get", lambda token: FakeGitHub(mode="auto"))
+    assert github_ci.authorize_comment("issue_comment", event, "main") == 0
+    request = dict(line.split("=", 1) for line in outputs.read_text().splitlines())
+    assert request == {"head": "a" * 40, "branch": "main", "requested_by": "dev", "feedback_base": "b" * 40}
+    jobs = yaml.safe_load((Path(__file__).parents[2] / "examples/ci/specular-ci.yml").read_text())["jobs"]
+    job = jobs["check"]
+    assert "feedback_base == ''" in jobs["start"]["if"]
+    checkout = next(step for step in job["steps"] if "actions/checkout" in step.get("uses", ""))
+    assert "feedback_base == ''" in checkout["if"]
+    script = next(step["run"] for step in job["steps"] if step.get("id") == "check")
+    tool = tmp_path / "specular"
+    tool.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+    tool.chmod(0o755)
+    env = {
+        **dict.fromkeys(job["env"], ""),
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "CI_DIR": "/ci",
+        "GITHUB_WORKSPACE": "/work",
+        "REPORTS": "/reports",
+        "GITHUB_EVENT_NAME": "issue_comment",
+        "SPECULAR_CI_WORKFLOW": "1",
+        "REQUESTED_HEAD": request["head"],
+        "REQUESTED_BRANCH": request["branch"],
+        "REQUESTED_BY": request["requested_by"],
+        "FEEDBACK_BASE": request["feedback_base"],
+    }
+    cmd = ["bash", "-c", script]
+    result = subprocess.run(cmd, env=env, capture_output=True, text=True, check=True)
+    assert result.stdout.splitlines() == [
+        "ci",
+        "--ci-dir=/ci",
+        "--artifact=/work",
+        "--reports-dir=/reports",
+        "--workflow",
+        f"--requested-base={'b' * 40}",
+        f"--requested-head={'a' * 40}",
+        "--requested-branch=main",
+        "--requested-by=dev",
+    ]
+    assert subprocess.run(cmd, env={**env, "SPECULAR_CI_WORKFLOW": ""}).returncode != 0
 
 
 @pytest.mark.parametrize("permission", ["admin", "maintain", "write"])

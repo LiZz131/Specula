@@ -37,6 +37,25 @@ def register_candidate(store: CIStore, token: str) -> None:
     write_json(directory / f"{key}.json", {"snapshot": token})
 
 
+def reviewed_verdict(store: CIStore, run_id: str, original: str, *, snapshot: str | None = None) -> str:
+    """Feedback changes a PR verdict, not the immutable model that was checked."""
+    path = store.path(f"runs/{run_id}/ci-result.json")
+    if not path.is_file():
+        return original
+    receipt = read_json(path)
+    if (
+        receipt.get("feedback")
+        and receipt.get("run_id") == run_id
+        and receipt.get("candidate") is True
+        and (snapshot is None or receipt.get("snapshot") == snapshot)
+    ):
+        if receipt.get("complete") is False and receipt.get("verdict") == "INCOMPLETE":
+            return "INCOMPLETE"
+        if receipt.get("complete") is True and receipt.get("verdict") in ("FAIL", "WARNING", "PASS"):
+            return str(receipt["verdict"])
+    return original
+
+
 def candidate_for(store: CIStore, current: dict[str, Any], tree: str, configuration: str) -> dict[str, Any] | None:
     key = result_key(current["token"], tree, configuration)
     path = store.path(f".github-ci/candidates/{key}.json")
@@ -49,8 +68,19 @@ def candidate_for(store: CIStore, current: dict[str, Any], tree: str, configurat
         configuration,
     ):
         raise CIError("candidate index does not match its immutable check inputs")
+    return _reviewed(store, candidate, tree, configuration)
+
+
+def _reviewed(store: CIStore, candidate: dict[str, Any], tree: str, configuration: str) -> dict[str, Any] | None:
+    """The check with the verdict that ignored findings left, if its result can be reused for the tree."""
     if not matches_source(store, candidate, tree, configuration):
         return None
+    if (candidate.get("revisions") or {}).get("pr") is not None:
+        candidate["verdict"] = reviewed_verdict(
+            store, candidate["run_id"], candidate["verdict"], snapshot=candidate["token"]
+        )
+        if candidate["verdict"] == "INCOMPLETE":
+            return None  # A dismissal cannot make an unfinished check safe to inherit.
     return candidate
 
 
@@ -142,8 +172,7 @@ def _reusable_snapshot(
     """The PR check, if it covered the merged tree from the branch's current model with this configuration."""
     if checked.get("source_tree") != tree or checked.get("previous") != current["token"]:
         return None
-    snapshot = store.snapshot(checked["token"])
-    return snapshot if matches_source(store, snapshot, tree, configuration) else None
+    return _reviewed(store, store.snapshot(checked["token"]), tree, configuration)
 
 
 def _record_merge_without_reuse(store: CIStore, revisions: dict[str, Any], tree: str) -> None:

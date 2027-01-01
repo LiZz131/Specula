@@ -87,6 +87,8 @@ def _findings(run: Path | None, verdict: str) -> Iterable[str]:
         raise CIError(f"unsupported version of {path}")
     only_the_pr = result.get("pr_base") in (None, result.get("base"))
     yield from _bug_lists(result["bugs"], ORIGINS if only_the_pr else SHARED_ORIGINS)
+    if result["bugs"]:
+        yield "With write access, comment `/specular ignore BUG-<id> <reason>` to dismiss a finding.\n"
     if verdict == "WARNING" and result.get("warnings"):
         yield "**To review**\n"
         yield from (f"- {_code(warning)}" for warning in dict.fromkeys(result["warnings"]))
@@ -94,6 +96,8 @@ def _findings(run: Path | None, verdict: str) -> Iterable[str]:
 
 
 def _why_incomplete(row: dict[str, Any]) -> str:
+    if row.get("verdict") == "INCOMPLETE":
+        return "TLC did not finish. Ignoring a finding does not complete the check."
     failure, reason = row.get("failure"), str(row.get("reason"))
     period, _, not_started = reason.partition(", ")
     if failure == "cost_limit":
@@ -130,6 +134,8 @@ def body(
     complete = row.get("complete") is True
     result = RESULTS[row["verdict"]] if complete else "Incomplete"
     lines = [f"<!-- {MARKER} {int(time.time())} -->", f"### Specular CI: {result}", "", f"Checked commit: {commit}", ""]
+    if row.get("ignored"):
+        lines += [f"Ignored {_code(row['ignored'])}. The report records who dismissed it and why.", ""]
     lines += _findings(run, row["verdict"]) if complete else [_why_incomplete(row), ""]
     lines.append(" ".join(_cost(row, run, month, limit)))
     return "\n".join(lines).strip()
