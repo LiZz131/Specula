@@ -119,7 +119,7 @@ def _covered(branch: str, base: str, model: str, unchecked: int) -> str:
     return f"{text}{model}."
 
 
-def _why_incomplete(row: dict[str, Any], manual: bool) -> str:
+def _why_incomplete(row: dict[str, Any], retry_hint: str | None) -> str:
     if row.get("verdict") == "INCOMPLETE":
         return "TLC did not finish. Ignoring a finding does not complete the check."
     failure, reason = row.get("failure"), str(row.get("reason"))
@@ -136,8 +136,14 @@ def _why_incomplete(row: dict[str, Any], manual: bool) -> str:
         )
     else:
         text = "The check stopped on an error."
-    if manual and row.get("resume") and failure != "cost_limit":
-        return f"{text} Comment `{COMMAND}` to continue it."
+    if retry_hint is not None and failure != "cost_limit":
+        if row.get("resume"):
+            return (
+                f"{text} {retry_hint} to continue it, or to start a new check if the target branch or the CI settings"
+                " have changed."
+            )
+        if row.get("run_id") and reason != "not started":
+            return f"{text} It cannot be resumed. {retry_hint} to start over, at the cost of a new check."
     return text + (" It can be resumed." if row.get("resume") else "") + " The Actions run shows what to do."
 
 
@@ -161,10 +167,13 @@ def check(
     month: dict[str, Any] | None,
     limit: float | None,
     *,
-    manual: bool = False,
+    retry_hint: str | None = None,
     short: bool = False,
 ) -> tuple[str, str]:
-    """The title and text for the result of a check. row is None if the check stopped before a result."""
+    """The title and text for the result of a check. row is None if the check stopped before a result.
+
+    retry_hint is what the reader does to continue an unfinished check, or None if it is not about the current commit.
+    """
     row = row or {}
     complete = row.get("complete") is True
     lines = [f"Checked commit: {commit}", ""]
@@ -175,7 +184,7 @@ def check(
             lines += [_covered(**covered), ""]
         lines += _findings(run, row["verdict"], short)
     else:
-        lines += [_why_incomplete(row, manual), ""]
+        lines += [_why_incomplete(row, retry_hint), ""]
     lines.append(" ".join(_cost(row, run, month, limit)))
     return RESULTS[row["verdict"]] if complete else "Incomplete", "\n".join(lines).strip()
 

@@ -97,6 +97,8 @@ class Event:
     head_ref: str | None = None
     requested_by: str | None = None
     action: str | None = None
+    # Someone re-ran the job of this PR event in Actions.
+    rerun: bool = False
     # The PR that a push merged, as `specular ci --find-merged-pr` found it.
     merged_pr: int | None = None
 
@@ -128,6 +130,7 @@ class Event:
                 draft=pr.get("draft") is True,
                 head_ref=head_ref if isinstance(head_ref, str) else None,
                 action=payload["action"],
+                rerun=environment.get("GITHUB_RUN_ATTEMPT", "1") != "1",
             )
         if name == "merge_group":
             group = mapping(payload.get("merge_group"))
@@ -204,6 +207,8 @@ class GitHubCI:
         self.fd: int | None = None
         self.rows: list[dict[str, Any]] = []
         self.manual = False
+        # How to continue an unfinished PR check, or to start it over.
+        self.retry_hint: str | None = None
         # Manual mode reports a PR's result as a commit status on its head, written by another job.
         self.commit_status: CommitStatus | None = None
         # What a PR check covers: the target branch, its tip, and the commit of its model.
@@ -606,6 +611,8 @@ class GitHubCI:
                 previous["verdict"] = reviewed_verdict(self.store, previous["run_id"], previous["verdict"])
                 if previous["verdict"] == "INCOMPLETE":
                     previous.update(complete=False, status="incomplete", exit_code=1)
+                    # The check finished, and a re-run is how its job shows that a finding was ignored.
+                    requested = requested and not event.rerun
             # Asking again is a reason to retry an unfinished check, not a finished one.
             if previous.get("complete") is not True and not requested:
                 self.rows.append(
@@ -980,6 +987,7 @@ class GitHubCI:
             self.cost_limits = config.cost_limits
             manual = self.manual = config.mode == "manual"
             if event.kind == "pr":
+                self.retry_hint = f"Comment `{ci_request.COMMAND}`" if manual else "Re-run the `check` job"
                 if event.requested_by is not None and not manual:
                     return self._not_run(event, "manual commands are off")
                 if manual:
@@ -1041,7 +1049,7 @@ class GitHubCI:
                         return self._manual_merge_queue(event, current, config)
                     if self._only_ignored(current["source_commit"], target, config):
                         return self._not_run(event, "only ignored paths changed since the current model")
-                code = self.check(event, target, candidate=True, force=force, pr_base=pr_base)
+                code = self.check(event, target, candidate=True, force=force, requested=event.rerun, pr_base=pr_base)
                 if event.kind == "pr" and self.use_update_workflow:
                     self.commit_status = self._status_of(event.target, self.rows[-1])
                     self.commit_status.base = pr_base
@@ -1167,6 +1175,8 @@ class GitHubCI:
                 if ci_init._regular_file(run, filename):
                     shutil.copy2(run / filename, destination / filename)
         if resumes:
+            if self.retry_hint is not None and not self.manual and not stopped:
+                lines += ["", "Re-run this job to continue the check, or resume it in one of these ways."]
             lines += [
                 "",
                 "In Actions, use **Run workflow** and enter the Specular run ID in **Resume run ID**."
@@ -1232,9 +1242,9 @@ class GitHubCI:
         if row is not None and row.get("complete") is True and self.covered is not None:
             covered = {**self.covered, "unchecked": self._unchecked_commits()}
         check = partial(pr_comment.check, event.target, row, run, covered)
-        texts = {"comment": pr_comment.summary(*check(month, limit, manual=self.manual, short=self.manual))}
+        texts = {"comment": pr_comment.summary(*check(month, limit, retry_hint=self.retry_hint, short=self.manual))}
         if event.requested_by is not None:
-            texts["comment_result"] = pr_comment.titled(*check(month, limit, manual=self.manual))
+            texts["comment_result"] = pr_comment.titled(*check(month, limit, retry_hint=self.retry_hint))
         result, text = check(None, None, short=self.manual)
         return texts, {"result": result, "text": text, "run": os.environ.get("GITHUB_RUN_ID", "")}
 
