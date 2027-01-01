@@ -918,6 +918,11 @@ class GitHubEvents(unittest.TestCase):
         result, reports = self.open_pr()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("candidate checked", self.summary(reports))
+        self.assertIn(
+            "The checked branch has no `.specular/ci.yml`, so the defaults apply: `mode: auto`, no `ignore_paths` and"
+            " no cost limits.",
+            self.summary(reports),
+        )
         self.assertEqual(self.calls(), 1)
 
     def test_missing_configuration_still_skips_drafts(self) -> None:
@@ -1319,6 +1324,7 @@ class GitHubEvents(unittest.TestCase):
         result, reports = self.open_pr()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("candidate checked", self.summary(reports))
+        self.assertNotIn("the defaults apply", self.summary(reports))
         self.assertEqual(self.calls(), 1)
 
     def push_config_ignoring_docs(self) -> None:
@@ -2623,6 +2629,20 @@ class GitHubEvents(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("reused current result", self.summary_row(reports))
 
+    def test_resume_with_its_own_cost_limit_does_not_report_the_default_of_no_limits(self) -> None:
+        environment = self.workflow()
+        self.control("steps", "2")
+        self.write_config("trigger:\n  mode: auto\ncost_limit_usd:\n  per_run: 1\n")
+        self.fixture.change_source("one\n")
+        stopped, _ = self.push_workflow(environment)
+        self.assertEqual(stopped.returncode, 3, stopped.stdout + stopped.stderr)
+        run = self.fixture.latest()
+        self.fixture.git("rm", "-q", ".specular/ci.yml")
+        self.fixture.commit("Remove CI configuration")
+        resumed, reports = self.resume_workflow(run, "--cost-limit=10")
+        self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
+        self.assertNotIn("the defaults apply", self.summary(reports))
+
     def push_workflow(self, environment: dict[str, str]) -> tuple[subprocess.CompletedProcess[str], Path]:
         head = self.fixture.git("rev-parse", "HEAD")
         return self.event("push", {"ref": "refs/heads/trunk", "after": head}, "--workflow", extra_env=environment)
@@ -3133,12 +3153,51 @@ class GitHubEvents(unittest.TestCase):
             "SPECULAR_MODEL": "model",
         }
         common = ["ci", "--ci-dir=/ci", "--artifact=/source", "--reports-dir=/reports"]
-        common += ["--agent=", "--model=model", "--effort="]
+        common += ["--agent=", "--model=model", "--effort=", "--workflow"]
         for number, options in (("", []), ("7", ["--merged-pr=7"])):
             result = subprocess.run(
                 ["bash", "-c", script], env={**environment, "MERGED_PR": number}, capture_output=True, text=True
             )
             self.assertEqual((result.returncode, result.stdout.splitlines()), (0, [*common, *options]), result.stderr)
+
+    def test_template_uses_the_update_workflow_unless_the_variable_turns_it_off(self) -> None:
+        template = Path(__file__).resolve().parents[2] / "examples/ci/specular-ci.yml"
+        job = yaml.safe_load(template.read_text())["jobs"]["check"]
+        self.assertEqual(job["env"]["SPECULAR_CI_WORKFLOW"], "${{ vars.SPECULAR_CI_WORKFLOW }}")
+        script = next(step["run"] for step in job["steps"] if step.get("name") == "Check the update")
+        command = self.fixture.work / "bin/specular"
+        command.parent.mkdir()
+        command.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+        command.chmod(0o755)
+        environment = {
+            **{name: "" for name in job["env"]},
+            "PATH": f"{command.parent}:{os.environ['PATH']}",
+            "CI_DIR": "/ci",
+            "GITHUB_WORKSPACE": "/source",
+            "REPORTS": "/reports",
+            "GITHUB_EVENT_NAME": "push",
+            "SPECULAR_MODEL": "model",
+        }
+        for value, used in (("", True), ("1", True), ("0", False)):
+            with self.subTest(value=value):
+                result = subprocess.run(
+                    ["bash", "-c", script],
+                    env={**environment, "SPECULAR_CI_WORKFLOW": value},
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual("--workflow" in result.stdout.splitlines(), used)
+        for value in ("true", "false", "on", "1 "):
+            with self.subTest(value=value):
+                result = subprocess.run(
+                    ["bash", "-c", script],
+                    env={**environment, "SPECULAR_CI_WORKFLOW": value},
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual((result.returncode, result.stdout), (1, ""))
+                self.assertIn(f"SPECULAR_CI_WORKFLOW must be 0 or 1, not '{value}'", result.stderr)
 
     def test_template_passes_the_cost_limit_of_a_resumed_check(self) -> None:
         template = Path(__file__).resolve().parents[2] / "examples/ci/specular-ci.yml"
