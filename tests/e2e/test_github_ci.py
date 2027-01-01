@@ -1565,18 +1565,22 @@ class GitHubEvents(unittest.TestCase):
     def test_missing_default_workflow_does_not_consume_a_pr_attempt(self) -> None:
         environment = self.workflow()
         script = environment.pop("SPECULAR_WORKFLOW_RUN")
+        claude = self.fixture.work / "workflow/claude"
+        claude.write_text("#!/bin/sh\nexit 0\n")
+        claude.chmod(0o755)
+        options = ("--workflow", "--agent=claude-code")
         self.prepare_pr()
         workflow = self.root / "research/ci-evolution/workflow"
         workflow.mkdir(parents=True)
         # Keep the fixture's call log outside the directory hashed for result reuse.
         for name, contents in (("run.py", f"import runpy\nrunpy.run_path({script!r})\n"), ("default.json", "{}")):
-            failed, reports = self.open_pr("--workflow", extra_env=environment)
+            failed, reports = self.open_pr(*options, extra_env=environment)
             self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
             self.assertIn(name, self.summary(reports))
             self.assertEqual(list((self.ci / ".github-ci/attempts").glob("*.json")), [])
             (workflow / name).write_text(contents)
 
-        retried, reports = self.open_pr("--workflow", extra_env=environment)
+        retried, reports = self.open_pr(*options, extra_env=environment)
         self.assertEqual(retried.returncode, 0, retried.stdout + retried.stderr)
         self.assertEqual(len(self.workflow_calls()), 1)
         self.assertIn("| candidate checked | PASS |", self.summary(reports))
@@ -1892,6 +1896,34 @@ class GitHubEvents(unittest.TestCase):
         self.assertEqual(status["status_state"], "success")
         self.assertEqual(status["status_description"], "not run: comment /specular run to check")
         self.assertEqual(len(self.workflow_calls()), 1)
+
+    def test_agent_that_the_update_workflow_does_not_support_is_refused_before_the_check_starts(self) -> None:
+        environment = self.workflow()
+        # The real workflow, and a CLI for each agent, so that only the agent is wrong.
+        (self.root / "research").symlink_to(update_workflow.ROOT / "research")
+        for cli in ("copilot", "opencode"):
+            tool = self.fixture.work / "workflow" / cli
+            tool.write_text("#!/bin/sh\nexit 0\n")
+            tool.chmod(0o755)
+        self.fixture.change_source("one\n")
+        head = self.fixture.git("rev-parse", "HEAD")
+        event = {"ref": "refs/heads/trunk", "after": head}
+        runs = set((self.ci / "runs").iterdir())
+        for agent in ("copilot-cli", "opencode"):
+            with self.subTest(agent=agent):
+                refused, reports = self.event(
+                    "push", event, "--workflow", f"--agent={agent}", extra_env={"PATH": environment["PATH"]}
+                )
+                self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+                summary = self.summary(reports)
+                self.assertIn(f"The update workflow runs with codex or claude-code, not {agent}.", summary)
+                self.assertIn("SPECULAR_CI_WORKFLOW to 0", summary)
+                self.assertEqual(list((self.ci / ".github-ci/attempts").glob("*.json")), [])
+                self.assertEqual(set((self.ci / "runs").iterdir()), runs)
+
+        checked, reports = self.push_workflow(environment)
+        self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
+        self.assertIn("| checked | PASS |", self.summary_row(reports))
 
     def test_preflight_rejection_preserves_feedback_on_the_reused_check(self) -> None:
         environment = self.workflow()
