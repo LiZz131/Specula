@@ -215,6 +215,8 @@ def test_authorized_feedback_passes_only_the_verified_identity_to_the_template(
     }
     cmd = ["bash", "-c", script]
     result = subprocess.run(cmd, env=env, capture_output=True, text=True, check=True)
+    unset = subprocess.run(cmd, env={**env, "SPECULAR_CI_WORKFLOW": ""}, capture_output=True, text=True, check=True)
+    assert unset.stdout == result.stdout
     assert result.stdout.splitlines() == [
         "ci",
         "--ci-dir=/ci",
@@ -226,7 +228,9 @@ def test_authorized_feedback_passes_only_the_verified_identity_to_the_template(
         "--requested-branch=main",
         "--requested-by=dev",
     ]
-    assert subprocess.run(cmd, env={**env, "SPECULAR_CI_WORKFLOW": ""}).returncode != 0
+    off = subprocess.run(cmd, env={**env, "SPECULAR_CI_WORKFLOW": "0"}, capture_output=True, text=True)
+    assert (off.returncode, off.stdout) == (1, "")
+    assert "/specular ignore needs the update workflow, but SPECULAR_CI_WORKFLOW is 0" in off.stderr
 
 
 @pytest.mark.parametrize("permission", ["admin", "maintain", "write"])
