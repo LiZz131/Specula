@@ -1040,15 +1040,23 @@ class GitHubCI:
                     if manual:
                         return self._unrequested_pr(event, target, base)
                     if self._only_ignored(base, target, config):
-                        return self._not_run(event, "only ignored paths changed")
+                        code = self._not_run(event, "only ignored paths changed")
+                        # Unlike a draft or a conflict, nothing else keeps this PR from merging.
+                        if self.use_update_workflow:
+                            self.commit_status = self._status_of(event.target, self.rows[-1])
+                        return code
                 else:
                     target = event.target
                     if manual:
                         return self._manual_merge_queue(event, current, config)
                     if self._only_ignored(current["source_commit"], target, config):
-                        return self._not_run(event, "only ignored paths changed since the current model")
+                        code = self._not_run(event, "only ignored paths changed since the current model")
+                        if self.use_update_workflow:
+                            self.commit_status = self._status_of(event.target, self.rows[-1])
+                        return code
                 code = self.check(event, target, candidate=True, force=force, pr_base=pr_base)
-                if event.kind == "pr" and self.use_update_workflow:
+                if self.use_update_workflow:
+                    # A merge queue waits for the required status on its own commit.
                     self.commit_status = self._status_of(event.target, self.rows[-1])
                     self.commit_status.base = pr_base
                 return code
