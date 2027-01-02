@@ -34,7 +34,7 @@ def text(
     month: Any = None,
     limit: float | None = None,
     covered: dict[str, Any] | None = None,
-    **options: bool,
+    **options: Any,
 ) -> str:
     return pr_comment.titled(*pr_comment.check("abc123", row, run, covered, month, limit, **options))
 
@@ -278,13 +278,16 @@ def test_an_incomplete_check_says_why(row: dict[str, Any] | None, reason: str) -
 
 
 @pytest.mark.parametrize("failure", ["disk_full", "interrupted", "provider", "incomplete", "cost_limit"])
-def test_in_manual_mode_a_comment_continues_a_stopped_check(failure: str) -> None:
-    row = {"status": "incomplete", "complete": False, "failure": failure, "reason": "reached"}
-    shown = text({**row, "resume": "specular run"}, manual=True)
-    comment = failure != "cost_limit"
-    assert shown.endswith(" Comment `/specular run` to continue it.") is comment
-    assert shown.endswith(" It can be resumed. The Actions run shows what to do.") is not comment
-    assert "/specular run" not in text(row, manual=True) + text({**row, "resume": "specular run"})
+def test_an_incomplete_check_says_how_to_continue_it(failure: str) -> None:
+    row = {"status": "incomplete", "complete": False, "failure": failure, "reason": "reached", "run_id": "run-1"}
+    resumable = {**row, "resume": "specular run"}
+    shown, over = text(resumable, retry_hint="Retry it"), text(row, retry_hint="Retry it")
+    retry = failure != "cost_limit"
+    assert (" Retry it to continue it, or to start a new check if " in shown) is retry
+    assert shown.endswith(" It can be resumed. The Actions run shows what to do.") is not retry
+    assert over.endswith(" It cannot be resumed. Retry it to start over, at the cost of a new check.") is retry
+    # A check that did not start has no run, and a later commit needs another check.
+    assert "Retry it" not in text({**row, "run_id": None}, retry_hint="Retry it") + text(row) + text(resumable)
 
 
 FAKE_GH = """#!/usr/bin/env python3
