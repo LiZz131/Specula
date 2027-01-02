@@ -204,6 +204,7 @@ class GitHubCI:
         self.fd: int | None = None
         self.rows: list[dict[str, Any]] = []
         self.manual = False
+        self.configuration_file_missing = False
         # Manual mode reports a PR's result as a commit status on its head, written by another job.
         self.commit_status: CommitStatus | None = None
         # What a PR check covers: the target branch, its tip, and the commit of its model.
@@ -672,6 +673,7 @@ class GitHubCI:
             if self.cost_limits and not (run / "workflow").is_dir():
                 raise CIError(f"{ci_config.FILE}: cost_limit_usd only works for runs with --workflow")
             if cost_limit is not None:
+                self.configuration_file_missing = False  # The default of no limits does not apply.
                 self.cost_limits.pop("per_run", None)
                 if cost_limit != "none":
                     self.cost_limits["per_run"] = float(cost_limit)
@@ -748,6 +750,9 @@ class GitHubCI:
                     raise CIError("invalid incremental execution options")
                 if self.cost_limits and not pipeline.use_update_workflow:
                     raise CIError(f"{ci_config.FILE}: cost_limit_usd only works with --workflow")
+                if pipeline.use_update_workflow:
+                    # Before the runtime preflight, which would first ask to install the agent's CLI.
+                    update_workflow.check_agent(pipeline._agent_selection().agent)
             run = self.store.path(f"runs/{resume_run_id}") if resume_run_id is not None else None
             limit, period = ci_cost_limits.allowed(self.cost_limits, self.store.path("runs"), run)
             if limit is not None and limit < ci_cost_limits.MINIMUM:
@@ -843,6 +848,7 @@ class GitHubCI:
         try:
             text = git(self.source, "show", f"{tip}:{ci_config.FILE}")
         except CIError:
+            self.configuration_file_missing = True
             return ci_config.DEFAULT
         return ci_config.parse(text)
 
@@ -1206,6 +1212,12 @@ class GitHubCI:
             ]
         if needs_fresh_check:
             lines += ["", "An interrupted check has no usable resume checkpoint. Start a new check for that revision."]
+        if self.configuration_file_missing:
+            lines += [
+                "",
+                f"The checked branch has no `{ci_config.FILE}`, so the defaults apply: `mode: auto`, no `ignore_paths`"
+                " and no cost limits.",
+            ]
         if error:
             lines += ["", f"Error: {html.escape(error)}"]
         lines += [

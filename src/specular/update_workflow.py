@@ -19,6 +19,9 @@ from specular.ci_store import CIError, git, read_json
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / "research/ci-evolution/workflow"
+NEEDS_CHECKOUT = "the update workflow needs an editable install of a Specular checkout (uv tool install -e ./Specular)"
+# The agents that the workflow's run.py can start.
+AGENTS = ("codex", "claude-code")
 # Tests point this at a fixture workflow.
 RUN_ENV = "SPECULAR_WORKFLOW_RUN"
 COST_LIMIT_EXIT_CODE = 3
@@ -30,7 +33,7 @@ VERDICTS = ("PASS", "WARNING", "FAIL", "INCOMPLETE")
 def script() -> Path:
     path = Path(os.environ.get(RUN_ENV) or WORKFLOW / "run.py")
     if not path.is_file():
-        raise CIError(f"--workflow needs a Specular source checkout; {path} is missing")
+        raise CIError(f"{NEEDS_CHECKOUT}; {path} is missing")
     return path
 
 
@@ -70,11 +73,20 @@ def build_case(case: Path, source: Path, old: str, new: str, work: Path, patch: 
     shutil.copyfile(patch, case / "update.patch")
 
 
+def check_agent(agent: str) -> None:
+    """Reject an agent that the workflow cannot run, before GitHub CI records a new workflow attempt."""
+    if agent not in AGENTS and not os.environ.get(RUN_ENV):
+        raise CIError(
+            f"The update workflow runs with {' or '.join(AGENTS)}, not {agent}. Set the repository variable "
+            "SPECULAR_AGENT to one of them, or SPECULAR_CI_WORKFLOW to 0 to use the earlier pipeline."
+        )
+
+
 def preflight() -> None:
     """Reject setup errors before GitHub CI records a new workflow attempt."""
     script()
     if not os.environ.get(RUN_ENV) and not (WORKFLOW / "default.json").is_file():
-        raise CIError(f"--workflow needs a Specular source checkout; {WORKFLOW / 'default.json'} is missing")
+        raise CIError(f"{NEEDS_CHECKOUT}; {WORKFLOW / 'default.json'} is missing")
 
     # Runtime preflight already checks the installed JARs.
     for key, name in (("TLA2TOOLS", jars.TLC), ("TLC_COMMUNITY_MODULES", jars.COMMUNITY)):
