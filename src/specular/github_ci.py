@@ -750,6 +750,9 @@ class GitHubCI:
                     raise CIError("invalid incremental execution options")
                 if self.cost_limits and not pipeline.use_update_workflow:
                     raise CIError(f"{ci_config.FILE}: cost_limit_usd only works with --workflow")
+                if pipeline.use_update_workflow:
+                    # Before the runtime preflight, which would first ask to install the agent's CLI.
+                    update_workflow.check_agent(pipeline._agent_selection().agent)
             run = self.store.path(f"runs/{resume_run_id}") if resume_run_id is not None else None
             limit, period = ci_cost_limits.allowed(self.cost_limits, self.store.path("runs"), run)
             if limit is not None and limit < ci_cost_limits.MINIMUM:

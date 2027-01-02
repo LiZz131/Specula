@@ -20,6 +20,8 @@ from specular.ci_store import CIError, git, read_json
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / "research/ci-evolution/workflow"
 NEEDS_CHECKOUT = "the update workflow needs an editable install of a Specular checkout (uv tool install -e ./Specular)"
+# The agents that the workflow's run.py can start.
+AGENTS = ("codex", "claude-code")
 # Tests point this at a fixture workflow.
 RUN_ENV = "SPECULAR_WORKFLOW_RUN"
 COST_LIMIT_EXIT_CODE = 3
@@ -69,6 +71,15 @@ def build_case(case: Path, source: Path, old: str, new: str, work: Path, patch: 
     shutil.copytree(work / "spec", case / "spec")
     shutil.copyfile(work / "modeling-brief.md", case / "model-scope.md")
     shutil.copyfile(patch, case / "update.patch")
+
+
+def check_agent(agent: str) -> None:
+    """Reject an agent that the workflow cannot run, before GitHub CI records a new workflow attempt."""
+    if agent not in AGENTS and not os.environ.get(RUN_ENV):
+        raise CIError(
+            f"The update workflow runs with {' or '.join(AGENTS)}, not {agent}. Set the repository variable "
+            "SPECULAR_AGENT to one of them, or SPECULAR_CI_WORKFLOW to 0 to use the earlier pipeline."
+        )
 
 
 def preflight() -> None:
